@@ -305,5 +305,5 @@ are never inferred from available credentials.
 <!-- versions:start -->
 - openvibe-contracts: v0.454.0
 - openvibe-sdk: v0.192.0
-- openvibe-shared: v4.351.0
+- openvibe-shared: v4.352.0
 <!-- versions:end -->
