@@ -81,7 +81,7 @@ async function bootChecks(gh, extraEnv = {}) {
             RUN_CHECKS_PROJECT: PROJECT,
             RUN_CHECKS_GITHUB_API: 'https://github.test',
             RUN_CHECKS_GITHUB_WEB: 'https://github.test',
-            OWNER_USERNAME: 'goosely',
+            OWNER_USERNAME: 'alex',
             // The demo repository reports live (queued → in_progress → completed); the quiet shadow test clears it.
             RUN_CHECKS_LIVE: 'OpenVibers/demo',
             ...extraEnv,
@@ -102,7 +102,7 @@ async function seedApp(t, gh) {
             gh.conversion.client_id, seal(key, gh.conversion.client_secret, `app:${gh.conversion.id}:client_secret`), Date.now()]);
 }
 
-function userCookie(t, { username = 'goosely', subject = ids.newId('user') } = {}) {
+function userCookie(t, { username = 'alex', subject = ids.newId('user') } = {}) {
     const token = jwt.sign({ sub: String(Date.now()), subject_id: subject, username, display_name: username, role: 'user' },
         t.network.privatePem, { algorithm: 'RS256', issuer: t.network.issuer, audience: 'openvibe.network', expiresIn: '1h' });
     return `ov_token=${token}`;
@@ -189,7 +189,7 @@ async function main() {
             assert.equal(other.status, 403);
             const owner = await fetch(`${t.base}/admin/checks`, { headers: { Cookie: userCookie(t) } });
             assert.equal(owner.status, 200);
-            const bearer = await fetch(`${t.base}/admin/checks`, { headers: { Authorization: `Bearer ${t.network.signUser({ username: 'goosely' })}` } });
+            const bearer = await fetch(`${t.base}/admin/checks`, { headers: { Authorization: `Bearer ${t.network.signUser({ username: 'alex' })}` } });
             assert.equal(bearer.status, 200, 'the owner may also present a Network user token');
             const html = await owner.text();
             assert.match(html, /Create the GitHub App/);

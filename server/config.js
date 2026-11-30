@@ -155,7 +155,7 @@ function loadConfig(env = process.env) {
             // The network owner: their subject (RUN_CHECKS_OWNER, else the compute owner) or the Network owner's
             // username (the same OWNER_USERNAME Network's owner guard uses).
             owner: env.RUN_CHECKS_OWNER || env.RUN_COMPUTE_OWNER || '',
-            ownerUsername: env.OWNER_USERNAME || 'goosely',
+            ownerUsername: env.OWNER_USERNAME || 'alex',
             githubApi: trim(env.RUN_CHECKS_GITHUB_API || 'https://api.github.com'),
             githubWeb: trim(env.RUN_CHECKS_GITHUB_WEB || 'https://github.com'),
             tickMs: Math.max(500, int(env.RUN_CHECKS_TICK_MS, 5000)),
