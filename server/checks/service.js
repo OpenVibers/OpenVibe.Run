@@ -139,7 +139,7 @@ function createChecks({ config, db, jobsStore = null, events = null, now = () =>
         if (!/^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(subject)) return false;
         if (cfg.owner && subject === cfg.owner) return true;
         const username = String(user.username || '').toLowerCase();
-        return Boolean(username) && username === String(cfg.ownerUsername || 'goosely').toLowerCase();
+        return Boolean(username) && username === String(cfg.ownerUsername || 'alex').toLowerCase();
     }
 
     function ownerPage(req, res, next) {
