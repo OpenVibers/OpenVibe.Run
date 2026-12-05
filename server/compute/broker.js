@@ -3,7 +3,7 @@ const { randomUUID }=require('node:crypto');
 const {choose,scale,micros,charge,createProviders,STRATEGIES}=require('openvibe-sdk/compute');
 const obj=v=>typeof v==='string'?JSON.parse(v):v;
 const bare=v=>String(v || '').replace(/^user:/,'');
-function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,adapters,log=console}) {
+function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,adapters,nodeOffers=null,log=console}) {
  const cfg=config.compute || {pools:{},inventory:{},providers:{},operators:[],dry_run:true};
  const {createSandboxProviders,createPriceReader}=require('./sandbox-providers');
  const providers=adapters || {...createProviders({fetch:fetchImpl,config:cfg.providers,now}),...createSandboxProviders({config:cfg,fetchImpl,now,prices:createPriceReader({fetchImpl,now})})};
@@ -291,6 +291,25 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
     }
     routes.push(...[...groups.values()].filter(g=>!ram_mb || g.ram_mb>=ram_mb).map(g=>({...g,reason:g.available?undefined:'no free slot right now'})));
    } catch {/* nodes unreachable: the providers still answer */}
+  }
+  // The Fabric's public nodes that run this kind (worker:<kind>), up, never a person's own: our servers, shared and
+  // community machines, and a TierHive VPS enrolled as a Link node. Priced at their own published marginal rate.
+  if(nodeOffers) {
+   try {
+    const groups=new Map();
+    for(const o of await nodeOffers()) {
+     if(o.trust==='user-owned' || !(o.health && o.health.status==='up') || !(o.capabilities || []).includes('worker:'+kind)) continue;
+     if(region && !String(o.region || '').toLowerCase().includes(String(region).toLowerCase())) continue;
+     const p=o.pricing || {}; const perSecond=/second/.test(String(p.unit || '')); const rate=Number(p.marginal_usd_per_unit) || 0;
+     const hourly=Math.round((perSecond?rate*3600:rate)*1e6)/1e6;
+     if(max_hourly!=null && hourly>max_hourly) continue;
+     const tier=o.trust==='first-party'?'dedicated':o.trust || 'community';
+     const k=tier+'|'+(o.region || 'unknown')+'|'+hourly;
+     const g=groups.get(k) || {route:'node',source:'fabric',tier,region:o.region || 'unknown',machines:0,hourly,hourly_usd:hourly,currency:'USD',available:true};
+     g.machines++; groups.set(k,g);
+    }
+    routes.push(...groups.values());
+   } catch {/* the Fabric unreachable: the providers still answer */}
   }
   const names=[...new Set(pools.flatMap(([,p])=>p.providers || []))].filter(n=>providers[n]);
   const errors=[];

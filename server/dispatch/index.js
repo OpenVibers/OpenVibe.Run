@@ -102,6 +102,8 @@ function createDispatcher({ config = null, db = null, store = null, events = nul
         // Codes C9c: may this job run pinned to that machine now? → { ok, offer? , code?, detail? }; throws when
         // Network cannot be read (the caller answers 503, never a guessed offline).
         pinStatus: (nodeId, runtimeClass, requester, opts) => placer.pinStatus(nodeId, runtimeClass, requester, opts),
+        // The Fabric's public node offers (cached by the placer): the hourly offers rank them beside the providers.
+        nodeOffers: () => placer.offers('node'),
         start: () => { relay.start(); return poller.start(); },
         stop: () => { poller.stop(); return relay.stop(); },
         status: () => ({
