@@ -19,8 +19,12 @@ function createSandboxProviders({ config, fetchImpl = globalThis.fetch, now = Da
         return [name, {
             async quote({ gpu_mb = 0 } = {}) {
                 if (gpu_mb > 0) return []; // These four adapters provision CPU shapes only.
-                const quotes = (await prices()).filter(p => p.provider === name && p.id === pc().price_id && p.region === pc().region
-                    && p.expires_at > now() && p.hourly > 0 && Number.isFinite(p.hourly) && p.ram_mb >= 1024 && p.cpu >= 1)
+                const usable = (p) => p.provider === name && p.expires_at > now() && p.hourly > 0 && Number.isFinite(p.hourly) && p.ram_mb >= 1024 && p.cpu >= 1;
+                // Before a price and region are chosen in Run's settings, the provider's dated prices still answer the
+                // public offers (GET /api/v1/compute/offers), quote-only and saying why; renting needs the choice.
+                if (!pc().price_id) return (await prices()).filter(usable).map(p => ({ ...p, tier: 'partner', billing_seconds: 1, gpu_mb: 0,
+                    provisionable: false, reason: 'choose its price and region in Run\'s settings to rent it' }));
+                const quotes = (await prices()).filter(p => usable(p) && p.id === pc().price_id && p.region === pc().region)
                     .map(p => ({ ...p, tier: 'partner', billing_seconds: 1, provisionable: true, gpu_mb: 0 }));
                 if (name === 'e2b' && pc().key && pc().image) {
                     const template = await call('GET', '/' + encodeURIComponent(pc().image), undefined, 'templates');
