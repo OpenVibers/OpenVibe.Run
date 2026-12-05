@@ -20,7 +20,12 @@ const {ids}=require('openvibe-contracts');
   hetzner:{quote:async()=>[q('hetzner','cx22','fsn1',0.006,4096,{currency:'EUR',tier:'dedicated'})]},
   vast:{quote:async()=>{throw new Error('vast: key required');}},
  };
- const t=await boot({appOpts:{desks,computeAdapters},env:{RUN_COMPUTE_OWNER:owner,RUN_COMPUTE_OPERATORS:owner,
+ const fabric=[
+  {offer_id:'desk:a',kind:'node',node_id:'dev_a',provider:'self',region:'home',trust:'community',capabilities:['worker:browser'],health:{status:'up'},pricing:{model:'per-second',marginal_usd_per_unit:0,unit:'desk-second'}},
+  {offer_id:'node:th',kind:'node',node_id:'dev_th',provider:'tierhive',region:'London, UK',trust:'partner',capabilities:['worker:linux','worker:code'],health:{status:'up'},pricing:{model:'per-second',marginal_usd_per_unit:0.002344/3600,unit:'second'}},
+  {offer_id:'node:mine',kind:'node',node_id:'dev_mine',provider:'self',region:'home',trust:'user-owned',capabilities:['worker:linux'],health:{status:'up'},pricing:{marginal_usd_per_unit:0,unit:'second'}},
+  {offer_id:'node:down',kind:'node',node_id:'dev_down',provider:'self',region:'eu',trust:'first-party',capabilities:['worker:linux'],health:{status:'down'},pricing:{marginal_usd_per_unit:0,unit:'second'}}];
+ const t=await boot({appOpts:{desks,computeAdapters,nodeOffers:async()=>fabric},env:{RUN_COMPUTE_OWNER:owner,RUN_COMPUTE_OPERATORS:owner,
   RUN_COMPUTE_POOLS:JSON.stringify({vps:{kind:'linux',strategy:'automatic',currency:'USD',providers:['tierhive','hetzner','vast']}}),
   RUN_COMPUTE_INVENTORY:JSON.stringify({[ours]:{pool:'vps',ram_mb:8192,region:'us-west',hourly:0}})}});
  try {
@@ -48,6 +53,14 @@ const {ids}=require('openvibe-contracts');
   assert.equal((await t.call('GET','/api/v1/compute/offers?kind=linux&ram_mb=-5')).status,400);
   const none=(await t.call('GET','/api/v1/compute/offers?kind=gpu')).json;
   assert.equal(none.selected,null);assert.match(none.reason,/no pool offers this kind/);
+  // The Fabric's public nodes join: a TierHive VPS enrolled as a Link node runs linux at its own rate; a person's own
+  // machine and a node that is down never appear; a community browser desk is a browser route.
+  const lin=(await t.call('GET','/api/v1/compute/offers?kind=linux')).json;
+  const fab=lin.routes.filter(x=>x.source==='fabric');
+  assert.deepEqual(fab.map(x=>[x.tier,x.region,x.hourly]),[['partner','London, UK',0.002344]]);
+  const br=(await t.call('GET','/api/v1/compute/offers?kind=browser')).json;
+  assert.ok(br.routes.some(x=>x.source==='fabric' && x.tier==='community' && x.hourly===0));
+  assert.ok(!JSON.stringify(lin).includes('dev_'),'no node id leaves');
   // The operator pages stay operator-only.
   assert.equal((await t.call('GET','/api/v1/compute?format=json')).status,403);
   console.log('compute offers: public, own nodes first, live quotes cheapest first, cached, nothing private: passed');
