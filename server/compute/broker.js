@@ -3,6 +3,9 @@ const { randomUUID }=require('node:crypto');
 const {choose,scale,micros,charge,createProviders,STRATEGIES}=require('openvibe-sdk/compute');
 const obj=v=>typeof v==='string'?JSON.parse(v):v;
 const bare=v=>String(v || '').replace(/^user:/,'');
+// The least memory a rented plan needs to be worth offering for each kind when the caller names none (12-05): a
+// browser under 2 GB thrashes, a desktop under 4 GB too, and a 128 MB box runs a function but not a coding agent.
+const PLAN_RAM_FLOOR_MB=Object.freeze({browser:2048,desktop:4096,code:512,linux:256,function:128,gpu:0});
 function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,adapters,nodeOffers=null,log=console}) {
  const cfg=config.compute || {pools:{},inventory:{},providers:{},operators:[],dry_run:true};
  const {createSandboxProviders,createPriceReader}=require('./sandbox-providers');
@@ -280,6 +283,8 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
  async function offers({kind='linux',ram_mb=0,max_hourly=null,region=''}={}) {
   const pools=Object.entries(cfg.pools).filter(([,p])=>(p.kind || 'browser')===kind);
   const want=(r)=>(!ram_mb || (Number(r.ram_mb) || 0)>=ram_mb) && (!region || String(r.region || '').toLowerCase().includes(String(region).toLowerCase()));
+  const ram_floor_mb=Math.max(Number(ram_mb) || 0,PLAN_RAM_FLOOR_MB[kind] || 0);
+  const wantPlan=(q)=>want(q) && (Number(q.ram_mb) || 0)>=ram_floor_mb;
   const routes=[];
   if(cfg.owner && desks.enabled && pools.length) {
    try {
@@ -316,7 +321,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   for(const name of names) {
    const {quotes:qs,error}=await cachedQuotes(name,kind==='gpu'?1:0);
    if(error) errors.push({provider:name,error});
-   for(const q of qs.filter(q=>q.hourly>0 && want(q) && (max_hourly==null || usd(q)<=max_hourly))) {
+   for(const q of qs.filter(q=>q.hourly>0 && wantPlan(q) && (max_hourly==null || usd(q)<=max_hourly))) {
     const pc=cfg.providers[name] || {};
     const why=q.provisionable===false?(q.reason || 'quote only'):!pc.key?'needs a key':micros(pc.monthly_cap || '0')===0n?'needs a monthly cap':cfg.dry_run?'quotes only (dry run)':undefined;
     routes.push({route:'provider',provider:name,id:q.id,region:q.region,tier:q.tier,ram_mb:q.ram_mb,gpu_mb:q.gpu_mb || 0,...(q.gpu?{gpu:q.gpu}:{}),
@@ -328,7 +333,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   routes.sort((a,b)=>rank(a)-rank(b) || (a.hourly_usd ?? a.hourly)-(b.hourly_usd ?? b.hourly));
   const selected=routes.find(r=>r.available) || null;
   const cheapest=routes.filter(r=>r.route==='provider')[0] || null;
-  return {kind,quoted_at:new Date(now()).toISOString(),dry_run:cfg.dry_run,selected,cheapest_quote:cheapest,
+  return {kind,quoted_at:new Date(now()).toISOString(),dry_run:cfg.dry_run,ram_floor_mb,selected,cheapest_quote:cheapest,
    ...(selected?{}:{reason:pools.length?'no route can run it right now':'no pool offers this kind yet'}),routes:routes.slice(0,200),errors};
  }
  return {decide,inventory,quotes,offers,reserve,provision,release,tick,status,poolConfig,

@@ -49,6 +49,9 @@ const {ids}=require('openvibe-contracts');
   // A ceiling and an unknown kind.
   const cheap=(await t.call('GET','/api/v1/compute/offers?kind=linux&max_hourly=0.003')).json;
   assert.ok(cheap.routes.filter(x=>x.route==='provider').every(x=>x.hourly_usd<=0.003));
+  // With no RAM asked, a plan too small for the kind is never offered (a 128 MB box for linux: the floor is 256 MB).
+  assert.equal(cheap.ram_floor_mb,256);
+  assert.ok(!cheap.routes.some(x=>x.route==='provider' && x.ram_mb<256),'no 128 MB plan for a linux job');
   assert.equal((await t.call('GET','/api/v1/compute/offers?kind=mainframe')).status,400);
   assert.equal((await t.call('GET','/api/v1/compute/offers?kind=linux&ram_mb=-5')).status,400);
   const none=(await t.call('GET','/api/v1/compute/offers?kind=gpu')).json;
