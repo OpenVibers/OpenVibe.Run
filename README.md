@@ -307,6 +307,6 @@ Vast, RunPod), cheapest first, with the pick and why any route cannot run.
 
 <!-- versions:start -->
 - openvibe-contracts: v0.454.0
-- openvibe-sdk: v0.193.0
+- openvibe-sdk: v0.196.0
 - openvibe-shared: v4.360.0
 <!-- versions:end -->

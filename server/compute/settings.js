@@ -32,7 +32,7 @@ async function createSettings({ db, config, keys, broker, env = process.env, log
             enabled:{type:'boolean','x-danger':true},dry_run:{type:'boolean','x-danger':true},
             owner:{type:'string',pattern:'^$|^usr_[0-9A-HJKMNP-TV-Z]{26}$'},job_pool:{type:'string'},
             pools:{type:'object',additionalProperties:{type:'object',required:['kind','providers'],additionalProperties:true,properties:{
-                kind:{enum:['function','code','browser','linux','desktop','gpu']},providers:{type:'array',items:{enum:[...NAMES,'hetzner','ovh','vast','runpod']}},
+                kind:{enum:['function','code','browser','linux','desktop','gpu']},providers:{type:'array',items:{enum:[...NAMES,'hetzner','ovh','vast','runpod','tierhive']}},
                 strategy:{enum:['automatic','cheapest','fastest','private','own']},currency:{type:'string',pattern:'^[A-Z]{3}$'},
                 region:{type:'string'},min_warm:{type:'integer',minimum:0,maximum:100},max_machines:{type:'integer',minimum:0,maximum:10000},
                 slots_per_machine:{type:'integer',minimum:1,maximum:100},max_runtime_ms:{type:'integer',minimum:60000,maximum:3600000},
