@@ -300,10 +300,13 @@ until Run has a product surface; the vhost below is installed then.
 
 Compute placement, pool autoscaling, rental caps and the operator view are documented in
 [docs/compute-broker.md](docs/compute-broker.md). Rentals default to quote-only; keys and caps
-are never inferred from available credentials.
+are never inferred from available credentials. **Hourly compute is public:** `GET /api/v1/compute/offers?kind=linux|browser|code|function|desktop|gpu`
+(`ram_mb`, `max_hourly`, `region`; CORS open, cached a minute; SDK `run.compute.offers()`) ranks every route that could
+run that kind now (our own and shared nodes first, then the pools' providers' live quotes: TierHive, Hetzner, OVH,
+Vast, RunPod), cheapest first, with the pick and why any route cannot run.
 
 <!-- versions:start -->
 - openvibe-contracts: v0.454.0
-- openvibe-sdk: v0.193.0
+- openvibe-sdk: v0.196.0
 - openvibe-shared: v4.360.0
 <!-- versions:end -->

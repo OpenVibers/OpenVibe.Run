@@ -13,16 +13,19 @@ function loadCompute(env) {
         if (p.kind && !['function','code','browser','linux','desktop','gpu'].includes(p.kind)) throw new Error('invalid pool kind');
     }
     const providers={};
-    for (const name of ['hetzner','ovh','vast','runpod']) {
+    for (const name of ['hetzner','ovh','vast','runpod','tierhive']) {
         const prefix='RUN_COMPUTE_'+name.toUpperCase()+'_';
         const cap=env[prefix+'MONTHLY_CAP'] || '0'; micros(cap);
         providers[name]={ key:env[prefix+'KEY'] || '', monthly_cap:cap, currency:env[prefix+'CURRENCY'] || (['hetzner','ovh'].includes(name)?'EUR':'USD'),
             image:env[prefix+'IMAGE'] || '', extra_hourly:env[prefix+'EXTRA_HOURLY'] || null,
             costs_bounded:env[prefix+'COSTS_BOUNDED']==='1',
-            project:env[prefix+'PROJECT'] || '', application_secret:env[prefix+'APPLICATION_SECRET'] || '', consumer_key:env[prefix+'CONSUMER_KEY'] || '' };
+            project:env[prefix+'PROJECT'] || '', application_secret:env[prefix+'APPLICATION_SECRET'] || '', consumer_key:env[prefix+'CONSUMER_KEY'] || '',
+            // TierHive's public API is not open yet (12-05): its quotes stay quote-only until this says it is.
+            ...(name==='tierhive'?{api_open:env.RUN_COMPUTE_TIERHIVE_API_OPEN==='1'}:{}) };
     }
     return { enabled:env.RUN_COMPUTE_ENABLED==='1', dry_run:env.RUN_COMPUTE_DRY_RUN!=='0', pools, inventory, providers,
         operators:(env.RUN_COMPUTE_OPERATORS || '').split(',').map(s=>s.trim()).filter(Boolean),
-        owner:env.RUN_COMPUTE_OWNER || '', job_pool:env.RUN_COMPUTE_JOB_POOL || '', tick_ms:30000 };
+        owner:env.RUN_COMPUTE_OWNER || '', job_pool:env.RUN_COMPUTE_JOB_POOL || '', tick_ms:30000,
+        eur_usd:Number(env.RUN_COMPUTE_EUR_USD) || 1.08 };
 }
 module.exports={loadCompute};

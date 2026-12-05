@@ -5,6 +5,19 @@ const esc=s=>String(s ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':
 function computeRouter({broker,config}) {
  const r=express.Router();
  const wrap=fn=>(req,res,next)=>Promise.resolve(fn(req,res)).catch(next);
+ // Public: the hourly routes for a kind of machine, cheapest first (openvibe-sdk/run run.compute.offers). Prices are
+ // public facts; no machine id, owner or rental leaves here. Before the operator guard below.
+ const KINDS=['linux','browser','code','function','desktop','gpu'];
+ r.options('/compute/offers',(req,res)=>res.set({'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET','Access-Control-Max-Age':'86400'}).sendStatus(204));
+ r.get('/compute/offers',wrap(async(req,res)=>{
+  res.set({'Access-Control-Allow-Origin':'*','Cache-Control':'public, max-age=60'});
+  const kind=String(req.query.kind || 'linux');
+  if(!KINDS.includes(kind))return res.status(400).json({error:{code:'run.compute.kind',message:`kind is one of ${KINDS.join(', ')}`}});
+  const num=(v)=>v==null || v===''?null:Number(v);
+  const ram=num(req.query.ram_mb),max=num(req.query.max_hourly);
+  if((ram!=null && !(ram>0 && ram<=4194304)) || (max!=null && !(max>0 && max<1e4)))return res.status(400).json({error:{code:'run.invalid_request',message:'ram_mb and max_hourly are positive numbers'}});
+  res.json(await broker.offers({kind,ram_mb:ram || 0,max_hourly:max,region:String(req.query.region || '').slice(0,80)}));
+ }));
  r.use('/compute',(req,res,next)=>{
   if(req.principal?.kind!=='user' || ![...(config.compute?.operators || []),config.compute?.owner].includes(req.principal.subject))return res.status(403).json({error:'operator access required'});
   if(req.method!=='GET' && req.get('origin')!==config.baseUrl)return res.status(403).json({error:'same-origin write required'});
