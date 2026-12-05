@@ -35,6 +35,22 @@ projection omits capacity. Job `requirements.objective` selects cheapest, lowest
 private; an explicit `node` remains pinned. Draining rentals reject both sessions and jobs.
 The dispatch result retains placement reasons and estimated hourly cost.
 
+## Hourly offers, public (12-05)
+
+`GET /api/v1/compute/offers?kind=linux&ram_mb=2048&max_hourly=0.01&region=eu` answers, for anyone (CORS `*`,
+`Cache-Control: public, max-age=60`), every route that could run a machine of that kind now:
+
+- `route: "node"`: our own and shared nodes (first-party, community, partner such as a TierHive VPS enrolled as a Link
+  node with its `hourly` in `RUN_COMPUTE_INVENTORY`), grouped by tier and region with machine and free-slot counts.
+  A person's own machine is never listed; no machine id or owner leaves.
+- `route: "provider"`: each pool's providers' live quotes (`openvibe-sdk/compute`), at most one read per provider per
+  five minutes, ranked in dollars (`RUN_COMPUTE_EUR_USD`, default 1.08, for ranking only), each with `available` and,
+  when false, the `reason` (no key, no monthly cap, dry run, or the provider's own: TierHive's API is not open yet).
+
+`selected` is the first route that can run now; `cheapest_quote` the cheapest provider route even if it cannot.
+TierHive (`tierhive`, 12-05) quotes from its public price feed; `RUN_COMPUTE_TIERHIVE_API_OPEN=1` with
+`RUN_COMPUTE_TIERHIVE_KEY` once its API opens.
+
 ## Rental switches: all default off
 
 - `RUN_COMPUTE_ENABLED=1` enables pool reconciliation; `RUN_COMPUTE_DRY_RUN=0` permits provision.

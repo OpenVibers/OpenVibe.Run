@@ -261,7 +261,58 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    sessions:await db.many("SELECT machine,compute_pool,count(*)::int AS sessions FROM run_sessions WHERE state IN ('starting','running') GROUP BY machine,compute_pool"),
    journal:await db.many('SELECT * FROM run_compute_journal ORDER BY id DESC LIMIT 100')};
  }
- return {decide,inventory,quotes,reserve,provision,release,tick,status,poolConfig,
+ // Hourly compute, offered (GET /api/v1/compute/offers, public): every route that could run a machine of a kind now,
+ // cheapest first, and the pick. Our own and shared nodes are free to us and come first, summarized by tier and
+ // region (never a machine id or an owner); then each matching pool's providers quote live, cached five minutes so
+ // a public read never hammers a provider. A quote says whether it can be rented now and, when not, why.
+ const quoteCache=new Map();
+ const QUOTE_TTL=5*60000;
+ async function cachedQuotes(name,gpu_mb) {
+  const key=name+':'+(gpu_mb || 0); const hit=quoteCache.get(key);
+  if(hit && now()-hit.at<QUOTE_TTL) return hit.value;
+  let value;
+  try {value={quotes:await Promise.race([providers[name].quote({gpu_mb}),new Promise((_,no)=>setTimeout(()=>no(new Error('timeout')),15000))])};}
+  catch(e) {value={quotes:[],error:/key|credential/i.test(e.message)?'needs a key':'price list unavailable'};}
+  quoteCache.set(key,{at:now(),value}); return value;
+ }
+ const EUR_USD=Number(cfg.eur_usd) || 1.08;   // for ranking only: each route keeps its own currency
+ const usd=(q)=>q.currency==='EUR'?q.hourly*EUR_USD:q.hourly;
+ async function offers({kind='linux',ram_mb=0,max_hourly=null,region=''}={}) {
+  const pools=Object.entries(cfg.pools).filter(([,p])=>(p.kind || 'browser')===kind);
+  const want=(r)=>(!ram_mb || (Number(r.ram_mb) || 0)>=ram_mb) && (!region || String(r.region || '').toLowerCase().includes(String(region).toLowerCase()));
+  const routes=[];
+  if(cfg.owner && desks.enabled && pools.length) {
+   try {
+    const ms=await inventory(await desks.hosts(cfg.owner),cfg.owner);
+    const groups=new Map();
+    for(const m of ms.filter(m=>m.health==='up' && !m.draining && pools.some(([id])=>!m.pool || m.pool===id) && m.tier!=='own')) {
+     const k=m.tier+'|'+(m.region || 'unknown'); const g=groups.get(k) || {route:'node',tier:m.tier,region:m.region || 'unknown',machines:0,free_slots:0,ram_mb:0,hourly:m.hourly ?? 0,currency:m.currency || 'USD',available:false};
+     g.machines++; g.free_slots+=m.free_slots; g.ram_mb=Math.max(g.ram_mb,Number(m.free_ram_mb) || 0); g.hourly=Math.min(g.hourly,m.hourly ?? 0); g.available=g.free_slots>0; groups.set(k,g);
+    }
+    routes.push(...[...groups.values()].filter(g=>!ram_mb || g.ram_mb>=ram_mb).map(g=>({...g,reason:g.available?undefined:'no free slot right now'})));
+   } catch {/* nodes unreachable: the providers still answer */}
+  }
+  const names=[...new Set(pools.flatMap(([,p])=>p.providers || []))].filter(n=>providers[n]);
+  const errors=[];
+  for(const name of names) {
+   const {quotes:qs,error}=await cachedQuotes(name,kind==='gpu'?1:0);
+   if(error) errors.push({provider:name,error});
+   for(const q of qs.filter(q=>q.hourly>0 && want(q) && (max_hourly==null || usd(q)<=max_hourly))) {
+    const pc=cfg.providers[name] || {};
+    const why=q.provisionable===false?(q.reason || 'quote only'):!pc.key?'needs a key':micros(pc.monthly_cap || '0')===0n?'needs a monthly cap':cfg.dry_run?'quotes only (dry run)':undefined;
+    routes.push({route:'provider',provider:name,id:q.id,region:q.region,tier:q.tier,ram_mb:q.ram_mb,gpu_mb:q.gpu_mb || 0,...(q.gpu?{gpu:q.gpu}:{}),
+     ...(q.disk_gb?{disk_gb:q.disk_gb}:{}),...(q.network?{network:q.network}:{}),hourly:q.hourly,currency:q.currency,hourly_usd:Math.round(usd(q)*1e6)/1e6,
+     billing_seconds:q.billing_seconds,source:q.source || null,available:!why,...(why?{reason:why}:{})});
+   }
+  }
+  const rank=(r)=>(r.route==='node'?0:1);
+  routes.sort((a,b)=>rank(a)-rank(b) || (a.hourly_usd ?? a.hourly)-(b.hourly_usd ?? b.hourly));
+  const selected=routes.find(r=>r.available) || null;
+  const cheapest=routes.filter(r=>r.route==='provider')[0] || null;
+  return {kind,quoted_at:new Date(now()).toISOString(),dry_run:cfg.dry_run,selected,cheapest_quote:cheapest,
+   ...(selected?{}:{reason:pools.length?'no route can run it right now':'no pool offers this kind yet'}),routes:routes.slice(0,200),errors};
+ }
+ return {decide,inventory,quotes,offers,reserve,provision,release,tick,status,poolConfig,
   async available(hosts){const blocked=new Set((await live()).filter(r=>['draining','releasing','uncertain'].includes(r.state)).map(r=>r.machine));return hosts.filter(h=>!blocked.has(h.machine_id));},
   async setStrategy(id,strategy){await poolConfig(id);if(!STRATEGIES.includes(strategy))throw Object.assign(new Error('invalid strategy'),{status:422});await db.query('INSERT INTO run_compute_pools (id,strategy) VALUES ($1,$2) ON CONFLICT(id) DO UPDATE SET strategy=EXCLUDED.strategy',[id,strategy]);await journal('strategy.changed',{strategy},{pool:id});},
   async bind(id,machine){const r=await db.maybe("SELECT * FROM run_compute_rentals WHERE id=$1 AND state='starting'",[id]);if(!r)throw new Error('rental not starting');if(!cfg.inventory[machine] || cfg.inventory[machine].pool!==r.pool)throw new Error('machine must be in configured pool inventory');await db.query("UPDATE run_compute_rentals SET machine=$2,state='running' WHERE id=$1",[id,machine]);await journal('machine.bound',{machine},r);},
