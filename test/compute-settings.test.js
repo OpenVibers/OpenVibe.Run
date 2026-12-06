@@ -11,7 +11,7 @@ const {ids}=require('openvibe-contracts');
   assert.equal((await t.call('GET','/internal/config',{...options,sub:'svc:actor'})).status,403);
   assert.equal((await t.call('GET','/internal/config',{...options,cap:['run.job.submit']})).status,403);
   const r=await t.call('GET','/internal/config',options);assert.equal(r.status,200,r.text);assert.equal(r.json.namespaces.length,5);
-  const status=await t.call('GET','/internal/config/compute-status',options);assert.equal(status.status,200,status.text);assert.equal(status.json.budgets.length,9);   // hetzner, ovh, vast, runpod, tierhive and the four sandbox providers
+  const status=await t.call('GET','/internal/config/compute-status',options);assert.equal(status.status,200,status.text);assert.equal(status.json.budgets.length,10);   // hetzner, ovh, vast, runpod, tierhive and the four sandbox providers
   const write=await t.call('POST','/internal/config/run.compute_daytona',{...options,body:{values:{max_concurrent:2},merge:true,reason:'test policy'}});
   assert.equal(write.status,200,write.text);assert.equal(t.config.compute.providers.daytona.max_concurrent,2);
   assert.equal(t.config.compute.providers.daytona.enabled,false);

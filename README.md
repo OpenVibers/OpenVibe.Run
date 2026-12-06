@@ -303,7 +303,7 @@ Compute placement, pool autoscaling, rental caps and the operator view are docum
 are never inferred from available credentials. **Hourly compute is public:** `GET /api/v1/compute/offers?kind=linux|browser|code|function|desktop|gpu`
 (`ram_mb`, `max_hourly`, `region`; CORS open, cached a minute; SDK `run.compute.offers()`) ranks every route that could
 run that kind now (our own and shared nodes first, then the pools' providers' live quotes: TierHive, Hetzner, OVH,
-Vast, RunPod), cheapest first, with the pick and why any route cannot run.
+Vast, RunPod, GPU.ai), cheapest first, with the pick and why any route cannot run.
 
 <!-- versions:start -->
 - openvibe-contracts: v0.454.0

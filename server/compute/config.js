@@ -13,7 +13,7 @@ function loadCompute(env) {
         if (p.kind && !['function','code','browser','linux','desktop','gpu'].includes(p.kind)) throw new Error('invalid pool kind');
     }
     const providers={};
-    for (const name of ['hetzner','ovh','vast','runpod','tierhive']) {
+    for (const name of ['hetzner','ovh','vast','runpod','gpuai','tierhive']) {
         const prefix='RUN_COMPUTE_'+name.toUpperCase()+'_';
         const cap=env[prefix+'MONTHLY_CAP'] || '0'; micros(cap);
         providers[name]={ key:env[prefix+'KEY'] || '', monthly_cap:cap, currency:env[prefix+'CURRENCY'] || (['hetzner','ovh'].includes(name)?'EUR':'USD'),
