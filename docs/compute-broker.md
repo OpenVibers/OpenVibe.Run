@@ -71,7 +71,12 @@ TierHive (`tierhive`, 12-05) quotes from its public price feed; `RUN_COMPUTE_TIE
 - GPU inference should use AI's existing `ai.gpus` settings and ledger. Leave Run's Vast and
   RunPod caps at zero unless intentionally operating a separate worker pool with a separate budget.
 
-No-key quotes: auction, OVH public catalogue, Vast, RunPod, and community offer reads, subject to
+- **GPU.ai** (`RUN_COMPUTE_GPUAI_`: `KEY` from gpu.ai's dashboard, API Keys; `MONTHLY_CAP`; `IMAGE`): on-demand GPUs
+  from many clouds, billed per second, prices from its public catalogue (an RTX 4090 from $0.38 an hour, an H100 from
+  about $2.90 on 2026-12-05). A rental pins the quoted offering, never pays above the quoted price, and terminates
+  itself at the job's runtime cap. New gpu.ai accounts may spend at most $20 an hour on GPUs at once.
+
+No-key quotes: auction, OVH public catalogue, Vast, RunPod, GPU.ai, and community offer reads, subject to
 upstream availability. Hetzner Cloud needs a token; OVH needs credentials to resolve live project
 flavors. Auction purchase is quote-only pending cancellation/liability implementation. Community
 inference offers are not hourly machine rentals; use AI's existing routing or an existing Bot desk.
