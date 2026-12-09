@@ -213,7 +213,7 @@ function createApp(opts = {}) {
     });
     app.get('/llms.txt', (req, res) => res.type('text/plain').set('Cache-Control', 'public, max-age=3600').send(discovery.llmsTxt(config)));
     app.get('/llms-full.txt', (req, res) => res.type('text/plain').set('Cache-Control', 'public, max-age=3600').send(discovery.llmsFull(config)));
-    app.get('/robots.txt', (req, res) => res.type('text/plain').send(['User-agent: *', 'Allow: /$', 'Disallow: /api/', 'Disallow: /internal/', `# Agent manifest: ${config.baseUrl}/.well-known/agent.json`, `Sitemap: ${config.baseUrl}/sitemap.xml`, ''].join('\n')));
+    app.get('/robots.txt', (req, res) => res.type('text/plain').send(['# Content signals: you may use this site\'s content for search, AI answers (ai-input) and AI training.', 'Content-Signal: search=yes, ai-input=yes, ai-train=yes', '', 'User-agent: *', 'Allow: /$', 'Disallow: /api/', 'Disallow: /internal/', `# Agent manifest: ${config.baseUrl}/.well-known/agent.json`, `Sitemap: ${config.baseUrl}/sitemap.xml`, ''].join('\n')));
     app.get('/sitemap.xml', (req, res) => res.type('application/xml').send(require('openvibe-shared/seo').sitemapXml(discovery.PAGES.map((p) => ({ loc: `${config.baseUrl}${p}` })))));
     app.get('/favicon.ico', (req, res) => res.type('image/svg+xml').set('Cache-Control', 'public, max-age=86400').send(appIcon.favicon({ site: 'run' })));
     // The web app manifest. Its icons are the shared set (openvibe-shared/app-icons, under /shared/icons): it named
