@@ -175,13 +175,17 @@ const SCENE_CSS = '<style>'
     + '.run-scene figcaption{margin-top:10px;text-align:center;color:var(--text-muted,#7386a3);font-size:.8rem}'
     + '@keyframes runSceneLine{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}'
     + '@keyframes runSceneFill{from{transform:scaleX(.9)}to{transform:none}}'
+    + '.run-scene-tag{display:inline-block;margin:0 0 10px;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;background:color-mix(in srgb,currentColor 14%,transparent)}'
     + '@media (prefers-reduced-motion:reduce){.run-scene-out span,.run-scene-bar i{animation:none}}'
     + 'html[data-ov-motion=reduced] .run-scene-out span,html[data-ov-motion=reduced] .run-scene-bar i{animation:none}'
     + '</style>';
 function runScene() {
     return '<figure class="run-scene" aria-label="An example: a job running on a paired computer">'
         + '<div class="run-scene-card">'
-        + '<p class="run-scene-node"><i aria-hidden="true"></i><b>attic-pc</b><span>your node, online</span></p>'
+        // The card says it is an example in its own heading, not only in the fine print below (12-09, UI note #273: on a
+        // phone a first visit read it as someone's live machine).
+        + '<p class="run-scene-tag">Example</p>'
+        + '<p class="run-scene-node"><i aria-hidden="true"></i><b>attic-pc</b><span>a paired node</span></p>'
         + '<pre class="run-scene-out"><span class="run-scene-cmd">$ render --scene city.blend</span>\n<span>frame 039 of 120</span>\n<span>frame 040 of 120</span>\n<span class="run-scene-now">frame 041 of 120</span></pre>'
         + '<div class="run-scene-bar" role="img" aria-label="34 percent done"><i></i></div>'
         + '<p class="run-scene-meter"><span><b>0:41</b> so far</span><span>metered <b>per second</b></span></p>'
