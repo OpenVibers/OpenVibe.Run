@@ -202,7 +202,7 @@ function body() {
         accent: 'or on a node that can.',
         lede: 'Pair a computer once and the jobs you start run there, on your hardware, with their output streamed back to you. '
             + 'Or send a job to one API with your project\'s token: Run picks a node that offers the runtime it asks for and meters it per second.',
-        actions: [{ label: 'Pair your machine', href: 'https://openvibe.link/machines', primary: true }, { label: 'Try it from OpenVibe.Codes', href: 'https://openvibe.codes/run' }, { label: 'The API', href: '#api' }],
+        actions: [{ label: 'Pair your machine', href: 'https://openvibe.link/machines', primary: true }, { label: 'Try it in Codes', href: 'https://openvibe.codes/run' }, { label: 'The API', href: '#api' }],
         note: 'Alpha. A job runs on nodes paired with OpenVibe (the OpenVibe Link); with none online for its class it waits, then expires.',
     }) + showcase.steps({
         id: 'machine',
