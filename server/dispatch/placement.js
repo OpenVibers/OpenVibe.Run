@@ -193,8 +193,13 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         }
         const age = fresh ? 0 : offersTtlMs;
         if (db && await db.maybe("SELECT id FROM run_compute_rentals WHERE machine=$1 AND state IN ('draining','releasing','uncertain') LIMIT 1", [nodeId])) return { ok: false, code: 'run.job.node_offline', detail: 'the machine is draining' };
-        const offer = [...(await offers('node', { maxAgeMs: age })), ...(await ownedOffers({ maxAgeMs: age }))]
-            .find((o) => o && o.kind === 'node' && o.node_id === nodeId);
+        // One machine can publish several offers (a Link's worker classes in one, its browser in another, 12-10:
+        // ov-node-01's browser offer came first and every Codes sign-in pinned there read "does not run code jobs").
+        // The offer that runs this class is the one; without one, the first still says why.
+        const mine = [...(await offers('node', { maxAgeMs: age })), ...(await ownedOffers({ maxAgeMs: age }))]
+            .filter((o) => o && o.kind === 'node' && o.node_id === nodeId);
+        const runs = (o) => (o.capabilities || []).includes(want);
+        const offer = mine.find((o) => runs(o) && o.health && o.health.status === 'up') || mine.find(runs) || mine[0];
         if (!offer) return { ok: false, code: 'run.job.node_offline', detail: `machine ${nodeId} is not connected to Run` };
         if (offer.trust === 'user-owned') {
             const person = personOf(requester);
