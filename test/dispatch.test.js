@@ -563,6 +563,19 @@ async function main() {
             assert.strictEqual(wrongClass.status, 422, wrongClass.text);
             assert.strictEqual(wrongClass.json.code, 'run.job.worker_failed');
 
+            // One machine, two offers, the one that runs the class listed second (12-10: ov-node-01's browser offer came
+            // first, and every Codes sign-in pinned there was refused with "does not run code jobs").
+            const browserFirst = { ...mine, offer_id: 'off_mine_browser', capabilities: ['worker:browser'] };
+            t.setOffers([elsewhere, browserFirst, mine]);
+            const twoOffers = await asAda({ node: PINNED });
+            assert.strictEqual(twoOffers.status, 201, twoOffers.text);
+            const placedTwo = (await t.dispatch.poll()).find((a) => a.job_id === twoOffers.json.job.id);
+            assert.strictEqual(placedTwo.state, 'placed');
+            assert.strictEqual(placedTwo.node_id, PINNED);
+            const onlyBrowser = await asAda({ class: 'code', artifact: { name: 'openvibe-codes', version: '1.0.0' }, node: PINNED });
+            assert.strictEqual(onlyBrowser.json.code, 'run.job.worker_failed', 'neither offer runs code: still refused');
+            t.setOffers([elsewhere, mine]);
+
             // Pinned, then the machine goes down before placement: the job waits, and is never moved to the other one.
             const later = await asAda({ node: PINNED });
             assert.strictEqual(later.status, 201, later.text);
