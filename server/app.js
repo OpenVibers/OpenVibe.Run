@@ -42,6 +42,14 @@ const VERSION = require('../package.json').version;
 // so the JSON body cap is above that and args are checked against their own limit (413 run.args_too_large).
 const JSON_LIMIT = '768kb';
 
+
+/** A direct call from this host (a service on loopback), not one relayed by nginx or Cloudflare. */
+function internalCaller(req) {
+    const addr = String((req.socket && req.socket.remoteAddress) || '');
+    if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(addr)) return false;
+    return !req.headers['x-forwarded-for'] && !req.headers['x-real-ip'] && !req.headers['cf-connecting-ip'] && !req.headers.forwarded;
+}
+
 function createApp(opts = {}) {
     const config = opts.config || loadConfig();
     const db = opts.db || openDb(config);
@@ -150,6 +158,11 @@ function createApp(opts = {}) {
         // refusal is an RFC 9457 problem like every other answer here, never a plain-text 429.
         rateLimit({
             windowMs: 60_000, max: 240, standardHeaders: true, legacyHeaders: false,
+            // OpenVibe's own services on this host call Run directly on loopback (Codes at 127.0.0.1:4920), all from one
+            // address: they shared these 240 a minute, and a person's coding task was refused "rate_limited" while other
+            // services were busy (12-11). A direct loopback call (no proxy header; nginx always sets one) is not counted
+            // here: it is a signed service, held to the per-project caps like every caller.
+            skip: (req) => internalCaller(req),
             handler: (req, res) => http.sendProblem(res, 429, 'run.rate_limited', { detail: 'too many requests from this address; retry shortly', ctx: req.ov }),
         }),
         express.json({ limit: JSON_LIMIT }),
