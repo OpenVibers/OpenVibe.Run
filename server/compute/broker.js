@@ -71,9 +71,21 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   if(pc.managed && (!pc.enabled || !pc.allowed_kinds.includes(p.kind || 'browser') || (pc.promotion_expires && !(Date.parse(pc.promotion_expires)>now())))) return {reason:'provider disabled, kind refused or promotion expired'};
   const hourly=BigInt(Math.ceil(q.hourly*1e6))+micros(pc.extra_hourly);
   if(p.max_hourly!=null && hourly>micros(p.max_hourly)) return {reason:'total price exceeds pool ceiling'};
-  const runtime=Math.min(3600000,Math.max(60000,p.max_runtime_ms || 3600000));
+  let runtime=Math.min(3600000,Math.max(60000,p.max_runtime_ms || 3600000));
+  // 12-13: a per-session cap (USD) shortens the rental to what it may cost, deletion quantum and setup included; one that
+  // cannot run a minute within it is refused.
+  const sessionCap=micros(pc.session_cap || '0');
+  const overSession={reason:'one session would cost more than the per-session cap'};
+  if(sessionCap>0n){
+   const budget=sessionCap-micros(q.setup || 0);
+   const quantum=Math.max(1,Number(q.billing_seconds) || 1)*1000;
+   const fit=budget>0n?Number(budget*3600000n/hourly)-300000-quantum:-1;
+   if(fit<60000) return overSession;
+   runtime=Math.min(runtime,fit);
+  }
   // Reserve one extra billing quantum for asynchronous deletion. Stop before the reservation's deadline.
   const reserved=charge(hourly,runtime+300000,q.billing_seconds)+micros(q.setup || 0);
+  if(sessionCap>0n && reserved>sessionCap) return overSession;
   const cap=micros(pc.monthly_cap);
   return db.tx(async t=>{
    await t.query('INSERT INTO run_compute_budget_locks (provider) VALUES ($1) ON CONFLICT DO NOTHING',['pool:'+pool]);
