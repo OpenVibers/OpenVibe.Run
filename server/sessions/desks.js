@@ -72,7 +72,9 @@ function createDeskClient({ config, fetchImpl = globalThis.fetch, now = () => Da
             // A whole desktop's hosts are only those that lend desktops (Bot, contracts 0.433.0).
             const out = await call('GET', kind === 'desktop' ? '/api/v1/desk-hosts?kind=desktop' : '/api/v1/desk-hosts', subject);
             const hosts = out && Array.isArray(out.hosts) ? out.hosts : [];
-            for (const h of hosts) { if (h.shared || h.trust !== 'user-owned') cloud.add(h.machine_id); }
+            // sandboxed (Bot, 12-13): the person's own machine that is also a desk host for others runs every desk in a sandbox
+            // whose browser needs Network's egress plan, so it is prepared there too (the owner's ov-node-01 drew no frame).
+            for (const h of hosts) { if (h.shared || h.trust !== 'user-owned' || h.sandboxed === true) cloud.add(h.machine_id); }
             return hosts;
         },
         async lease(machine, subject, body) {
