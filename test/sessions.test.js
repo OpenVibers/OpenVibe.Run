@@ -65,6 +65,32 @@ function fakeDesks() {
     const valid = (doc, id) => { const v = contracts.validate(id, doc); assert.ok(v.valid, `${id}: ${JSON.stringify(v.errors)}\n${JSON.stringify(doc)}`); };
     const usageOf = async (id) => (await t.db.many('SELECT envelope FROM run_usage_outbox ORDER BY id')).map((r) => (typeof r.envelope === 'string' ? JSON.parse(r.envelope) : r.envelope)).filter((u) => u.id.startsWith(`run:${id}:`));
 
+    await check('community machines are off until a person chooses them (12-13): official desk hosts only, then both', async () => {
+        const cai = ids.newId('user');
+        const before = await t.call('GET', '/api/v1/me/placement', as(cai));
+        assert.deepStrictEqual([before.status, before.json.community, before.json.official_only], [200, false, true]);
+        assert.match(before.json.explain, /could still look inside it/);
+        assert.strictEqual((await t.call('PUT', '/api/v1/me/placement', { ...as(cai), body: { community: 'yes' } })).status, 422);
+        assert.strictEqual((await t.call('GET', '/api/v1/me/placement', { token: null })).status, 401);
+        // The OpenVibe host is full: with official only, nothing else will do; with community on, the community host.
+        desks.state.busy.add(OPENVIBE);
+        const r = await t.call('POST', '/api/v1/sessions', { ...as(cai), body: { kind: 'browser', width: 1024, height: 700 } });
+        assert.strictEqual(r.status, 201, r.text);
+        await sessions.tick();
+        let s = (await t.call('GET', '/api/v1/sessions/' + r.json.id, as(cai))).json;
+        assert.strictEqual(s.state, 'placing', 'never a community host for someone who did not choose them');
+        const on = await t.call('PUT', '/api/v1/me/placement', { ...as(cai), body: { community: true } });
+        assert.deepStrictEqual([on.status, on.json.community], [200, true]);
+        await sessions.tick();
+        s = (await t.call('GET', '/api/v1/sessions/' + r.json.id, as(cai))).json;
+        assert.deepStrictEqual([s.state, s.placement.machine, s.placement.trust], ['running', SHARED, 'community']);
+        await sessions.finish(await sessions.get(r.json.id), 'ended', 'test complete');
+        desks.state.busy.delete(OPENVIBE);
+        desks.calls.length = 0;   // the checks below read the fake Bot's calls from their own start
+    });
+    // The people below use community hosts too: they chose them.
+    for (const p of [ada, bea]) assert.strictEqual((await t.call('PUT', '/api/v1/me/placement', { ...as(p), body: { community: true } })).status, 200);
+
     let ses;
     await check('a person opens a session: placed on a shared host (first-party first), its desk leased and running', async () => {
         const r = await t.call('POST', '/api/v1/sessions', { ...as(ada), body: { kind: 'browser', width: 1024, height: 700 } });

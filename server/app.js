@@ -67,7 +67,10 @@ function createApp(opts = {}) {
     // The dispatcher bridge to Bot (plan T14 step 6, server/dispatch/index.js): placement from the Fabric
     // offers and the job loop that sends, mirrors and cancels. It is off without OV_OAUTH_CLIENT_SECRET —
     // Run cannot mint the Bot token — and nothing runs until server/index.js calls its start().
-    const dispatch = opts.dispatch || createDispatcher({ config, db, store: require('./jobs/store'), events, stream, log, now, fetchImpl });
+    // Whose machines run a person's work (12-13): official only until they choose community machines too. One instance
+    // for the API, the sessions and the job placement, so a change is seen at once everywhere.
+    const placementChoices = require('./placement-choices').createPlacementChoices({ db, now });
+    const dispatch = opts.dispatch || createDispatcher({ config, db, store: require('./jobs/store'), events, stream, log, now, fetchImpl, choices: placementChoices });
     const membership = opts.membership || createProjectMembership(config, { fetchImpl, now });
     const fillNotifier = opts.fillNotifier || createFillNotifier(config, { fetchImpl, now });
     const apiAuth = createApiAuth({ config, keys, userAuth, membership, log });
@@ -85,7 +88,7 @@ function createApp(opts = {}) {
     const desks = opts.desks || createDeskClient({ config, fetchImpl, now });
     const broker = opts.broker || require('./compute/broker').createBroker({ config, db, desks, now, fetchImpl, log, ...(opts.computeAdapters ? { adapters: opts.computeAdapters } : {}),
         nodeOffers: opts.nodeOffers || (typeof dispatch.nodeOffers === 'function' ? () => dispatch.nodeOffers() : null) });
-    const sessions = opts.sessions || createSessions({ config, db, desks, outbox, now, log, broker, notifyFill: fillNotifier.notify });
+    const sessions = opts.sessions || createSessions({ config, db, desks, outbox, now, log, broker, notifyFill: fillNotifier.notify, choices: placementChoices });
     broker.attachSessions(async (id) => { const row = await sessions.get(id); if (row) await sessions.finish(row, 'ttl', 'compute rental budget exhausted'); });
     broker.attachJobs(async (machine) => {
         const jobs = require('./jobs/store');
@@ -170,6 +173,7 @@ function createApp(opts = {}) {
         fillApprovalRouter({ sessions, verifyFillToken: fillAuth.verify }),
         apiAuth.middleware,
         require('./compute/routes').computeRouter({ broker, config }),
+        require('./api/placement').placementRouter({ choices: placementChoices }),
         sessionsRouter({ sessions }),
         require('./api/races').racesRouter({ races, apiAuth }),
         v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, now, log }));
