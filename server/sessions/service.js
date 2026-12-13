@@ -30,7 +30,8 @@ const usage = require('../jobs/usage');
 const { TABLE: EVENTS_TABLE, ACTOR } = require('../events/outbox');
 
 const TRUST_ORDER = ['user-owned', 'first-party', 'partner', 'community'];
-const DEFAULT_TRUST = ['first-party', 'community'];
+// Official desk hosts by default; community ones only for a person who chose them (12-13, server/placement-choices.js).
+const DEFAULT_TRUST = ['first-party'];
 const STARTING_STALE_MS = 60_000;
 const OPERATION = 'browser.desk';
 // A whole desktop's time (contracts 0.433.0, 2026-11-14) is its own operation: a desktop costs a host about twice a browser.
@@ -46,7 +47,8 @@ class SessionError extends Error {
     constructor(status, code, detail) { super(detail || code); this.status = status; this.code = code; this.detail = detail; }
 }
 
-function createSessions({ config, db, desks, outbox, now = () => Date.now(), log = console, broker = null, notifyFill = async () => {} }) {
+function createSessions({ config, db, desks, outbox, now = () => Date.now(), log = console, broker = null, notifyFill = async () => {}, choices = null }) {
+    const placementChoices = choices || require('../placement-choices').createPlacementChoices({ db, now });
     const profiles = require('./profiles').createProfiles({ config, db, now, log });
     const cfg = config.sessions || {};
     const tickMs = cfg.tickMs || 2000;
@@ -472,7 +474,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         return hosts;
     }
     const forgetHosts = (subject) => { hostCache.delete(`browser:${subject}`); hostCache.delete(`desktop:${subject}`); };
-    function candidates(row, hosts) {
+    function candidates(row, hosts, community = false) {
         const live = hosts.filter((h) => h && h.online && Number(h.free) > 0 && typeof h.machine_id === 'string');
         if (row.task_origins !== null) {
             if (row.requirements && Array.isArray(row.requirements.trust) && !row.requirements.trust.includes('user-owned')) return [];
@@ -480,7 +482,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
                 .sort((a, b) => Number(b.free) - Number(a.free));
         }
         if (row.machine_asked) return live.filter((h) => h.machine_id === row.machine_asked && h.trust === 'user-owned');
-        const allowed = row.requirements && Array.isArray(row.requirements.trust) ? row.requirements.trust : DEFAULT_TRUST;
+        const named = row.requirements && Array.isArray(row.requirements.trust) ? row.requirements.trust : [...DEFAULT_TRUST, 'community'];
+        const allowed = community ? named : named.filter((t) => t !== 'community');
         return live.filter((h) => allowed.includes(h.trust))
             .sort((a, b) => (TRUST_ORDER.indexOf(a.trust) - TRUST_ORDER.indexOf(b.trust)) || (Number(b.free) - Number(a.free)));
     }
@@ -496,7 +499,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         let hosts;
         try { hosts = await hostsFor(bare(row.owner), row.kind); } catch (e) { if (!e.retryable) log.warn(`[Run] session ${row.id}: desk hosts: ${e.code}`); return row; }
         if (broker) hosts = await broker.available(hosts);
-        let list = candidates(row, hosts);
+        let list = candidates(row, hosts, await placementChoices.allowsCommunity(bare(row.owner)));
         let decision = null;
         if (row.compute_pool && broker) {
             decision = await broker.decide(row, hosts);

@@ -1,0 +1,44 @@
+'use strict';
+/**
+ * Whose machines run your work (the owner, 2026-12-13: "people can choose (by default as well) to only run on official
+ * OpenVibe hardware and that community can be risky so only use for tasks where it may not matter to you").
+ *
+ * Two kinds of machine serve other people (OpenVibe.Bot marks them; only the owner rank marks one official):
+ *   official   OpenVibe's own machines (trust first-party), and the companies OpenVibe rents from (partner, external)
+ *   community  someone else's computer lent through OpenVibe Link (trust community): each job runs in its own sandbox
+ *              as a separate user with none of its owner's sign-ins, but the person who owns that computer could still
+ *              look inside it, so it suits work where that would not matter to you.
+ *
+ * Everyone starts on official machines only. A person turns community machines on for themselves (PUT
+ * /api/v1/me/placement); a job or session with no person behind it (a service's own work) never goes to one. Your own
+ * machines (user-owned) are yours either way.
+ *
+ *   get(subject) → { community, updated_at }      allowsCommunity(subject) → boolean      set(subject, community)
+ */
+const SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
+
+function createPlacementChoices({ db, now = () => Date.now(), ttlMs = 30_000 }) {
+    const cache = new Map();
+    async function get(subject) {
+        const s = String(subject || '').replace(/^user:/, '');
+        if (!db || !SUBJECT.test(s)) return { community: false, updated_at: null };
+        const hit = cache.get(s);
+        if (hit && hit.at > now() - ttlMs) return hit.v;
+        const row = await db.maybe('SELECT community, updated_at FROM run_placement_choices WHERE subject = $1', [s]).catch(() => null);
+        const v = { community: !!(row && row.community), updated_at: row && row.updated_at != null ? Number(row.updated_at) : null };
+        cache.set(s, { v, at: now() });
+        if (cache.size > 10_000) cache.clear();
+        return v;
+    }
+    async function set(subject, community) {
+        const s = String(subject || '').replace(/^user:/, '');
+        if (!SUBJECT.test(s)) throw Object.assign(new Error('a person chooses for themselves'), { status: 403, code: 'run.placement.person_only' });
+        await db.query(`INSERT INTO run_placement_choices (subject, community, updated_at) VALUES ($1, $2, $3)
+            ON CONFLICT (subject) DO UPDATE SET community = EXCLUDED.community, updated_at = EXCLUDED.updated_at`, [s, !!community, now()]);
+        cache.delete(s);
+        return get(s);
+    }
+    return { get, set, allowsCommunity: async (subject) => (await get(subject)).community };
+}
+
+module.exports = { createPlacementChoices };

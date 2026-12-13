@@ -448,6 +448,26 @@ async function main() {
             bot.devices.delete(OTHER_DEVICE);
         });
 
+        await check('a community machine runs a person\'s job only once they chose community machines; a service\'s own job never (12-13)', async () => {
+            bot.devices.set(OTHER_DEVICE, { classes: ['function'] });
+            const cy = ids.newId('user');
+            const P = PROJECT();
+            t.network.members.set(`${P} ${cy}`, { role: 'owner' });
+            t.setOffers([offer({ offer_id: 'off_community', trust: 'community', provider: 'self', node_id: OTHER_DEVICE })]);
+            const asCy = async () => {
+                const r = await t.call('POST', '/api/v1/jobs', { body: t.request({}), token: t.network.signService({ sub: 'svc:codes', cap: ['run.job.submit', 'run.job.read'] }), headers: { 'X-OV-Subject': cy, 'X-OV-Project': P } });
+                assert.strictEqual(r.status, 201, r.text);
+                return r.json.job;
+            };
+            const settle = async (job) => (await t.dispatch.poll()).find((a) => a.job_id === job.id);
+            assert.strictEqual((await settle(await asCy())).state, 'queued', 'official only by default');
+            assert.strictEqual((await settle(await submit({}, { project: PROJECT() }))).state, 'queued', 'a service\'s own job: never community');
+            const chose = await t.call('PUT', '/api/v1/me/placement', { token: t.network.signUser({ subject: cy }), body: { community: true } });
+            assert.strictEqual(chose.status, 200, chose.text);
+            const placed = await settle(await asCy());
+            assert.deepStrictEqual([placed.state, placed.node_id], ['placed', OTHER_DEVICE], 'placed once they chose community machines');
+        });
+
         await check('placement A1: the line, the learned outcome once, and a cancelled job not counted', async () => {
             const cols = await t.db.many("SELECT column_name FROM information_schema.columns WHERE table_name = 'placement_outcomes' ORDER BY column_name");
             assert.deepStrictEqual(cols.map((c) => c.column_name), ['n_w', 'ok_w', 'option_key', 'person_id', 'step_kind', 'updated_at']);

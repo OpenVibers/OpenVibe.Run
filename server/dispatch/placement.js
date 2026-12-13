@@ -106,7 +106,9 @@ const personOf = (requester) => (/^user:(usr_[0-9A-HJKMNP-TV-Z]{26})$/.exec(Stri
  * createPlacement({ config, fetchImpl, now, log, providers }) → { choose, offers, status }. `providers` maps
  * the name of each external adapter that is on to the classes it runs ({ 'browser-provider': ['browser'] }).
  */
-function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now = () => Date.now(), log = console, providers = {}, outcomes = null, priors = null } = {}) {
+function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now = () => Date.now(), log = console, providers = {}, outcomes = null, priors = null, choices = null } = {}) {
+    // Whose machines (12-13, server/placement-choices.js): community machines only for a person who chose them.
+    const placementChoices = choices || require('../placement-choices').createPlacementChoices({ db, now });
     const { url } = config.network;
     const offersUrlOf = (kind) => `${url}/api/v1/offers?kind=${kind}`;
     const offersUrl = offersUrlOf('node');
@@ -205,6 +207,9 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
             const person = personOf(requester);
             if (!person || offer.owner !== person) return { ok: false, code: 'run.job.node_offline', detail: `machine ${nodeId} is not one of yours` };
         }
+        if (offer.trust === 'community' && !(await placementChoices.allowsCommunity(personOf(requester)))) {
+            return { ok: false, code: 'run.job.community_off', detail: `machine ${nodeId} is a community machine; turn on community machines to use it` };
+        }
         if (!(offer.capabilities || []).includes(want)) return { ok: false, code: 'run.job.worker_failed', detail: `machine ${nodeId} does not run ${runtimeClass} jobs` };
         if (!offer.health || offer.health.status !== 'up') return { ok: false, code: 'run.job.node_offline', detail: `machine ${nodeId} is not connected` };
         return { ok: true, offer };
@@ -241,6 +246,8 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
             && !EXTERNAL_PROVIDERS.has(o.provider)
             && trusted(o));
         const person = personOf(row.requester);
+        // Official machines unless this person chose community ones too; a service's own job never goes to one (12-13).
+        if (!(person && await placementChoices.allowsCommunity(person))) candidates = candidates.filter((o) => o.trust !== 'community');
         if (userOwnedNamed && person) {
             candidates.push(...(await ownedOffers()).filter((o) => o.owner === person && (o.capabilities || []).includes(want)
                 && !EXTERNAL_PROVIDERS.has(o.provider)));
