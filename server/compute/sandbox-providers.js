@@ -17,6 +17,8 @@ function createSandboxProviders({ config, fetchImpl = globalThis.fetch, now = Da
             return response.status === 204 ? {} : response.json();
         }
         return [name, {
+            // The machine pairs at boot with the join code Run passes as its environment (plan S12, 12-13).
+            joins: true,
             async quote({ gpu_mb = 0 } = {}) {
                 if (gpu_mb > 0) return []; // These four adapters provision CPU shapes only.
                 const usable = (p) => p.provider === name && p.expires_at > now() && p.hourly > 0 && Number.isFinite(p.hourly) && p.ram_mb >= 1024 && p.cpu >= 1;
@@ -30,9 +32,12 @@ function createSandboxProviders({ config, fetchImpl = globalThis.fetch, now = Da
                     const template = await call('GET', '/' + encodeURIComponent(pc().image), undefined, 'templates');
                     return quotes.filter(q => template.cpuCount === q.cpu && template.memoryMB === q.ram_mb);
                 }
+                // A Baseten machine cannot take the join code yet: its environment field is not confirmed, and a rental that
+                // cannot join is money for nothing. Quote only until it is (12-13).
+                if (name === 'baseten') return quotes.map(q => ({ ...q, provisionable: false, reason: 'its machines cannot take a join code yet' }));
                 return quotes;
             },
-            async provision(q, { label, image, runtime_ms = 3600000 }) {
+            async provision(q, { label, image, runtime_ms = 3600000, env = null }) {
                 const seconds = Math.ceil(runtime_ms / 1000);
                 let body;
                 if (name === 'baseten') body = { name: label, image, memory: q.ram_mb, cpu: q.cpu, region: q.region,
@@ -46,6 +51,10 @@ function createSandboxProviders({ config, fetchImpl = globalThis.fetch, now = Da
                 if (name === 'e2b') body = { templateID: image, timeout: seconds, cpuCount: q.cpu, autoPause: false, metadata: { name: label } };
                 if (name === 'fly') body = { name: label, region: q.region, config: { image, auto_destroy: true,
                     restart: { policy: 'no' }, guest: { cpu_kind: 'shared', cpus: q.cpu, memory_mb: q.ram_mb }, metadata: { rental: label } } };
+                // The join code as the machine's environment, each provider's own field (12-13).
+                if (env && name === 'daytona') body.env = env;
+                if (env && name === 'e2b') body.envVars = env;
+                if (env && name === 'fly') body.config.env = env;
                 const r = await call('POST', '', body);
                 return { id: name === 'baseten' ? r.name : name === 'e2b' ? r.sandboxID : r.id };
             },

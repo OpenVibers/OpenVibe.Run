@@ -67,6 +67,11 @@ function createDeskClient({ config, fetchImpl = globalThis.fetch, now = () => Da
     const m = (id) => encodeURIComponent(id);
     return {
         enabled,
+        /** A rented machine's single-use join code (Bot #rentals, plan S12): for the compute owner, one per rental. → pairing or null */
+        async rentalPairing(owner, rentalId) {
+            const out = await call('POST', '/api/v1/rentals/pairings', owner, { rental_id: rentalId });
+            return out && out.pairing && typeof out.pairing.code === 'string' ? out.pairing : null;
+        },
         note,
         async hosts(subject, kind = 'browser') {
             // A whole desktop's hosts are only those that lend desktops (Bot, contracts 0.433.0).
