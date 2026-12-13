@@ -377,6 +377,18 @@ function fakeDesks() {
         t.clock.offset += 1_000;
         await t.call('GET', `/api/v1/sessions/${s.id}/still`, as(bea));
         assert.strictEqual(acts(), before + 2, 'a new second captures again');
+        // 12-13: a desk that answers without a picture says why, in the machine's own words.
+        const realAct = desks.act;
+        desks.act = async (m, dk, sub, cmd) => (cmd.kind === 'screen'
+            ? { machine_id: m, desk: dk, id: cmd.id, result: 'nack', code: 'hardware', reason: 'no browser could start in the sandbox' }
+            : realAct.call(desks, m, dk, sub, cmd));
+        t.clock.offset += 1_000;
+        const why = await t.call('GET', `/api/v1/sessions/${s.id}/still`, as(bea));
+        desks.act = realAct;
+        assert.strictEqual(why.status, 404);
+        assert.match(why.text, /the desk sent no picture: hardware: no browser could start in the sandbox/);
+        t.clock.offset += 1_000;
+        assert.strictEqual((await t.call('GET', `/api/v1/sessions/${s.id}/still`, as(bea))).status, 200, 'and the next good frame shows again');
 
         assert.strictEqual((await t.call('GET', `/api/v1/sessions/${s.id}/still`, as(ada))).status, 404, 'another person: the same 404 as a missing session');
         assert.strictEqual((await t.call('GET', `/api/v1/sessions/${s.id}/still`, { token: null })).status, 404, 'a signed-out visitor: 404, never 401');
