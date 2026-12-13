@@ -3,7 +3,7 @@
 const shared = require('openvibe-shared/config');
 const { serviceAuth, capabilities, ids } = require('openvibe-contracts');
 const NAMES = ['baseten', 'daytona', 'e2b', 'fly'];
-const DEFAULTS = { enabled: false, api_key: '', monthly_cap: '0', max_concurrent: 0, allowed_kinds: [],
+const DEFAULTS = { enabled: false, api_key: '', monthly_cap: '0', session_cap: '0', max_concurrent: 0, allowed_kinds: [],
     image: '', region: '', project: '', extra_hourly: '0', costs_bounded: false,
     credit_amount: '0', credit_expires: '', promotion_expires: '', price_id: '' };
 const decimal = { type: 'string', pattern: '^(0|[1-9][0-9]*)(\\.[0-9]{1,6})?$' };
@@ -12,6 +12,8 @@ const SCHEMA = { type: 'object', additionalProperties: false, required: Object.k
     enabled: { type: 'boolean', title: 'Allow rentals', 'x-danger': true },
     api_key: { type: 'string', title: 'Provider API key', 'x-group': 'Credentials' },
     monthly_cap: { ...decimal, title: 'Monthly USD cap (gross charges, before credits)' },
+    // 12-13 (the owner: "$1 a session"): one rental never costs more than this; the broker shortens it to fit. 0 = no cap.
+    session_cap: { ...decimal, title: 'Per-session USD cap (0 = none; a rental is shortened to fit it)' },
     max_concurrent: { type: 'integer', minimum: 0, maximum: 10000 },
     allowed_kinds: { type: 'array', uniqueItems: true, items: { enum: ['function', 'code', 'browser', 'linux', 'desktop', 'gpu'] } },
     image: { type: 'string', maxLength: 300, title: 'Prepared worker image or template' },
