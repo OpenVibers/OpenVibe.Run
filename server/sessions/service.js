@@ -60,6 +60,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     const hostCache = new Map();   // subject → { at, hosts }
     const stills = new Map();      // session id → { at, bytes, type, width, height } (one second)
     const pending = new Map();     // session id → Promise of the frame being captured
+    const stillWarned = new Set(); // "session code" already logged: why a desk sent no picture, once each
     const fills = new Map();       // session id → active blind fill id; credential data is never held here
 
     const bare = (owner) => String(owner).replace(/^user:/, '');
@@ -443,7 +444,19 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
                 throw new SessionError(404, 'run.session.no_still', 'this session has no picture');
             }
             const d = r && r.result === 'ack' && r.data ? r.data : null;
-            if (!d || !d.content_b64 || !/^(jpeg|png)$/.test(String(d.format || ''))) throw new SessionError(404, 'run.session.no_still', 'the desk has not sent a frame yet');
+            if (!d || !d.content_b64 || !/^(jpeg|png)$/.test(String(d.format || ''))) {
+                // 12-13: say why, in the machine's own words, and log it once a session and code. Computer's live screen
+                // showed nothing on ov-node-01 for a whole minute and every still said only "not sent a frame yet".
+                const why = r && r.result !== 'ack' ? [r.code, r.reason].filter(Boolean).map(String).join(': ').slice(0, 300)
+                    : d ? `an answer with no picture (format ${String(d.format || 'none').slice(0, 20)})` : '';
+                const key = `${row.id} ${(r && (r.code || r.result)) || 'empty'}`;
+                if (why && !stillWarned.has(key)) {
+                    stillWarned.add(key);
+                    if (stillWarned.size > 1000) stillWarned.clear();
+                    log.warn(`[Run] session ${row.id}: no still from ${row.machine}: ${why}`);
+                }
+                throw new SessionError(404, 'run.session.no_still', why ? `the desk sent no picture: ${why}` : 'the desk has not sent a frame yet');
+            }
             const bytes = Buffer.from(String(d.content_b64), 'base64');
             if (!bytes.length) throw new SessionError(404, 'run.session.no_still', 'the desk sent no picture');
             const out = { at: now(), bytes, type: d.format === 'png' ? 'image/png' : 'image/jpeg', width: Number(d.width) || null, height: Number(d.height) || null, curtain: false };
