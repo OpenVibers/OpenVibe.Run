@@ -111,8 +111,23 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   if(cfg.dry_run || !cfg.enabled) return {dry_run:true,provider:q.provider,quote:q.id,hourly:q.hourly,currency:q.currency};
   const result=await reserve(pool,q); if(!result.rental) return result;
   const r=result.rental;
+  // A rented machine joins as the compute owner's own (plan S12, 12-13): an adapter that says joins:true gets a single-use
+  // join code from Bot (ref rental:<id>, ~10 minutes) as the machine's environment, and its image pairs with it at boot. It is
+  // the one credential that reaches a provider: a code for one machine the provider already hosts, spent on first use. No
+  // code, no rental: nothing was asked of the provider, so nothing is charged.
+  let env=null;
+  if(providers[q.provider]?.joins===true){
+   let join=null;
+   try { join=desks && typeof desks.rentalPairing==='function' ? await desks.rentalPairing(cfg.owner,r.id) : null; } catch { join=null; }
+   if(!join){
+    await db.query("UPDATE run_compute_rentals SET state='released',last_error='no join code from Bot; nothing rented' WHERE id=$1",[r.id]);
+    await journal('provision.no_join_code',{},r);
+    return {reason:'no join code from Bot; nothing rented'};
+   }
+   env={OV_NETWORK_URL:String(join.network_url||''),OV_PAIRING_ID:String(join.pairing_id||''),OV_PAIRING_CODE:String(join.code),OV_RENTAL_ID:r.id};
+  }
   try {
-   const remote=await providers[q.provider].provision(q,{label:r.id,image:cfg.providers[q.provider].image,runtime_ms:r.deadline-now()});
+   const remote=await providers[q.provider].provision(q,{label:r.id,image:cfg.providers[q.provider].image,runtime_ms:r.deadline-now(),...(env?{env}:{})});
    if(!remote?.id) throw new Error('no remote id');
    await db.query("UPDATE run_compute_rentals SET remote_id=$2,state='starting' WHERE id=$1",[r.id,String(remote.id)]);
    await journal('provision.accepted',{remote_id:String(remote.id)},r);
