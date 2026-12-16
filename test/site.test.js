@@ -41,6 +41,12 @@ const { boot, check, done } = require('./helpers/app');
                 const html = (await t.call('GET', p, { token: null })).text;
                 assert.ok(html.includes('OpenVibeNavbar.init({links:') && html.includes('"sessionUrl":"/auth/me","tokenUrl":"/auth/navbar-token"'), `${p}: the navbar knows Run's session`);
             }
+            // Run is a job runner: its legal pages say what it keeps, never that it stores media for other sites (UI note #1271).
+            const dmca = (await t.call('GET', '/dmca', { token: null })).text;
+            assert.ok(!dmca.includes('stores media for other OpenVibe sites'), 'not a media store');
+            assert.ok(dmca.includes('keeps what its users make for themselves'), 'what it keeps is its users');
+            const terms = (await t.call('GET', '/terms', { token: null })).text;
+            assert.ok(terms.includes('the jobs you send'), 'the terms name what Run keeps');
             const robots = await t.call('GET', '/robots.txt', { token: null });
             assert.match(robots.text, /Disallow: \/api\//);
             assert.match(robots.text, /Sitemap: .*\/sitemap\.xml/);
