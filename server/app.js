@@ -223,7 +223,13 @@ function createApp(opts = {}) {
           const send = res.send.bind(res);
           res.send = (body) => send(String(body).replace('try{OpenVibeNavbar.init({service:', `try{OpenVibeNavbar.init({links:${navLinks},${navSession},service:`));
           next();
-      }, legal.handler({ id: 'run', service: 'run', host: 'openvibe.run', name: home.SITE_NAME, profile: 'hosting' })); }
+      }, legal.handler({
+          id: 'run', service: 'run', host: 'openvibe.run', name: home.SITE_NAME,
+          // A job runner, not a media store: 'hosting' said Run "stores media for other OpenVibe sites" (12-16, UI note #1271).
+          profile: 'service',
+          what: 'OpenVibe.Run runs jobs on your own machine or on a node that can: one API and a project token. It places each job, streams its output and meters it per second.',
+          makes: ['the jobs you send', 'their output and logs', 'the projects and tokens you create', 'the machines you connect'],
+      })); }
     // The agent layer (openvibe-shared/agent-layer): /.well-known/agent.json, and the Markdown twins of the home
     // and the update log. Mounted after the page routes, so a browser keeps this site's own page (which names the
     // twin) and only a twin request reaches this renderer; before the fallback, so an unknown .md is a 404.
