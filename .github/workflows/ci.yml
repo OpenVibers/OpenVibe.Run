@@ -20,7 +20,12 @@ jobs:
     with:
       syntax-dirs: ''
       pin-drift: false
-      test: 'eval "$(node_modules/openvibe-sdk/scripts/test-services.sh up)" && npm run test:pg'
+      # Check the helper's exit status before eval: eval "" would mask startup failure.
+      test: |
+        service_exports="$(node_modules/openvibe-sdk/scripts/test-services.sh up)" || exit $?
+        eval "$service_exports" || exit $?
+        : "${OV_TEST_PG_URL:?missing PgBouncer URL}" "${OV_TEST_PG_DIRECT_URL:?missing PostgreSQL URL}" "${OV_TEST_VALKEY_URL:?missing Valkey URL}"
+        npm run test:pg
   # Secret scan (gitleaks) and dependency audit, shared by every OpenVibers repo (Track Q).
   security:
     uses: OpenVibers/OpenVibe.Shared/.github/workflows/security.yml@44bd0490abf91b942cc4ddf02099cb3afb3bf356
