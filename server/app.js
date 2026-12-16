@@ -215,10 +215,13 @@ function createApp(opts = {}) {
       // Shared's legal template starts the navbar without links, so /terms and /privacy showed its fallback
       // (Home, My Account, Themes) instead of Run's own pages. Add Run's list to that init call.
       const navLinks = JSON.stringify(home.NAV_LINKS);
+      // And Run's session: the template reads only the Network's ov_token, so a person signed in here saw Sign in
+      // (UI note #1367); with these the navbar asks openvibe.run, as on every other page.
+      const navSession = JSON.stringify(home.NAV_SESSION).slice(1, -1);
       app.get(legal.PATHS, (req, res, next) => {
           res.setHeader('Content-Security-Policy', home.HOME_CSP);
           const send = res.send.bind(res);
-          res.send = (body) => send(String(body).replace('try{OpenVibeNavbar.init({service:', `try{OpenVibeNavbar.init({links:${navLinks},service:`));
+          res.send = (body) => send(String(body).replace('try{OpenVibeNavbar.init({service:', `try{OpenVibeNavbar.init({links:${navLinks},${navSession},service:`));
           next();
       }, legal.handler({ id: 'run', service: 'run', host: 'openvibe.run', name: home.SITE_NAME, profile: 'hosting' })); }
     // The agent layer (openvibe-shared/agent-layer): /.well-known/agent.json, and the Markdown twins of the home
