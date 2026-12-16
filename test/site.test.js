@@ -35,6 +35,12 @@ const { boot, check, done } = require('./helpers/app');
         });
         await check('the legal pages, robots.txt, the sitemap, the icon and the manifest', async () => {
             for (const p of ['/terms', '/privacy', '/dmca']) assert.strictEqual((await t.call('GET', p, { token: null })).status, 200, p);
+            // The policy pages' navbar asks openvibe.run for the session, as every other page does (UI note #1367: a signed-in
+            // person saw Sign in there).
+            for (const p of ['/terms', '/privacy', '/dmca']) {
+                const html = (await t.call('GET', p, { token: null })).text;
+                assert.ok(html.includes('OpenVibeNavbar.init({links:') && html.includes('"sessionUrl":"/auth/me","tokenUrl":"/auth/navbar-token"'), `${p}: the navbar knows Run's session`);
+            }
             const robots = await t.call('GET', '/robots.txt', { token: null });
             assert.match(robots.text, /Disallow: \/api\//);
             assert.match(robots.text, /Sitemap: .*\/sitemap\.xml/);

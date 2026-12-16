@@ -72,6 +72,10 @@ const SUBMIT_EXAMPLE = `curl -X POST https://openvibe.run/api/v1/jobs \\
   -d '{"class":"function","artifact":{"name":"hello","version":"1.0.0"},"args":{"name":"world"},
        "limits":{"wall_ms":30000,"cpu_ms":30000,"mem_bytes":268435456},"ttl_ms":600000}'`;
 
+/** How the navbar finds the session on openvibe.run (its own cookie, not the Network's ov_token). The policy pages use it
+ *  too (12-16, UI note #1367: /terms, /privacy and /dmca showed Sign in to a signed-in person). */
+const NAV_SESSION = Object.freeze({ sessionUrl: '/auth/me', tokenUrl: '/auth/navbar-token', loginUrl: '/auth/login?next={path}', logoutUrl: '/auth/logout?next={url}', silentLogin: '/auth/login?silent=1&next={url}' });
+
 function renderHome({ config }) {
     const nav = {
         service: 'run',
@@ -265,4 +269,4 @@ function body() {
     });
 }
 
-module.exports = { renderHome, renderUpdates, renderNotFound, HOME_CSP, SITE_NAME, DESCRIPTION, FAQ, NAV_LINKS };
+module.exports = { renderHome, renderUpdates, renderNotFound, HOME_CSP, SITE_NAME, DESCRIPTION, FAQ, NAV_LINKS, NAV_SESSION };
