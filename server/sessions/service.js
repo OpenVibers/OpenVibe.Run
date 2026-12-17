@@ -33,6 +33,7 @@ const TRUST_ORDER = ['user-owned', 'first-party', 'partner', 'community'];
 // Official desk hosts by default; community ones only for a person who chose them (12-13, server/placement-choices.js).
 const DEFAULT_TRUST = ['first-party'];
 const STARTING_STALE_MS = 60_000;
+const SESSIONS_PER_TICK = 200;
 const OPERATION = 'browser.desk';
 // A whole desktop's time (contracts 0.433.0, 2026-11-14) is its own operation: a desktop costs a host about twice a browser.
 const OPERATION_DESKTOP = 'desktop.desk';
@@ -56,6 +57,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     const maxOpen = cfg.maxOpen || 3;
     let timer = null;
     let running = null;
+    let sweep = null;  // the cutoff and last key only; never retain a session row across ticks
     let again = null;
     const hostCache = new Map();   // subject → { at, hosts }
     const stills = new Map();      // session id → { at, bytes, type, width, height } (one second)
@@ -560,7 +562,16 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         }
         const dueResume = await db.many("SELECT id, session_id, agent_subject FROM run_session_fill_requests WHERE state IN ('ok','failed','expired') AND resumed_at IS NULL AND COALESCE(finished_at,expires_at) <= $1", [now() - 5000]);
         for (const fill of dueResume) await resumeFill(fill.id, fill.session_id, fill.agent_subject);
-        for (const row of await store.open(db)) {
+        // Work one bounded page at a time. Freeze the cutoff for the sweep so new arrivals
+        // cannot keep pushing its end back. One lookahead row avoids empty ticks on exact pages.
+        const through = sweep?.through ?? now();
+        const page = await store.open(db, SESSIONS_PER_TICK + 1, { through, after: sweep });
+        if (page.length > SESSIONS_PER_TICK) {
+            page.pop();
+            const last = page.at(-1);
+            sweep = { through, created_at: last.created_at, id: last.id };
+        } else sweep = null;
+        for (const row of page) {
             try {
                 if (row.state === 'placing') { await place(row); continue; }
                 if (row.state === 'starting') {

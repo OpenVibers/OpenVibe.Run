@@ -103,7 +103,13 @@ async function listOf(db, owner, { state = 'running', limit = 20, cursor = null 
     return { rows: page, next: more ? page[page.length - 1].id : null };
 }
 
-const open = async (db, limit = 200) => (await db.many("SELECT * FROM run_sessions WHERE state <> 'ended' ORDER BY created_at LIMIT $1", [limit])).map(fromDb);
+// Keyset pagination: ended rows can disappear between ticks, and many sessions may share a millisecond.
+async function open(db, limit = 200, { through = Number.MAX_SAFE_INTEGER, after = null } = {}) {
+    const cursor = after ? ' AND (created_at, id) > ($3, $4)' : '';
+    const args = after ? [limit, through, after.created_at, after.id] : [limit, through];
+    return (await db.many(`SELECT * FROM run_sessions WHERE state <> 'ended' AND created_at <= $2${cursor}
+        ORDER BY created_at, id LIMIT $1`, args)).map(fromDb);
+}
 
 /** How many sessions a person holds open now (the per-person cap). */
 const openCount = async (db, owner) => Number((await db.one("SELECT count(*)::int AS n FROM run_sessions WHERE owner = $1 AND state <> 'ended'", [owner])).n);
