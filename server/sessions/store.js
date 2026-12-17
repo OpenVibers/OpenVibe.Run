@@ -7,7 +7,7 @@
  *   insert(db, row)                → the row, or the earlier one with the same (owner, idempotency_key)
  *   get(db, id) / listOf(db, owner, { state, limit, cursor })
  *   open(db, limit)                → sessions not ended, oldest first (the tick's work)
- *   update(t, id, fields)          → the row after the change
+ *   update(t, id, fields, expected) → the row after the change; null if an expected placement no longer matches
  */
 const crypto = require('crypto');
 const { ids } = require('openvibe-contracts');
@@ -108,16 +108,38 @@ const open = async (db, limit = 200) => (await db.many("SELECT * FROM run_sessio
 /** How many sessions a person holds open now (the per-person cap). */
 const openCount = async (db, owner) => Number((await db.one("SELECT count(*)::int AS n FROM run_sessions WHERE owner = $1 AND state <> 'ended'", [owner])).n);
 
-async function update(t, id, fields) {
+// One statement: an old command may record activity, but only its still-current lease can be renewed.
+// Rows created before control leases use the same default lease that controlLease supplied at dispatch.
+async function noteCommand(db, id, lease, at, expires) {
+    await db.exec(`UPDATE run_sessions SET last_used_at = GREATEST(last_used_at, $2), updated_at = GREATEST(updated_at, $2),
+        control_lease = CASE
+            WHEN COALESCE(control_lease, $3::jsonb)->'seq' = $3::jsonb->'seq'
+             AND COALESCE(control_lease, $3::jsonb)->'holder' = $3::jsonb->'holder'
+             AND (COALESCE(control_lease, $3::jsonb)->>'expires_ms')::bigint > $2
+             AND (COALESCE(control_lease, $3::jsonb)->>'expires_ms')::bigint < $4
+            THEN jsonb_set(COALESCE(control_lease, $3::jsonb), '{expires_ms}', to_jsonb($4::bigint))
+            ELSE control_lease END
+        WHERE id = $1 AND state = 'running'`, [id, at, JSON.stringify(lease), expires]);
+}
+
+async function update(t, id, fields, expected = null) {
     const label = require('./link-egress').goingOutThrough(id);
     if (label) fields = { ...fields, egress_label: label };
     const cols = Object.keys(fields).filter((k) => COLUMNS.includes(k) && k !== 'id');
     if (!cols.length) return get(t, id);
     const vals = cols.map((c) => (JSON_COLUMNS.has(c) && fields[c] != null ? JSON.stringify(fields[c]) : fields[c]));
     // A late placement reply must never revive a session after its owner ended it.
-    const row = await t.maybe(`UPDATE run_sessions SET ${cols.map((c, i) => `${c} = $${i + 2}`).join(', ')} WHERE id = $1 AND state <> 'ended' RETURNING *`, [id, ...vals]) || await t.maybe('SELECT * FROM run_sessions WHERE id = $1', [id]);
+    const args = [id, ...vals];
+    let guard = '';
+    if (expected) {
+        const n = args.length;
+        args.push(expected.state, expected.machine, expected.desk);
+        guard = ` AND state = $${n + 1} AND machine IS NOT DISTINCT FROM $${n + 2} AND desk IS NOT DISTINCT FROM $${n + 3}`;
+    }
+    const row = await t.maybe(`UPDATE run_sessions SET ${cols.map((c, i) => `${c} = $${i + 2}`).join(', ')} WHERE id = $1 AND state <> 'ended'${guard} RETURNING *`, args)
+        || (expected ? null : await t.maybe('SELECT * FROM run_sessions WHERE id = $1', [id]));
     if (row?.state === 'ended') void require('./link-egress').revokeKnownSession(id).catch(() => {});
     return fromDb(row);
 }
 
-module.exports = { present, insert, get, listOf, open, openCount, update, newSessionId, deskOf, digestOf, deskSeconds };
+module.exports = { present, insert, get, listOf, open, openCount, update, noteCommand, newSessionId, deskOf, digestOf, deskSeconds };

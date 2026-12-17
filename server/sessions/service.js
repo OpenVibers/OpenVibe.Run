@@ -152,15 +152,20 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     async function finish(row, reason, detail = null, options = {}) {
         return row && row.actor_id ? profiles.lock(row.owner, row.actor_id, async () => finishLocked(await store.get(db, row.id), reason, detail, options)) : finishLocked(row, reason, detail, options);
     }
+    async function releaseDesk(row) {
+        try { await desks.end(row.machine, row.desk, bare(row.owner)); }
+        catch (e) { log.warn(`[Run] session ${row.id}: the desk did not end cleanly (${e.code || e.message})`); }
+    }
     async function finishLocked(row, reason, detail = null, { release = true } = {}) {
         if (!row || row.state === 'ended') return row;
-        if (release && row.machine && row.desk && desks.enabled) {
+        const running = row.state === 'running';
+        if (release && running && row.machine && row.desk && desks.enabled) {
             if (row.actor_id) {
                 try { await saveProfile(row, true); } catch { detail = 'The last sign-in changes could not be saved; the earlier saved copy is kept.'; }
             }
-            try { await desks.end(row.machine, row.desk, bare(row.owner)); } catch (e) { log.warn(`[Run] session ${row.id}: the desk did not end cleanly (${e.code || e.message})`); }
+            await releaseDesk(row);
         }
-        return db.tx(async (t) => {
+        const stopped = await db.tx(async (t) => {
             const fresh = await store.get(t, row.id);
             if (!fresh || fresh.state === 'ended') return fresh;
             const ended = { ...fresh, state: 'ended', ended_at: now(), end_reason: reason, end_detail: detail ? String(detail).slice(0, 500) : null };
@@ -170,6 +175,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             await emit(t, saved, 'run.session.ended');
             return saved;
         });
+        // A placement may acquire its machine after Stop reads the row. Mark it terminal before
+        // attempting cleanup: a later successful Bot reply will then clean up its own lease.
+        if (release && !running && stopped?.machine && stopped.desk && desks.enabled) await releaseDesk(stopped);
+        return stopped;
     }
 
     const HOLDER_MS = 60_000;
@@ -205,6 +214,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     async function controlLease(row) {
         let lease = row.control_lease || { thing: `run.session:${row.id}`, holder: ownerHolder(row), since_ms: Number(row.created_at), expires_ms: Number(row.created_at) + HOLDER_MS, watchers: [], seq: 1 };
         contracts.assertValid('common.control-lease@1', lease);
+        // History has no live controller. Reading it must not try to persist an expiry on a terminal row.
+        if (row.state === 'ended') return { ...lease, holder: { kind: 'nobody', subject: null }, since_ms: row.ended_at, expires_ms: null };
         if (lease.expires_ms != null && lease.expires_ms <= now()) {
             lease = { ...lease, holder: { kind: 'nobody', subject: null }, since_ms: now(), expires_ms: null, seq: lease.seq + 1 };
             row = await saveLease(row, lease, 'expired');
@@ -270,9 +281,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             const ended = await finish(row, 'host_lost', 'its machine no longer holds the desk', { release: false });
             return { session_id: row.id, id, result: 'refused', code: 'run.session.host_lost', reason: 'the session\'s machine went away', state: ended ? ended.state : 'ended', delivery: 'not_delivered', retry: { safe: true, reason: 'The machine no longer holds this desk' } };
         }
-        const renewed = { ...lease, expires_ms: now() + HOLDER_MS };
-        if (renewed.expires_ms !== lease.expires_ms) await store.update(db, row.id, { control_lease: renewed, last_used_at: now(), updated_at: now() });
-        else await store.update(db, row.id, { last_used_at: now(), updated_at: now() });
+        const at = now();
+        await store.noteCommand(db, row.id, lease, at, at + HOLDER_MS);
         const out = { session_id: row.id, id: String(r.id || id).slice(0, 64), result: RESULTS.has(r.result) ? r.result : 'expired', state: 'running' };
         if (r.code != null) out.code = String(r.code).slice(0, 80);
         if (r.reason != null) out.reason = String(r.reason).slice(0, 1000);
@@ -507,6 +517,31 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         ...(h.shared ? ['each desk there runs in its own sandbox'] : []),
     ];
 
+    // Both a lease reply and recovery of a stale start must still own the exact placement.
+    // Never send a start event for an ended session or hold a transaction open across Bot calls.
+    async function startLeasedDesk(row, recovering = false) {
+        if (row.actor_id) {
+            const current = await store.get(db, row.id);
+            if (!current || current.state === 'ended') { await releaseDesk(row); return current; }
+            if (current.state !== 'starting' || current.machine !== row.machine || current.desk !== row.desk) return current;
+            try { await profileCommand(row, 'profile_import', { profile: await profiles.read(row.owner, row.actor_id) }); }
+            catch (e) {
+                if (recovering) throw e;
+                await releaseDesk(row);
+                return finish(row, 'unplaceable', 'Saved sign-ins could not be opened on this computer.', { release: false });
+            }
+        }
+        const started = await db.tx(async (t) => {
+            const saved = await store.update(t, row.id, { state: 'running', started_at: row.started_at || now(), last_used_at: now(), lease_checked_at: now(), updated_at: now() }, row);
+            if (saved) await emit(t, saved, 'run.session.started');
+            return saved;
+        });
+        if (started) return started;
+        const current = await store.get(db, row.id);
+        if (!current || current.state === 'ended') await releaseDesk(row);
+        return current;
+    }
+
     async function place(row) {
         if (now() - row.created_at >= row.ttl_s * 1000) return finish(row, 'unplaceable', 'no machine had room before the session\'s time ran out', { release: false });
         let hosts;
@@ -524,30 +559,22 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         }
         const desk = store.deskOf(row.id);
         for (const h of list) {
-            await store.update(db, row.id, { state: 'starting', machine: h.machine_id, desk, trust: h.trust, offer_id: h.shared ? `desk:${h.machine_id}` : null, reasons: [...reasonsOf(row, h), ...(decision ? [...decision.reasons, `estimated ${decision.hourly} ${decision.currency}/hour`] : [])], compute_decision: decision, updated_at: now() });
+            const starting = await store.update(db, row.id, { state: 'starting', machine: h.machine_id, desk, trust: h.trust, offer_id: h.shared ? `desk:${h.machine_id}` : null, reasons: [...reasonsOf(row, h), ...(decision ? [...decision.reasons, `estimated ${decision.hourly} ${decision.currency}/hour`] : [])], compute_decision: decision, updated_at: now() }, row);
+            if (!starting) return store.get(db, row.id);
             let lease;
             try {
                 lease = await desks.lease(h.machine_id, bare(row.owner), { session: row.id, desk, kind: row.kind === 'desktop' ? 'desktop' : 'browser', width: row.width, height: row.height,
                     ...(row.task_origins !== null ? { origins: row.task_origins } : {}) });
             } catch (e) {
-                await store.update(db, row.id, { state: 'placing', machine: null, desk: null, trust: null, offer_id: null, reasons: [], updated_at: now() });
+                await store.update(db, row.id, { state: 'placing', machine: null, desk: null, trust: null, offer_id: null, reasons: [], updated_at: now() }, starting);
                 forgetHosts(bare(row.owner));
                 if (e.code === 'bot.machine_busy' || e.code === 'bot.kind_unavailable' || e.code === 'bot.desk_busy' || e.retryable) continue;
                 if (e.code === 'bot.desk_failed') continue;
                 log.warn(`[Run] session ${row.id}: lease on ${h.machine_id} refused: ${e.code}`);
                 continue;
             }
-            if (!lease) { await store.update(db, row.id, { state: 'placing', machine: null, desk: null, trust: null, offer_id: null, reasons: [], updated_at: now() }); continue; }
-            if (row.actor_id) {
-                const current = await store.get(db, row.id);
-                try { await profileCommand(current, 'profile_import', { profile: await profiles.read(row.owner, row.actor_id) }); }
-                catch (e) { await desks.end(h.machine_id, desk, bare(row.owner)); return finish(current, 'unplaceable', 'Saved sign-ins could not be opened on this computer.', { release: false }); }
-            }
-            return db.tx(async (t) => {
-                const saved = await store.update(t, row.id, { state: 'running', started_at: now(), last_used_at: now(), lease_checked_at: now(), updated_at: now() });
-                await emit(t, saved, 'run.session.started');
-                return saved;
-            });
+            if (!lease) { await store.update(db, row.id, { state: 'placing', machine: null, desk: null, trust: null, offer_id: null, reasons: [], updated_at: now() }, starting); continue; }
+            return startLeasedDesk(starting);
         }
         return store.get(db, row.id);
     }
@@ -567,10 +594,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
                     if (now() - row.updated_at < STARTING_STALE_MS) continue;
                     const lease = row.machine && row.desk ? await desks.get(row.machine, row.desk, bare(row.owner)).catch(() => undefined) : null;
                     if (lease === undefined) continue;
-                    if (lease) {
-                        if (row.actor_id) await profileCommand(row, 'profile_import', { profile: await profiles.read(row.owner, row.actor_id) });
-                        await db.tx(async (t) => { const s = await store.update(t, row.id, { state: 'running', started_at: row.started_at || now(), last_used_at: now(), lease_checked_at: now(), updated_at: now() }); await emit(t, s, 'run.session.started'); });
-                    } else await store.update(db, row.id, { state: 'placing', machine: null, desk: null, trust: null, offer_id: null, reasons: [], updated_at: now() });
+                    if (lease) await startLeasedDesk(row, true);
+                    else await store.update(db, row.id, { state: 'placing', machine: null, desk: null, trust: null, offer_id: null, reasons: [], updated_at: now() }, row);
                     continue;
                 }
                 // running
