@@ -219,6 +219,7 @@ function createApp(opts = {}) {
       // (UI note #1367); with these the navbar asks openvibe.run, as on every other page.
       const navSession = JSON.stringify(home.NAV_SESSION).slice(1, -1);
       app.get(legal.PATHS, (req, res, next) => {
+          if (wantsTwin(req)) return next('route');
           res.setHeader('Content-Security-Policy', home.HOME_CSP);
           const send = res.send.bind(res);
           res.send = (body) => send(String(body).replace('try{OpenVibeNavbar.init({service:', `try{OpenVibeNavbar.init({links:${navLinks},${navSession},service:`));
