@@ -24,6 +24,8 @@ const KEY = require('crypto').randomBytes(16).toString('hex');
                 const acc = await t.call('GET', p, { token: null, headers: { Accept: 'text/markdown' } });
                 assert.match(acc.headers.get('content-type') || '', /^text\/markdown/, `${p} negotiates Markdown`);
                 assert.match(acc.headers.get('vary') || '', /Accept/i, `${p} varies on Accept`);
+                const html = await t.call('GET', p, { token: null, headers: { Accept: 'text/html' } });
+                assert.match(html.headers.get('vary') || '', /Accept/i, `${p} varies on Accept for HTML too`);
             }
             assert.ok(r.text.includes('\n## Optional\n'), 'llms.txt has an Optional section');
             assert.ok(r.text.includes('https://openvibe.services/docs/api/run'));
