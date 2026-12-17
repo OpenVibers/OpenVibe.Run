@@ -13,7 +13,7 @@ const KEY = require('crypto').randomBytes(16).toString('hex');
 (async () => {
     const t = await boot();
     try {
-        await check('/llms.txt answers 200 text/plain with the site name, and lists no API, admin, job or stream URL', async () => {
+        await check('/llms.txt answers 200 text/plain with public references and no private job, admin or stream URL', async () => {
             const r = await t.call('GET', '/llms.txt', { token: null });
             assert.strictEqual(r.status, 200);
             assert.match(r.headers.get('content-type'), /^text\/plain/);
@@ -21,7 +21,15 @@ const KEY = require('crypto').randomBytes(16).toString('hex');
             assert.ok(r.text.includes('http://run.test/index.md'), 'home link points at its Markdown twin');
             assert.ok(r.text.includes('http://run.test/terms'));
             assert.ok(r.text.includes('\n## Optional\n'), 'llms.txt has an Optional section');
-            assert.ok(!/\/api\/|\/internal\/|\/admin|\/jobs|\/stream/.test(r.text), 'no machine route is listed');
+            assert.ok(r.text.includes('https://openvibe.services/docs/api/run'));
+            assert.ok(r.text.includes('http://run.test/openapi.json'));
+            assert.ok(!/\/internal\/|\/admin|\/jobs|\/stream/.test(r.text), 'no private or machine route is listed');
+            const m = await t.call('GET', '/.well-known/agent.json', { token: null });
+            assert.strictEqual(m.status, 200);
+            const agent = JSON.parse(m.text);
+            assert.strictEqual(agent.docs, 'https://openvibe.services/docs/api/run');
+            assert.strictEqual(agent.openapi, 'https://openvibe.run/openapi.json');
+            assert.ok(!Object.hasOwn(agent, 'mcp'), 'Run does not own a native MCP endpoint');
         });
         await check('/llms-full.txt answers 200 text/plain within maxBytes and carries the front page text', async () => {
             const r = await t.call('GET', '/llms-full.txt', { token: null });
