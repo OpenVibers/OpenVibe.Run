@@ -14,7 +14,7 @@ const { ids } = require('openvibe-contracts');
 
 const COLUMNS = ['id', 'owner', 'via', 'kind', 'state', 'width', 'height', 'ttl_s', 'idle_s', 'machine_asked', 'requirements', 'idempotency_key', 'task_origins',
     'compute_pool', 'compute_strategy', 'compute_decision', 'request_digest', 'machine', 'desk', 'trust', 'offer_id', 'reasons', 'created_at', 'started_at', 'last_used_at', 'ended_at', 'end_reason',
-    'end_detail', 'metered_minutes', 'lease_checked_at', 'task_id', 'curtain', 'control_lease', 'template', 'actor_id', 'egress_label', 'updated_at'];
+    'end_detail', 'metered_minutes', 'lease_checked_at', 'desk_cleanup_after', 'task_id', 'curtain', 'control_lease', 'template', 'actor_id', 'egress_label', 'updated_at'];
 const JSON_COLUMNS = new Set(['requirements', 'reasons', 'compute_decision', 'control_lease', 'task_origins']);
 
 const iso = (ms) => (ms == null ? null : new Date(Number(ms)).toISOString());
@@ -71,7 +71,7 @@ const fromDb = (row) => {
     if (!row) return null;
     const out = { ...row };
     for (const k of JSON_COLUMNS) out[k] = json(row[k], k === 'reasons' ? [] : null);
-    for (const k of ['created_at', 'started_at', 'last_used_at', 'ended_at', 'lease_checked_at', 'updated_at']) if (out[k] != null) out[k] = Number(out[k]);
+    for (const k of ['created_at', 'started_at', 'last_used_at', 'ended_at', 'lease_checked_at', 'desk_cleanup_after', 'updated_at']) if (out[k] != null) out[k] = Number(out[k]);
     return out;
 };
 
@@ -87,6 +87,15 @@ async function insert(db, row) {
 }
 
 const get = async (db, id) => fromDb(await db.maybe('SELECT * FROM run_sessions WHERE id = $1', [id]));
+const lock = async (t, id) => fromDb(await t.maybe('SELECT * FROM run_sessions WHERE id = $1 FOR UPDATE', [id]));
+
+async function dueDeskCleanup(db, now) {
+    return (await db.many("SELECT * FROM run_sessions WHERE state = 'ended' AND desk_cleanup_after <= $1 ORDER BY desk_cleanup_after, id LIMIT 4", [now])).map(fromDb);
+}
+async function advanceDeskCleanup(db, id, previous, next) {
+    return Boolean(await db.maybe("UPDATE run_sessions SET desk_cleanup_after = $3 WHERE id = $1 AND state = 'ended' AND desk_cleanup_after = $2 RETURNING id", [id, previous, next]));
+}
+
 
 /** The owner's sessions, newest first: state running (placing, starting or running; the default), ended, or all. */
 async function listOf(db, owner, { state = 'running', limit = 20, cursor = null } = {}) {
@@ -142,4 +151,4 @@ async function update(t, id, fields, expected = null) {
     return fromDb(row);
 }
 
-module.exports = { present, insert, get, listOf, open, openCount, update, noteCommand, newSessionId, deskOf, digestOf, deskSeconds };
+module.exports = { present, insert, get, lock, listOf, open, openCount, dueDeskCleanup, advanceDeskCleanup, update, noteCommand, newSessionId, deskOf, digestOf, deskSeconds };

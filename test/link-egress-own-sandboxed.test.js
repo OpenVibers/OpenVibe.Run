@@ -24,7 +24,7 @@ const store = require('../server/sessions/store');
             { machine_id: plainOwn, trust: 'user-owned', shared: false, online: true },
         ] });
         if (url.includes('/internal/egress/')) return options.method === 'PUT' ? json({ mode: 'direct' }) : new Response(null, { status: 204 });
-        return json({ shared: false });
+        return json({ ...JSON.parse(options.body), machine_id: url.includes(sandboxedOwn) ? sandboxedOwn : plainOwn, shared: false });
     } });
     await client.hosts(owner);
     const s1 = `ses_${ids.ulid()}`;

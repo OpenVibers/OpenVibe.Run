@@ -33,6 +33,7 @@ const TRUST_ORDER = ['user-owned', 'first-party', 'partner', 'community'];
 // Official desk hosts by default; community ones only for a person who chose them (12-13, server/placement-choices.js).
 const DEFAULT_TRUST = ['first-party'];
 const STARTING_STALE_MS = 60_000;
+const DESK_CLEANUP_RETRY_MS = 60_000;
 const OPERATION = 'browser.desk';
 // A whole desktop's time (contracts 0.433.0, 2026-11-14) is its own operation: a desktop costs a host about twice a browser.
 const OPERATION_DESKTOP = 'desktop.desk';
@@ -153,11 +154,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         return row && row.actor_id ? profiles.lock(row.owner, row.actor_id, async () => finishLocked(await store.get(db, row.id), reason, detail, options)) : finishLocked(row, reason, detail, options);
     }
     async function releaseDesk(row) {
-        try { await desks.end(row.machine, row.desk, bare(row.owner)); }
+        try { await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id }); }
         catch (e) { log.warn(`[Run] session ${row.id}: the desk did not end cleanly (${e.code || e.message})`); }
     }
-    async function finishLocked(row, reason, detail = null, { release = true } = {}) {
+    async function finishLocked(row, reason, detail = null, { release = true, expectedLease = null, expectedPlacement = null } = {}) {
         if (!row || row.state === 'ended') return row;
+        if (expectedPlacement && (!samePlacement(row, expectedPlacement) || row.state !== expectedPlacement.state)) return row;
         const running = row.state === 'running';
         if (release && running && row.machine && row.desk && desks.enabled) {
             if (row.actor_id) {
@@ -166,18 +168,23 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             await releaseDesk(row);
         }
         const stopped = await db.tx(async (t) => {
-            const fresh = await store.get(t, row.id);
+            const fresh = await store.lock(t, row.id);
             if (!fresh || fresh.state === 'ended') return fresh;
+            if (expectedPlacement && (!samePlacement(fresh, expectedPlacement) || fresh.state !== expectedPlacement.state)) return fresh;
+            if (expectedLease && (!samePlacement(fresh, row) || !sameEpoch(leaseOf(fresh), expectedLease))) return fresh;
             const ended = { ...fresh, state: 'ended', ended_at: now(), end_reason: reason, end_detail: detail ? String(detail).slice(0, 500) : null };
             const metered = await meter(t, ended, { final: true });
-            const saved = await store.update(t, row.id, { state: 'ended', ended_at: ended.ended_at, end_reason: reason, end_detail: ended.end_detail, metered_minutes: metered, updated_at: now() });
+            // Stop may not have seen a POST which Bot has accepted but not answered. Preserve the
+            // terminal tuple and arrange a delayed, durable cleanup as well as the immediate attempt.
+            const cleanupAt = release && fresh.state === 'starting' && fresh.machine && fresh.desk ? ended.ended_at + STARTING_STALE_MS : null;
+            const saved = await store.update(t, row.id, { state: 'ended', ended_at: ended.ended_at, end_reason: reason, end_detail: ended.end_detail, metered_minutes: metered, desk_cleanup_after: cleanupAt, updated_at: now() });
             stills.delete(row.id);
             await emit(t, saved, 'run.session.ended');
             return saved;
         });
         // A placement may acquire its machine after Stop reads the row. Mark it terminal before
         // attempting cleanup: a later successful Bot reply will then clean up its own lease.
-        if (release && !running && stopped?.machine && stopped.desk && desks.enabled) await releaseDesk(stopped);
+        if (release && !running && stopped?.state === 'ended' && stopped.machine && stopped.desk && desks.enabled) await releaseDesk(stopped);
         return stopped;
     }
 
@@ -192,77 +199,123 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!kind || !subject) throw new SessionError(403, 'run.session.control_holder', 'the caller is not a named controller');
         return { kind, subject };
     }
-    async function saveLease(row, lease, reason) {
+    const leaseOf = (row) => row.control_lease || { thing: `run.session:${row.id}`, holder: ownerHolder(row), since_ms: Number(row.created_at), expires_ms: Number(row.created_at) + HOLDER_MS, watchers: [], seq: 1 };
+    const sameEpoch = (a, b) => a.seq === b.seq && sameHolder(a.holder, b.holder);
+    const samePlacement = (a, b) => a && a.owner === b.owner && a.machine === b.machine && a.desk === b.desk;
+    const expired = (lease) => lease.expires_ms != null && lease.expires_ms <= now();
+    const fillActiveSql = "SELECT id FROM run_session_fill_requests WHERE session_id = $1 AND (state IN ('pending','running') OR (state IN ('ok','failed','expired') AND resumed_at IS NULL)) LIMIT 1";
+    const noControl = () => new SessionError(403, 'run.session.control_held', 'only the current control holder may send commands');
+    const notRunning = () => new SessionError(409, 'run.session.not_running', 'the session has ended or its desk is not running');
+    const fillActive = () => new SessionError(423, 'run.fill.in_progress', 'control is paused while a sign-in fill is active');
+
+    // Call only while holding the session-row lock. This sequences the lease and its audit
+    // together; a stale caller cannot write a second holder with the same sequence.
+    async function persistLease(t, row, lease, reason) {
         contracts.assertValid('common.control-lease@1', lease);
-        return db.tx(async (t) => {
-            const fresh = await store.get(t, row.id);
-            if (!fresh || fresh.state === 'ended') throw new SessionError(409, 'run.session.not_running', 'the session has ended');
-            const saved = await store.update(t, row.id, { control_lease: lease, updated_at: now() });
-            const prepared = outbox.events.prepare({
-                event_type: 'run.session.control_lease_changed', version: 1, source: 'run', actor: ACTOR,
-                timestamp: new Date(now()).toISOString(), subject: { type: 'session', id: row.id },
-                visibility: 'internal', priority: 'low', payload: { session_id: row.id, reason, lease },
-            }, { now: now() });
-            contracts.assertValid('events.event-envelope@1', prepared);
-            await t.maybe(`INSERT INTO ${EVENTS_TABLE} (event_id, envelope, created_at) VALUES ($1, $2, $3) ON CONFLICT (event_id) DO NOTHING RETURNING id`,
-                [`run:${row.id}:control-lease:${lease.seq}`, JSON.stringify(prepared), now()]);
-            await t.maybe(`INSERT INTO run_session_actions (session_id,command_id,kind,action,actor_kind,actor_subject,result,created_at)
-                VALUES ($1,$2,'control',$3,$4,$5,'ack',$6) RETURNING id`, [row.id,`control:${lease.seq}`,reason,lease.holder.kind,lease.holder.subject || '',now()]);
-            return saved;
-        });
+        await store.update(t, row.id, { control_lease: lease, updated_at: now() });
+        const prepared = outbox.events.prepare({
+            event_type: 'run.session.control_lease_changed', version: 1, source: 'run', actor: ACTOR,
+            timestamp: new Date(now()).toISOString(), subject: { type: 'session', id: row.id },
+            visibility: 'internal', priority: 'low', payload: { session_id: row.id, reason, lease },
+        }, { now: now() });
+        contracts.assertValid('events.event-envelope@1', prepared);
+        await t.maybe(`INSERT INTO ${EVENTS_TABLE} (event_id, envelope, created_at) VALUES ($1, $2, $3) ON CONFLICT (event_id) DO NOTHING RETURNING id`,
+            [`run:${row.id}:control-lease:${lease.seq}`, JSON.stringify(prepared), now()]);
+        await t.maybe(`INSERT INTO run_session_actions (session_id,command_id,kind,action,actor_kind,actor_subject,result,created_at)
+            VALUES ($1,$2,'control',$3,$4,$5,'ack',$6) RETURNING id`, [row.id,`control:${lease.seq}`,reason,lease.holder.kind,lease.holder.subject || '',now()]);
+        return lease;
+    }
+    async function expireLocked(t, row) {
+        const lease = leaseOf(row);
+        if (row.state === 'ended') return { ...lease, holder: { kind: 'nobody', subject: null }, since_ms: row.ended_at, expires_ms: null };
+        if (!expired(lease)) return lease;
+        return persistLease(t, row, { ...lease, holder: { kind: 'nobody', subject: null }, since_ms: now(), expires_ms: null, seq: lease.seq + 1 }, 'expired');
     }
     async function controlLease(row) {
-        let lease = row.control_lease || { thing: `run.session:${row.id}`, holder: ownerHolder(row), since_ms: Number(row.created_at), expires_ms: Number(row.created_at) + HOLDER_MS, watchers: [], seq: 1 };
+        const lease = leaseOf(row);
         contracts.assertValid('common.control-lease@1', lease);
-        // History has no live controller. Reading it must not try to persist an expiry on a terminal row.
         if (row.state === 'ended') return { ...lease, holder: { kind: 'nobody', subject: null }, since_ms: row.ended_at, expires_ms: null };
-        if (lease.expires_ms != null && lease.expires_ms <= now()) {
-            lease = { ...lease, holder: { kind: 'nobody', subject: null }, since_ms: now(), expires_ms: null, seq: lease.seq + 1 };
-            row = await saveLease(row, lease, 'expired');
-        }
-        return row.control_lease || lease;
+        if (!expired(lease)) return lease;
+        return db.tx(async (t) => {
+            const fresh = await store.lock(t, row.id);
+            if (!fresh) throw notRunning();
+            return expireLocked(t, fresh);
+        });
+    }
+    async function changeControl(row, change) {
+        const expected = leaseOf(row);
+        return db.tx(async (t) => {
+            const fresh = await store.lock(t, row.id);
+            if (!fresh || fresh.state === 'ended') throw notRunning();
+            if (!sameEpoch(leaseOf(fresh), expected)) throw new SessionError(409, 'run.session.control_changed', 'control changed; check the current controller and try again');
+            if (await t.maybe(fillActiveSql, [row.id])) throw fillActive();
+            return change(t, fresh, await expireLocked(t, fresh));
+        });
     }
     async function requestControl(row, actor) {
-        const activeFill = fills.has(row.id) || await db.maybe("SELECT id FROM run_session_fill_requests WHERE session_id = $1 AND (state IN ('pending','running') OR (state IN ('ok','failed','expired') AND resumed_at IS NULL)) LIMIT 1", [row.id]);
-        if (activeFill) throw new SessionError(423, 'run.fill.in_progress', 'control is paused while a sign-in fill is active');
-        const current = await controlLease(row);
-        const target = actorHolder(actor, row);
-        if (sameHolder(current.holder, target)) return current;
-        if (current.holder.kind !== 'nobody') {
-            const prepared = outbox.events.prepare({ event_type: 'run.session.control_requested', version: 1, source: 'run', actor: ACTOR,
-                timestamp: new Date(now()).toISOString(), subject: { type: 'session', id: row.id }, visibility: 'internal', priority: 'low',
-                payload: { session_id: row.id, requester: target } }, { now: now() });
-            await db.maybe(`INSERT INTO ${EVENTS_TABLE} (event_id, envelope, created_at) VALUES ($1, $2, $3) ON CONFLICT (event_id) DO NOTHING RETURNING id`,
-                [`run:${row.id}:control-request:${target.kind}:${target.subject}:${Math.floor(now() / 1000)}`, JSON.stringify(prepared), now()]);
-            return current;
-        }
-        const next = { ...current, holder: target, since_ms: now(), expires_ms: now() + HOLDER_MS, seq: current.seq + 1 };
-        const saved = await saveLease(row, next, 'requested');
-        return saved.control_lease;
+        return changeControl(row, async (t, fresh, current) => {
+            const target = actorHolder(actor, fresh);
+            if (sameHolder(current.holder, target)) return current;
+            if (current.holder.kind !== 'nobody') {
+                const prepared = outbox.events.prepare({ event_type: 'run.session.control_requested', version: 1, source: 'run', actor: ACTOR,
+                    timestamp: new Date(now()).toISOString(), subject: { type: 'session', id: row.id }, visibility: 'internal', priority: 'low',
+                    payload: { session_id: row.id, requester: target } }, { now: now() });
+                await t.maybe(`INSERT INTO ${EVENTS_TABLE} (event_id, envelope, created_at) VALUES ($1, $2, $3) ON CONFLICT (event_id) DO NOTHING RETURNING id`,
+                    [`run:${row.id}:control-request:${target.kind}:${target.subject}:${Math.floor(now() / 1000)}`, JSON.stringify(prepared), now()]);
+                return current;
+            }
+            const next = { ...current, holder: target, since_ms: now(), expires_ms: now() + HOLDER_MS, seq: current.seq + 1 };
+            return persistLease(t, fresh, next, 'requested');
+        });
     }
     async function grantControl(row, target, reason = 'granted') {
-        const activeFill = await db.maybe("SELECT id FROM run_session_fill_requests WHERE session_id = $1 AND (state IN ('pending','running') OR (state IN ('ok','failed','expired') AND resumed_at IS NULL)) LIMIT 1", [row.id]);
-        if (activeFill && reason !== 'fill_finished') throw new SessionError(423, 'run.fill.in_progress', 'control is paused while a sign-in fill is active');
-        const current = await controlLease(row);
         if (!target || !['person', 'ai', 'nobody'].includes(target.kind)) throw new SessionError(422, 'run.session.control_target', 'target kind is person, ai or nobody');
         const subject = target.kind === 'nobody' ? null : String(target.subject || '').trim().slice(0, 200);
         if (target.kind !== 'nobody' && !subject) throw new SessionError(422, 'run.session.control_target', 'a person or AI controller needs a subject');
         if (target.kind === 'person' && !require('openvibe-contracts').ids.isSubjectId('user', subject)) throw new SessionError(422, 'run.session.control_target', 'a person controller needs a Network usr_ subject');
         const holder = { kind: target.kind, subject };
-        if (sameHolder(holder, current.holder)) return current;
-        const next = { ...current, holder, since_ms: now(), expires_ms: holder.kind === 'nobody' ? null : now() + HOLDER_MS, seq: current.seq + 1 };
-        const saved = await saveLease(row, next, reason);
-        if (holder.kind === 'person' && holder.subject !== bare(row.owner)) {
-            await db.maybe('INSERT INTO run_session_control_guests (session_id, subject, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING session_id', [row.id, holder.subject, now()]);
-        }
-        return saved.control_lease;
+        return changeControl(row, async (t, fresh, current) => {
+            if (sameHolder(holder, current.holder)) return current;
+            const next = { ...current, holder, since_ms: now(), expires_ms: holder.kind === 'nobody' ? null : now() + HOLDER_MS, seq: current.seq + 1 };
+            const saved = await persistLease(t, fresh, next, reason);
+            if (holder.kind === 'person' && holder.subject !== bare(fresh.owner)) {
+                await t.maybe('INSERT INTO run_session_control_guests (session_id, subject, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING session_id', [row.id, holder.subject, now()]);
+            }
+            return saved;
+        });
     }
     async function takeControl(row) { return grantControl(row, ownerHolder(row), 'owner_take_back'); }
 
+    // Serialize the *initiation* of each Bot send with a controller change, including sends after
+    // token preparation/retry. Do not hold the row lock awaiting the network or the desk reply.
+    function dispatchFence(row, verify) {
+        return (send) => db.tx(async (t) => {
+            const fresh = await store.lock(t, row.id);
+            if (!samePlacement(fresh, row) || fresh.state !== row.state) throw notRunning();
+            await verify(t, fresh);
+            let response;
+            try { response = Promise.resolve(send()); } catch (e) { response = Promise.reject(e); }
+            void response.catch(() => {}); // the transport observes it after the transaction releases
+            return { response };
+        });
+    }
+    async function verifyController(t, fresh, expected, caller) {
+        if (await t.maybe(fillActiveSql, [fresh.id])) throw fillActive();
+        const lease = leaseOf(fresh);
+        if (!sameEpoch(lease, expected) || !sameHolder(lease.holder, caller) || expired(lease)) throw noControl();
+    }
+    const controllerFence = (row, lease, caller) => dispatchFence(row, (t, fresh) => verifyController(t, fresh, lease, caller));
+    const startingFence = (row) => dispatchFence(row, (_t, fresh) => {
+        if (fresh.updated_at !== row.updated_at) throw notRunning();
+    });
+    async function fencedDeskCall(name, args, dispatch) {
+        if (desks.fencesDispatch) return desks[name](...args, { dispatch });
+        // The injected in-process transport has no separate auth phase.
+        return (await dispatch(() => desks[name](...args))).response;
+    }
+
     const RESULTS = new Set(['ack', 'nack', 'refused', 'expired']);
     async function act(row, cmd, actor = null) {
-        const activeFill = fills.has(row.id) || await db.maybe("SELECT id FROM run_session_fill_requests WHERE session_id = $1 AND (state IN ('pending','running') OR (state IN ('ok','failed','expired') AND resumed_at IS NULL)) LIMIT 1", [row.id]);
-        if (activeFill) throw new SessionError(423, 'run.fill.in_progress', 'control is paused while a sign-in fill is active');
         const v = contracts.validate('run.session-control-request@1', cmd);
         if (!v.valid) throw new SessionError(422, 'run.session.invalid', `invalid command: ${(v.errors && v.errors[0] && v.errors[0].message) || 'bad value'}`.slice(0, 300));
         if (cmd.kind === 'browser' && ['active_origin', 'blind_fill'].includes(cmd.value && cmd.value.action)) throw new SessionError(403, 'run.fill.internal_action', 'this browser action is available only through the blind sign-in flow');
@@ -270,15 +323,17 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (cmd.kind === 'browser' && row.kind === 'desktop') throw new SessionError(422, 'run.session.kind_mismatch', 'a desktop is used with screen and input: its browser is a window on it');
         const id = cmd.id || `c-${now().toString(36)}`;
         if (row.state !== 'running') throw new SessionError(409, 'run.session.not_running', row.state === 'ended' ? 'the session has ended' : 'the session\'s desk is not running yet');
-        const lease = await controlLease(row);
+        const lease = leaseOf(row);
         const caller = actorHolder(actor, row);
-        if (!sameHolder(lease.holder, caller)) {
-            await logAction(row, id, cmd, caller, 'refused', 'run.session.control_held');
-            throw new SessionError(403, 'run.session.control_held', 'only the current control holder may send commands');
+        let r;
+        try {
+            r = await fencedDeskCall('act', [row.machine, row.desk, bare(row.owner), { id, kind: cmd.kind, value: cmd.value }], controllerFence(row, lease, caller));
+        } catch (e) {
+            if (e.code === 'run.session.control_held') await logAction(row, id, cmd, caller, 'refused', e.code);
+            throw e;
         }
-        const r = await desks.act(row.machine, row.desk, bare(row.owner), { id, kind: cmd.kind, value: cmd.value });
         if (r === null) {
-            const ended = await finish(row, 'host_lost', 'its machine no longer holds the desk', { release: false });
+            const ended = await finish(row, 'host_lost', 'its machine no longer holds the desk', { release: false, expectedLease: lease });
             return { session_id: row.id, id, result: 'refused', code: 'run.session.host_lost', reason: 'the session\'s machine went away', state: ended ? ended.state : 'ended', delivery: 'not_delivered', retry: { safe: true, reason: 'The machine no longer holds this desk' } };
         }
         const at = now();
@@ -297,8 +352,9 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         return out;
     }
 
-    async function profileCommand(row, action, value = {}) {
-        const result = await desks.act(row.machine, row.desk, bare(row.owner), { id: `profile-${require('crypto').randomUUID()}`, kind: 'browser', value: { action, ...value } });
+    async function profileCommand(row, action, value = {}, dispatch = null) {
+        const args = [row.machine, row.desk, bare(row.owner), { id: `profile-${require('crypto').randomUUID()}`, kind: 'browser', value: { action, ...value } }];
+        const result = dispatch ? await fencedDeskCall('act', args, dispatch) : await desks.act(...args);
         if (!result || result.result !== 'ack') throw new SessionError(502, 'run.profile.unavailable', 'This computer could not save its sign-ins.');
         return result.data;
     }
@@ -338,24 +394,31 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (row.kind === 'desktop') throw new SessionError(422, 'run.session.kind_mismatch', 'a blind sign-in fills a browser session, not a desktop');
         if (!['user-owned', 'first-party'].includes(row.trust)) throw new SessionError(403, 'run.fill.machine_forbidden', 'blind fill is available only on your machine or OpenVibe machines');
         const expiredFill = await db.maybe("UPDATE run_session_fill_requests SET state = 'expired', decision = 'expired', finished_at = $2 WHERE session_id = $1 AND state = 'pending' AND expires_at <= $2 RETURNING id, agent_subject", [row.id, now()]);
-        if (expiredFill) setTimeout(async () => { await resumeFill(expiredFill.id, row.id, expiredFill.agent_subject); }, 5000).unref?.();
+        if (expiredFill) setTimeout(async () => { await resumeFill(expiredFill.id, row.id, expiredFill.agent_subject).catch(() => {}); }, 5000).unref?.();
         const recent = await db.maybe("SELECT decision, COALESCE(finished_at, expires_at) AS ended_at FROM run_session_fill_requests WHERE session_id = $1 ORDER BY created_at DESC LIMIT 1", [row.id]);
         if (recent && ['declined', 'expired'].includes(recent.decision) && now() - Number(recent.ended_at) < 60_000) throw new SessionError(429, 'run.fill.cooldown', 'wait before asking for another sign-in approval');
         if (fills.has(row.id)) throw new SessionError(409, 'run.fill.pending', 'a sign-in approval is already pending');
         const hourly = await db.many("SELECT id FROM run_session_fill_requests WHERE session_id = $1 AND created_at > $2 LIMIT 10", [row.id, now() - 60 * 60 * 1000]);
         if (hourly.length >= 10) throw new SessionError(429, 'run.fill.limit', 'this session reached its sign-in approval limit');
-        const lease = await controlLease(row);
+        const lease = leaseOf(row);
         const holder = actorHolder(actor, row);
         if (holder.kind !== 'ai' || !sameHolder(lease.holder, holder)) throw new SessionError(403, 'run.fill.control_required', 'the agent must hold this session control lease');
-        const current = await desks.act(row.machine, row.desk, bare(row.owner), { id: `fill-origin-${now()}`, kind: 'browser', value: { action: 'active_origin' } });
+        const current = await fencedDeskCall('act', [row.machine, row.desk, bare(row.owner), { id: `fill-origin-${now()}`, kind: 'browser', value: { action: 'active_origin' } }], controllerFence(row, lease, holder));
         const activeOrigin = current && current.result === 'ack' && current.data && current.data.origin;
         if (exactOrigin(activeOrigin) !== origin) throw new SessionError(409, 'run.fill.origin_mismatch', 'the active tab origin does not match');
         const id = `fr_${require('openvibe-contracts').ids.ulid()}`;
-        const created = now(), expires = created + 120_000;
-        await db.maybe(`INSERT INTO run_session_fill_requests (id, session_id, machine_node_id, agent_subject, origin, state, created_at, expires_at) VALUES ($1,$2,$3,$4,$5,'pending',$6,$7) RETURNING id`, [id, row.id, row.machine, holder.subject, origin, created, expires]);
+        const expires = await db.tx(async (t) => {
+            const fresh = await store.lock(t, row.id);
+            if (!samePlacement(fresh, row) || fresh.state !== 'running') throw notRunning();
+            await verifyController(t, fresh, lease, holder);
+            const created = now();
+            const expiresAt = created + 120_000;
+            await t.maybe(`INSERT INTO run_session_fill_requests (id, session_id, machine_node_id, agent_subject, origin, state, created_at, expires_at) VALUES ($1,$2,$3,$4,$5,'pending',$6,$7) RETURNING id`, [id, row.id, row.machine, holder.subject, origin, created, expiresAt]);
+            const paused = { ...leaseOf(fresh), holder: { kind: 'nobody', subject: null }, since_ms: created, expires_ms: null, seq: lease.seq + 1 };
+            await persistLease(t, fresh, paused, 'awaiting_fill');
+            return expiresAt;
+        });
         fills.set(row.id, id);
-        const paused = { ...lease, holder: { kind: 'nobody', subject: null }, since_ms: created, expires_ms: null, seq: lease.seq + 1 };
-        await saveLease(row, paused, 'awaiting_fill');
         Promise.resolve(notifyFill({ subject: bare(row.owner), id, origin, agent: String(holder.subject).slice(0, 200), computer: String(row.machine).slice(0, 200), expiresAt: new Date(expires).toISOString() }))
             .catch((e) => log.warn(`[Run] fill notification ${id}: ${e.code || e.message}`));
         return { request_id: id, status: 'pending' };
@@ -368,11 +431,16 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (typeof envelope !== 'string' || envelope.length < 12 || envelope.length > 16_384 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(envelope)) throw new SessionError(413, 'run.fill.envelope', 'the base64 encrypted envelope must be at most 16 KB');
         const claimed = await db.maybe("UPDATE run_session_fill_requests SET state = 'running', decision = 'approved' WHERE id = $1 AND state = 'pending' AND expires_at > $2 RETURNING id", [id, now()]);
         if (!claimed) throw new SessionError(409, 'run.fill.used', 'the approval was already used');
-        const result = await desks.act(row.machine, row.desk, bare(row.owner), { id: `fill-${id}`, kind: 'browser', value: { action: 'blind_fill', request_id: id, envelope } }).catch(() => null);
+        const result = await fencedDeskCall('act', [row.machine, row.desk, bare(row.owner), { id: `fill-${id}`, kind: 'browser', value: { action: 'blind_fill', request_id: id, envelope } }],
+            dispatchFence(row, async (t, fresh) => {
+                const lease = leaseOf(fresh);
+                const stillClaimed = await t.maybe("SELECT id FROM run_session_fill_requests WHERE id = $1 AND state = 'running' AND resumed_at IS NULL", [id]);
+                if (!stillClaimed || fresh.state !== 'running' || lease.holder.kind !== 'nobody' || lease.since_ms !== Number(request.created_at)) throw noControl();
+            })).catch(() => null);
         const outcome = result && result.result === 'ack' && result.data && result.data.outcome === 'ok' ? 'ok' : 'failed';
         await db.maybe("UPDATE run_session_fill_requests SET state = $1, outcome = $1, finished_at = $2 WHERE id = $3 AND state = 'running'", [outcome, now(), id]);
         setTimeout(async () => {
-            await resumeFill(id, row.id, request.agent_subject);
+            await resumeFill(id, row.id, request.agent_subject).catch(() => {});
         }, 5000).unref?.();
         return { request_id: id, outcome, reason: outcome === 'ok' ? null : 'decrypt_failed' };
     }
@@ -380,15 +448,19 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (decision !== 'declined') throw new SessionError(422, 'run.fill.decision', 'unsupported decision');
         const row = await db.maybe("UPDATE run_session_fill_requests f SET state = 'failed', decision = 'declined', outcome = 'failed', finished_at = $1 FROM run_sessions s WHERE f.id = $2 AND f.session_id = s.id AND s.owner = $3 AND f.state = 'pending' AND f.expires_at > $1 RETURNING f.session_id, f.agent_subject", [now(), id, owner]);
         if (!row) throw new SessionError(404, 'run.fill.not_found', 'no pending approval');
-        setTimeout(async () => { await resumeFill(id, row.session_id, row.agent_subject); }, 5000).unref?.();
+        setTimeout(async () => { await resumeFill(id, row.session_id, row.agent_subject).catch(() => {}); }, 5000).unref?.();
         return { request_id: id, outcome: 'failed', reason: 'refused' };
     }
     async function resumeFill(id, sessionId, agentSubject) {
-        const claimed = await db.maybe("UPDATE run_session_fill_requests SET resumed_at = $1 WHERE id = $2 AND resumed_at IS NULL RETURNING id", [now(), id]);
-        if (!claimed) return;
-        fills.delete(sessionId);
-        const session = await store.get(db, sessionId);
-        if (session && session.state === 'running') await grantControl(session, { kind: 'ai', subject: agentSubject }, 'fill_finished').catch((e) => log.warn(`[Run] fill ${id}: could not resume controller (${e.code || e.message})`));
+        await db.tx(async (t) => {
+            const session = await store.lock(t, sessionId);
+            const claimed = await t.maybe("UPDATE run_session_fill_requests SET resumed_at = $1 WHERE id = $2 AND session_id = $3 AND resumed_at IS NULL RETURNING created_at", [now(), id, sessionId]);
+            if (!claimed || session?.state !== 'running') return;
+            const lease = leaseOf(session);
+            if (lease.holder.kind !== 'nobody' || lease.since_ms !== Number(claimed.created_at)) return;
+            await persistLease(t, session, { ...lease, holder: { kind: 'ai', subject: agentSubject }, since_ms: now(), expires_ms: now() + HOLDER_MS, seq: lease.seq + 1 }, 'fill_finished');
+        });
+        if (fills.get(sessionId) === id) fills.delete(sessionId);
     }
     async function getFillRequest(id, sessionId, owner) {
         const r = await db.maybe('SELECT f.id, f.origin, f.state, f.outcome, f.created_at, f.expires_at FROM run_session_fill_requests f JOIN run_sessions s ON s.id=f.session_id WHERE f.id=$1 AND f.session_id=$2 AND s.owner=$3', [id, sessionId, owner]);
@@ -524,11 +596,15 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             const current = await store.get(db, row.id);
             if (!current || current.state === 'ended') { await releaseDesk(row); return current; }
             if (current.state !== 'starting' || current.machine !== row.machine || current.desk !== row.desk) return current;
-            try { await profileCommand(row, 'profile_import', { profile: await profiles.read(row.owner, row.actor_id) }); }
+            try { await profileCommand(row, 'profile_import', { profile: await profiles.read(row.owner, row.actor_id) }, startingFence(row)); }
             catch (e) {
+                if (e.code === 'run.session.not_running') {
+                    const fresh = await store.get(db, row.id);
+                    if (!fresh || fresh.state === 'ended') await releaseDesk(row);
+                    return fresh;
+                }
                 if (recovering) throw e;
-                await releaseDesk(row);
-                return finish(row, 'unplaceable', 'Saved sign-ins could not be opened on this computer.', { release: false });
+                return finish(row, 'unplaceable', 'Saved sign-ins could not be opened on this computer.', { expectedPlacement: row });
             }
         }
         const started = await db.tx(async (t) => {
@@ -563,9 +639,16 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             if (!starting) return store.get(db, row.id);
             let lease;
             try {
-                lease = await desks.lease(h.machine_id, bare(row.owner), { session: row.id, desk, kind: row.kind === 'desktop' ? 'desktop' : 'browser', width: row.width, height: row.height,
-                    ...(row.task_origins !== null ? { origins: row.task_origins } : {}) });
+                lease = await fencedDeskCall('lease', [h.machine_id, bare(row.owner), { session: row.id, desk, kind: row.kind === 'desktop' ? 'desktop' : 'browser', width: row.width, height: row.height,
+                    ...(row.task_origins !== null ? { origins: row.task_origins } : {}) }], startingFence(starting));
             } catch (e) {
+                if (e.code === 'run.session.not_running') return store.get(db, row.id);
+                if (e.uncertain || e.code === 'run.session.bot_unavailable') {
+                    // The POST may have won even if its reply got lost. Do not erase the tuple
+                    // or try a different host. The stale-start pass reads this same desk first.
+                    await store.update(db, row.id, { updated_at: now() }, starting);
+                    return store.get(db, row.id);
+                }
                 await store.update(db, row.id, { state: 'placing', machine: null, desk: null, trust: null, offer_id: null, reasons: [], updated_at: now() }, starting);
                 forgetHosts(bare(row.owner));
                 if (e.code === 'bot.machine_busy' || e.code === 'bot.kind_unavailable' || e.code === 'bot.desk_busy' || e.retryable) continue;
@@ -592,8 +675,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
                 if (row.state === 'placing') { await place(row); continue; }
                 if (row.state === 'starting') {
                     if (now() - row.updated_at < STARTING_STALE_MS) continue;
-                    const lease = row.machine && row.desk ? await desks.get(row.machine, row.desk, bare(row.owner)).catch(() => undefined) : null;
-                    if (lease === undefined) continue;
+                    if (now() - row.created_at >= row.ttl_s * 1000) {
+                        await finish(row, 'unplaceable', 'no machine confirmed this desk before its time ran out');
+                        continue;
+                    }
+                    const lease = row.machine && row.desk ? await desks.get(row.machine, row.desk, bare(row.owner), { exactAbsence: true }).catch(() => undefined) : null;
+                    if (lease === undefined || (lease && lease.session !== row.id)) continue;
                     if (lease) await startLeasedDesk(row, true);
                     else await store.update(db, row.id, { state: 'placing', machine: null, desk: null, trust: null, offer_id: null, reasons: [], updated_at: now() }, row);
                     continue;
@@ -619,6 +706,16 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             } catch (e) {
                 log.warn(`[Run] session ${row.id}: ${e.code || e.message}`);
             }
+        }
+        // Bounded, non-blocking cleanup of stopped allocations; a failed lookup/release retains
+        // the tuple and next check even across a Run restart. Do not delay other session work.
+        if (desks.enabled) for (const row of await store.dueDeskCleanup(db, now())) {
+            const retry = now() + DESK_CLEANUP_RETRY_MS;
+            if (!await store.advanceDeskCleanup(db, row.id, row.desk_cleanup_after, retry)) continue;
+            void (async () => {
+                await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id, exactAbsence: true });
+                await store.advanceDeskCleanup(db, row.id, retry, null);
+            })().catch((e) => log.warn(`[Run] session ${row.id}: desk cleanup will retry (${e.code || e.message})`));
         }
     }
     /** One pass at a time. A pass asked for while one runs gets one more pass after it: the running pass may have
