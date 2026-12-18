@@ -20,7 +20,7 @@ const store = require('../server/sessions/store');
             calls.push({ url, method: options.method, body: options.body && JSON.parse(options.body) });
             if (url.endsWith('/desk-hosts')) return json({ hosts: [{ machine_id: machine, trust: 'first-party', shared: true, online: true }] });
             if (url.includes('/internal/egress/')) return options.method === 'PUT' ? json({ mode, device_name: 'My home PC' }) : new Response(null, { status: 204 });
-            return json({ ...body, shared: true });
+            return json({ ...body, machine_id: machine, shared: true });
         } });
         await client.hosts(owner);
         await assert.rejects(client.lease(machine, owner, body), { code: 'run.egress.waiting' });

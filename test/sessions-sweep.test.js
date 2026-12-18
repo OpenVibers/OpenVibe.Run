@@ -147,4 +147,65 @@ async function billedSeconds(db, id) {
         await Promise.allSettled([slow, pulse]);
         await t2.close();
     }
+    // PGlite serializes transactions; exercise the two lanes on separate PostgreSQL connections.
+    if (process.env.RUN_TEST_STORE === 'pg') {
+        const resumeMeter = deferred(), expiryLock = deferred();
+        let now3 = Date.UTC(2026, 11, 18, 14);
+        const endedDesks = [];
+        const t3 = await boot({ appOpts: {
+            now: () => now3,
+            desks: {
+                enabled: true,
+                async end(_machine, desk) { endedDesks.push(desk); return { ended: true, stopped: true }; },
+            },
+        } });
+        let meterTick, expiryTick;
+        try {
+            const sessions = t3.app.locals.sessions;
+            const id = 'ses_' + ids.ulid();
+            const at = now3 - 60_000;
+            await store.insert(t3.db, {
+                id, owner: 'user:' + ids.newId('user'), kind: 'browser', state: 'running', width: 1280, height: 800,
+                ttl_s: 61, idle_s: 900, created_at: at, started_at: at, last_used_at: at, updated_at: at,
+                machine: ids.newId('device'), desk: 'desk-meter-overlap', trust: 'user-owned',
+                lease_checked_at: now3, request_digest: 'meter-overlap', reasons: [],
+            });
+            const tx = t3.db.tx;
+            let paused = false;
+            t3.db.tx = (fn, opts) => tx(client => {
+                const maybe = client.maybe;
+                client.maybe = async (sql, params) => {
+                    if (params?.[0] === id && /FOR UPDATE$/.test(sql) && endedDesks.length) expiryLock.resolve();
+                    const result = await maybe(sql, params);
+                    if (!paused && sql.startsWith('INSERT INTO run_usage_outbox') && params?.[0] === `run:${id}:0`) {
+                        paused = true;
+                        await resumeMeter.promise;
+                    }
+                    return result;
+                };
+                return fn(client);
+            }, opts);
+            meterTick = sessions.tick();
+            await until(() => paused, 'regular metering queued usage inside its transaction');
+            // Fail fast on an inversion, rather than forcing CI to break an actual deadlock.
+            await assert.rejects(t3.db.tx(db => db.maybe('SELECT id FROM run_sessions WHERE id = $1 FOR UPDATE NOWAIT', [id])),
+                { code: '55P03' }, 'regular metering must already hold the session row when it queues usage');
+            now3 += 2000;
+            expiryTick = sessions.tick();
+            let expiryWaiting = false;
+            expiryLock.promise.then(() => { expiryWaiting = true; });
+            await until(() => expiryWaiting, 'the independent expiry lane reached its session lock during metering');
+            resumeMeter.resolve();
+            await Promise.all([meterTick, expiryTick]);
+            assert.equal((await sessions.get(id)).end_reason, 'ttl');
+            assert.deepEqual(endedDesks, ['desk-meter-overlap']);
+            assert.equal(await billedSeconds(t3.db, id), 61, 'overlapping transactions bill exactly to the deadline, once');
+            assert.ok(!t3.logs.some(line => /40P01|deadlock|55P03/.test(line)), t3.logs.join(' | '));
+            console.log('PostgreSQL expiry and regular metering use the same lock order');
+        } finally {
+            resumeMeter.resolve();
+            await Promise.allSettled([meterTick, expiryTick]);
+            await t3.close();
+        }
+    }
 })().catch(e => { console.error(e); process.exit(1); });
