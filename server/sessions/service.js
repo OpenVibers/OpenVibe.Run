@@ -741,8 +741,9 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
                 if (deskDeadline(row) <= now()) continue;
                 await controlLease(row);
                 await db.tx(async (t) => {
-                    const fresh = await store.get(t, row.id);
-                    if (!fresh || fresh.state !== 'running') return;
+                    // Match finishLocked: lock the session before queuing its usage keys.
+                    const fresh = await store.lock(t, row.id);
+                    if (!fresh || fresh.state !== 'running' || deskDeadline(fresh) <= now()) return;
                     const metered = await meter(t, fresh);
                     if (metered !== fresh.metered_minutes) await store.update(t, row.id, { metered_minutes: metered });
                 });
