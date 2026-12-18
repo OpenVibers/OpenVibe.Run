@@ -3,7 +3,7 @@
 /**
  * Run sessions' rows (migrations/0005_sessions.sql) and their run.session@1 shape (contracts 0.223.0).
  *
- *   present(row, now)              → run.session@1 (desk_seconds counted to now while running)
+ *   present(row, now)              → run.session@1 (billable desk seconds, capped by the session deadline)
  *   insert(db, row)                → the row, or the earlier one with the same (owner, idempotency_key)
  *   get(db, id) / listOf(db, owner, { state, limit, cursor })
  *   open(db, limit)                → sessions not ended, oldest first (the tick's work)
@@ -33,10 +33,14 @@ function digestOf(body) {
     return crypto.createHash('sha256').update(canonical(body)).digest('hex');
 }
 
-/** Seconds the desk ran: from its start to its end, or to now while it runs. */
+const ttlDeadline = (row) => row.created_at + row.ttl_s * 1000;
+const idleDeadline = (row) => (row.last_used_at ?? row.started_at ?? row.created_at) + row.idle_s * 1000;
+const deskDeadline = (row) => Math.min(ttlDeadline(row), idleDeadline(row));
+
+/** Billable desk time. End timing retains the observed end, but usage does not charge cleanup delay. */
 function deskSeconds(row, now) {
     if (row.started_at == null) return 0;
-    const end = row.ended_at != null ? Number(row.ended_at) : now;
+    const end = Math.min(row.ended_at ?? now, deskDeadline(row));
     return Math.max(0, Math.round((end - Number(row.started_at)) / 100) / 10);
 }
 
@@ -112,7 +116,31 @@ async function listOf(db, owner, { state = 'running', limit = 20, cursor = null 
     return { rows: page, next: more ? page[page.length - 1].id : null };
 }
 
-const open = async (db, limit = 200) => (await db.many("SELECT * FROM run_sessions WHERE state <> 'ended' ORDER BY created_at LIMIT $1", [limit])).map(fromDb);
+// These deadline lanes are independent of the creation-order sweep. The two subsets are disjoint
+// at a given clock snapshot: expired running desks are reaped, never renewed.
+const END_AT = 'LEAST(created_at + ttl_s::bigint * 1000, COALESCE(last_used_at, started_at) + idle_s::bigint * 1000)';
+async function dueExpiry(db, at, limit) {
+    return (await db.many(`SELECT * FROM run_sessions WHERE state = 'running' AND ${END_AT} <= $1
+        ORDER BY ${END_AT}, id LIMIT $2`, [at, limit])).map(fromDb);
+}
+
+async function noteLeaseCheck(db, id, at) {
+    return db.maybe(`UPDATE run_sessions SET lease_checked_at = $1
+        WHERE id = $2 AND state = 'running' AND COALESCE(lease_checked_at, 0) < $1 RETURNING id`, [at, id]);
+}
+
+async function dueLease(db, at, since, limit) {
+    return (await db.many(`SELECT * FROM run_sessions WHERE state = 'running' AND ${END_AT} > $1
+        AND COALESCE(lease_checked_at, 0) <= $2 ORDER BY COALESCE(lease_checked_at, 0), id LIMIT $3`, [at, since, limit])).map(fromDb);
+}
+
+// Keyset pagination: ended rows can disappear between ticks, and many sessions may share a millisecond.
+async function open(db, limit = 200, { through = Number.MAX_SAFE_INTEGER, after = null } = {}) {
+    const cursor = after ? ' AND (created_at, id) > ($3, $4)' : '';
+    const args = after ? [limit, through, after.created_at, after.id] : [limit, through];
+    return (await db.many(`SELECT * FROM run_sessions WHERE state <> 'ended' AND created_at <= $2${cursor}
+        ORDER BY created_at, id LIMIT $1`, args)).map(fromDb);
+}
 
 /** How many sessions a person holds open now (the per-person cap). */
 const openCount = async (db, owner) => Number((await db.one("SELECT count(*)::int AS n FROM run_sessions WHERE owner = $1 AND state <> 'ended'", [owner])).n);
@@ -152,3 +180,5 @@ async function update(t, id, fields, expected = null) {
 }
 
 module.exports = { present, insert, get, lock, listOf, open, openCount, dueDeskCleanup, advanceDeskCleanup, update, noteCommand, newSessionId, deskOf, digestOf, deskSeconds };
+
+module.exports.maintenance = { ttlDeadline, idleDeadline, deskDeadline, dueExpiry, dueLease, noteLeaseCheck };

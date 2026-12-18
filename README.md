@@ -159,6 +159,7 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   session `host_lost`. A person holds `RUN_SESSIONS_PER_PERSON` (3) at once.
 - **Metering.** One `platform.usage-sample@1` per minute of desk time (`run:<session>:<minute>`, operation
   `browser.desk`, the last one the remainder) in `run_usage_outbox`, posted to Billing by the usage relay.
+  Usage stops at the TTL or idle deadline even if cleanup runs late; the end timestamp records when Run finished ending the session.
 - **Events.** `run.session.started` and `run.session.ended`, in the transaction that records each.
 
 ## Jobs
