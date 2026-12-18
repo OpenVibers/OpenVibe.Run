@@ -16,8 +16,15 @@ workflow job is stored beside the node one for the agreement figure.
    `/admin/checks/created`, where Run exchanges the code and stores the App encrypted.
 4. Press **Install … on OpenVibers** and choose the organization/repositories.
 
-Owner = `RUN_CHECKS_OWNER` (a `usr_…` subject) or `OWNER_USERNAME` (default `goosely`), the same owner name
-Network's owner guard uses.
+Before updating, pin the authorized operator's immutable Network subject (`usr_…`) in
+`RUN_CHECKS_ADMIN_SUBJECT`. Verify the subject directly with the operator, not from a mutable handle.
+It defaults to `RUN_CHECKS_OWNER`, then `RUN_COMPUTE_OWNER`. If none is present or the selected
+value is invalid, both the console and agreement API deny access. `OWNER_USERNAME` is ignored:
+a rename, a recycled handle or a stale token label must not transfer access.
+
+The admin setting does not change job placement. Leave `RUN_CHECKS_OWNER` and `RUN_COMPUTE_OWNER`
+unset if checks should still run as the service. Check the authorized session and a separate
+non-owner session before enabling renames. No session reset or job migration is needed.
 
 ## Routes
 

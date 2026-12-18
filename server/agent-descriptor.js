@@ -1,8 +1,6 @@
 'use strict';
 // What openvibe.run tells an agent about itself (openvibe-shared/agent-layer): /.well-known/agent.json.
-// Every field is something this site really serves: the job API behind the SPA-less pages, and the project
-// service tokens it verifies. It publishes no documentation page (the README on GitHub is the reference), so
-// `docs` is omitted rather than invented.
+// Run serves the API and OpenAPI document; OpenVibe.Services publishes its human API reference.
 module.exports = {
     id: 'run',
     name: 'OpenVibe.Run',
@@ -11,6 +9,7 @@ module.exports = {
     site: 'openvibe.run',
     api: '/api/v1',
     openapi: '/openapi.json',
+    docs: 'https://openvibe.services/docs/api/run',
     policy: {
         auth: ['none', 'Network service token (Bearer, per project)'],
     },

@@ -1,10 +1,11 @@
 'use strict';
 /**
  * What openvibe.run tells crawlers about itself: /llms.txt and /llms-full.txt (openvibe-shared/seo) and the
- * IndexNow notifier. Only the public pages are listed — never the API, the admin routes, a job or its stream.
+ * IndexNow notifier. Only public pages and API references are listed — never a private job, stream or admin page.
  */
 const seo = require('openvibe-shared/seo');
 const home = require('./home');
+const descriptor = require('../agent-descriptor');
 
 const MAX_BYTES = 512 * 1024;
 const REPO = 'https://github.com/OpenVibers/OpenVibe.Run';
@@ -18,6 +19,11 @@ function sections(base) {
         main: [
             { title: 'Pages', links: [
                 { title: 'OpenVibe.Run', url: `${base}/`, note: 'what a job is, how it runs, and the API in brief' },
+            ] },
+            { title: 'For AI agents', links: [
+                { title: 'Run API reference', url: descriptor.docs, html: true },
+                { title: 'Run OpenAPI document', url: `${base}${descriptor.openapi}` },
+                { title: 'Run agent descriptor', url: `${base}/.well-known/agent.json` },
             ] },
         ],
         optional: [

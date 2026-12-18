@@ -132,14 +132,10 @@ function createChecks({ config, db, jobsStore = null, events = null, now = () =>
         userAuth.verify(header.slice(7).trim()).then((claims) => { if (claims) req.user = claims; next(); }, () => next());
     }
 
-    /** The configured owner: their Network subject, or the Network owner's username (the same rule Network uses). */
+    // Only the immutable Network subject confers access. Labels in signed tokens can outlive a rename.
+    const adminSubject = cfg.adminSubject || cfg.owner;
     function isOwner(user) {
-        if (!user) return false;
-        const subject = String(user.subject_id || '');
-        if (!/^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(subject)) return false;
-        if (cfg.owner && subject === cfg.owner) return true;
-        const username = String(user.username || '').toLowerCase();
-        return Boolean(username) && username === String(cfg.ownerUsername || 'alex').toLowerCase();
+        return Boolean(user && ids.isSubjectId('user', adminSubject) && user.subject_id === adminSubject);
     }
 
     function ownerPage(req, res, next) {

@@ -152,10 +152,9 @@ function loadConfig(env = process.env) {
             // 'user' or 'organization'; empty asks GitHub once (OpenVibers is a user account: its App is created at
             // github.com/settings/apps/new while signed in as OpenVibers, not under /organizations/).
             orgType: String(env.RUN_CHECKS_ORG_TYPE || '').trim().toLowerCase(),
-            // The network owner: their subject (RUN_CHECKS_OWNER, else the compute owner) or the Network owner's
-            // username (the same OWNER_USERNAME Network's owner guard uses).
+            // An admin-only subject does not turn service jobs into user-owned jobs.
             owner: env.RUN_CHECKS_OWNER || env.RUN_COMPUTE_OWNER || '',
-            ownerUsername: env.OWNER_USERNAME || 'alex',
+            adminSubject: env.RUN_CHECKS_ADMIN_SUBJECT || env.RUN_CHECKS_OWNER || env.RUN_COMPUTE_OWNER || '',
             githubApi: trim(env.RUN_CHECKS_GITHUB_API || 'https://api.github.com'),
             githubWeb: trim(env.RUN_CHECKS_GITHUB_WEB || 'https://github.com'),
             tickMs: Math.max(500, int(env.RUN_CHECKS_TICK_MS, 5000)),
