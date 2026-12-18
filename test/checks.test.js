@@ -17,6 +17,7 @@ const { keyOf, seal, open } = require('../server/checks/crypto');
 
 const SECRETS_KEY = crypto.randomBytes(32).toString('base64');
 const PROJECT = ids.newId('project');
+const ADMIN = ids.newId('user');
 const SHA = 'a'.repeat(40);
 const WEBHOOK_SECRET = 'test-webhook-secret';
 const APP_ID = 4242;
@@ -81,7 +82,7 @@ async function bootChecks(gh, extraEnv = {}) {
             RUN_CHECKS_PROJECT: PROJECT,
             RUN_CHECKS_GITHUB_API: 'https://github.test',
             RUN_CHECKS_GITHUB_WEB: 'https://github.test',
-            OWNER_USERNAME: 'alex',
+            RUN_CHECKS_ADMIN_SUBJECT: ADMIN,
             // The demo repository reports live (queued → in_progress → completed); the quiet shadow test clears it.
             RUN_CHECKS_LIVE: 'OpenVibers/demo',
             ...extraEnv,
@@ -102,7 +103,7 @@ async function seedApp(t, gh) {
             gh.conversion.client_id, seal(key, gh.conversion.client_secret, `app:${gh.conversion.id}:client_secret`), Date.now()]);
 }
 
-function userCookie(t, { username = 'alex', subject = ids.newId('user') } = {}) {
+function userCookie(t, { username = 'alex', subject = ADMIN } = {}) {
     const token = jwt.sign({ sub: String(Date.now()), subject_id: subject, username, display_name: username, role: 'user' },
         t.network.privatePem, { algorithm: 'RS256', issuer: t.network.issuer, audience: 'openvibe.network', expiresIn: '1h' });
     return `ov_token=${token}`;
@@ -178,18 +179,28 @@ async function main() {
         assert.deepEqual(jobs.after.needs.sort(), ['call/build', 'call/test']);
     });
 
-    await check('owner gate on /admin/checks', async () => {
+    await check('a username-only configuration never grants admin access or changes job ownership', async () => {
+        const t = await bootChecks(startGitHubStub(), { RUN_CHECKS_ADMIN_SUBJECT: '', OWNER_USERNAME: 'alex' });
+        try {
+            const headers = { Cookie: userCookie(t) };
+            assert.equal((await fetch(`${t.base}/admin/checks`, { headers })).status, 403);
+            assert.equal((await fetch(`${t.base}/api/v1/checks/agreement`, { headers })).status, 403);
+            assert.match(t.checks.status().runs_as, /service/);
+        } finally { await t.close(); }
+    });
+
+    await check('owner gate on /admin/checks follows the subject across renames, not a recycled handle', async () => {
         const gh = startGitHubStub();
         const t = await bootChecks(gh);
         try {
             const anon = await fetch(`${t.base}/admin/checks`, { redirect: 'manual' });
             assert.equal(anon.status, 302);
             assert.match(anon.headers.get('location'), /^\/auth\/login/);
-            const other = await fetch(`${t.base}/admin/checks`, { headers: { Cookie: userCookie(t, { username: 'not-the-owner' }) } });
+            const other = await fetch(`${t.base}/admin/checks`, { headers: { Cookie: userCookie(t, { subject: ids.newId('user'), username: 'alex' }) } });
             assert.equal(other.status, 403);
             const owner = await fetch(`${t.base}/admin/checks`, { headers: { Cookie: userCookie(t) } });
             assert.equal(owner.status, 200);
-            const bearer = await fetch(`${t.base}/admin/checks`, { headers: { Authorization: `Bearer ${t.network.signUser({ username: 'alex' })}` } });
+            const bearer = await fetch(`${t.base}/admin/checks`, { headers: { Authorization: `Bearer ${t.network.signUser({ subject: ADMIN, username: 'renamed-owner' })}` } });
             assert.equal(bearer.status, 200, 'the owner may also present a Network user token');
             const html = await owner.text();
             assert.match(html, /Create the GitHub App/);
@@ -378,7 +389,7 @@ async function main() {
         const gh = startGitHubStub();
         gh.setFile('.github/workflows/ci.yml', CI);
         const owner = 'usr_01KKT9AC60KM7CRTB3WN1Z8P56';
-        const t = await bootChecks(gh, { RUN_CHECKS_OWNER: owner });
+        const t = await bootChecks(gh, { RUN_CHECKS_OWNER: owner, RUN_CHECKS_ADMIN_SUBJECT: '' });
         try {
             await seedApp(t, gh);
             assert.equal((await postWebhook(t, 'push', pushPayload(), { delivery: crypto.randomUUID() })).status, 204);
@@ -386,6 +397,8 @@ async function main() {
             assert.equal(run.requester, `user:${owner}`);
             assert.deepEqual(run.job.requirements.trust, ['first-party', 'user-owned']);
             assert.match(t.checks.status().runs_as, /checks owner/);
+            const headers = { Cookie: userCookie(t, { subject: owner, username: 'newname' }) };
+            assert.equal((await fetch(`${t.base}/admin/checks`, { headers })).status, 200);
         } finally { await t.close(); }
     });
 
@@ -489,7 +502,7 @@ async function main() {
             const owner = userCookie(t);
             const anon = await fetch(`${t.base}/api/v1/checks/agreement?repo=OpenVibers/demo`);
             assert.equal(anon.status, 401);
-            const other = await fetch(`${t.base}/api/v1/checks/agreement?repo=OpenVibers/demo`, { headers: { Cookie: userCookie(t, { username: 'ada' }) } });
+            const other = await fetch(`${t.base}/api/v1/checks/agreement?repo=OpenVibers/demo`, { headers: { Cookie: userCookie(t, { subject: ids.newId('user'), username: 'alex' }) } });
             assert.equal(other.status, 403);
             const agreement = await fetch(`${t.base}/api/v1/checks/agreement?repo=OpenVibers/demo`, { headers: { Cookie: owner } });
             assert.equal(agreement.status, 200);
