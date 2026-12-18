@@ -33,6 +33,10 @@ const TRUST_ORDER = ['user-owned', 'first-party', 'partner', 'community'];
 // Official desk hosts by default; community ones only for a person who chose them (12-13, server/placement-choices.js).
 const DEFAULT_TRUST = ['first-party'];
 const STARTING_STALE_MS = 60_000;
+const SESSIONS_PER_TICK = 200;
+const DUE_PER_LANE = 32;
+const DUE_CONCURRENCY = 8;
+const { ttlDeadline, idleDeadline, deskDeadline, dueExpiry, dueLease, noteLeaseCheck } = store.maintenance;
 const OPERATION = 'browser.desk';
 // A whole desktop's time (contracts 0.433.0, 2026-11-14) is its own operation: a desktop costs a host about twice a browser.
 const OPERATION_DESKTOP = 'desktop.desk';
@@ -56,6 +60,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     const maxOpen = cfg.maxOpen || 3;
     let timer = null;
     let running = null;
+    let expiring = null;
+    let renewing = null;
+    let stopping = false;
+    let sweep = null;  // the cutoff and last key only; never retain a session row across ticks
     let again = null;
     const hostCache = new Map();   // subject → { at, hosts }
     const stills = new Map();      // session id → { at, bytes, type, width, height } (one second)
@@ -553,14 +561,58 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     }
 
     // ── the tick ──────────────────────────────────────────────────────────────────────────────────────────────
-    async function tickOnce() {
+    async function maintain(rows, fn) {
+        for (let i = 0; i < rows.length; i += DUE_CONCURRENCY) {
+            await Promise.all(rows.slice(i, i + DUE_CONCURRENCY).map(async ({ id }) => {
+                try {
+                    const row = await store.get(db, id);
+                    if (row && row.state === 'running') await fn(row);
+                } catch (e) { log.warn(`[Run] session ${id}: ${e.code || e.message}`); }
+            }));
+        }
+        return rows.length;
+    }
+
+    function tickDue() {
+        const at = now();
+        const warn = (lane) => (e) => { log.warn(`[Run] session ${lane}: ${e.code || e.message}`); return 0; };
+        // Separate single flights: an outstanding release cannot block lease renewals,
+        // and neither waits behind a slow placement call in the creation-order pager.
+        if (!expiring) expiring = dueExpiry(db, at, DUE_PER_LANE).then(rows => maintain(rows, async (row) => {
+            const nowAt = now();
+            if (ttlDeadline(row) <= nowAt) await finish(row, 'ttl', `its ${row.ttl_s} s ran out`);
+            else if (idleDeadline(row) <= nowAt) await finish(row, 'idle', `no command for ${row.idle_s} s`);
+        })).catch(warn('expiry')).finally(() => { expiring = null; });
+        if (!renewing) renewing = dueLease(db, at, at - leaseCheckMs, DUE_PER_LANE).then(rows => maintain(rows, async (row) => {
+            const nowAt = now();
+            if (deskDeadline(row) <= nowAt || nowAt - (row.lease_checked_at || 0) < leaseCheckMs) return;
+            const lease = await desks.get(row.machine, row.desk, bare(row.owner)).catch(() => undefined);
+            if (lease === null) { await finish(row, 'host_lost', 'its machine no longer holds the desk', { release: false }); return; }
+            // Count failed checks as attempts too: a failing host must not keep
+            // occupying the head of the renewal lane while healthy desks wait.
+            const stillRunning = await noteLeaseCheck(db, row.id, now());
+            if (stillRunning && lease && row.actor_id) await saveProfile(row).catch(() => log.warn('[Run] saved sign-ins could not be refreshed'));
+        })).catch(warn('renewal')).finally(() => { renewing = null; });
+        return Promise.all([expiring, renewing]).then(([a, b]) => a + b);
+    }
+
+    async function tickOnce(budget) {
         const expiredFills = await db.many("SELECT id, session_id, agent_subject FROM run_session_fill_requests WHERE state = 'pending' AND expires_at <= $1", [now()]);
         for (const fill of expiredFills) {
             await db.maybe("UPDATE run_session_fill_requests SET state = 'expired', decision = 'expired', finished_at = $1 WHERE id = $2 AND state = 'pending'", [now(), fill.id]);
         }
         const dueResume = await db.many("SELECT id, session_id, agent_subject FROM run_session_fill_requests WHERE state IN ('ok','failed','expired') AND resumed_at IS NULL AND COALESCE(finished_at,expires_at) <= $1", [now() - 5000]);
         for (const fill of dueResume) await resumeFill(fill.id, fill.session_id, fill.agent_subject);
-        for (const row of await store.open(db)) {
+        // Work one bounded page at a time. Freeze the cutoff for the sweep so new arrivals
+        // cannot keep pushing its end back. One lookahead row avoids empty ticks on exact pages.
+        const through = sweep?.through ?? now();
+        const page = await store.open(db, budget + 1, { through, after: sweep });
+        if (page.length > budget) {
+            page.pop();
+            const last = page.at(-1);
+            sweep = { through, created_at: last.created_at, id: last.id };
+        } else sweep = null;
+        for (const row of page) {
             try {
                 if (row.state === 'placing') { await place(row); continue; }
                 if (row.state === 'starting') {
@@ -573,18 +625,9 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
                     } else await store.update(db, row.id, { state: 'placing', machine: null, desk: null, trust: null, offer_id: null, reasons: [], updated_at: now() });
                     continue;
                 }
-                // running
+                // Running desks are reaped and renewed by the deadline lanes, not this sweep.
+                if (deskDeadline(row) <= now()) continue;
                 await controlLease(row);
-                if (now() - row.created_at >= row.ttl_s * 1000) { await finish(row, 'ttl', `its ${row.ttl_s} s ran out`); continue; }
-                if (now() - (row.last_used_at || row.started_at) >= row.idle_s * 1000) { await finish(row, 'idle', `no command for ${row.idle_s} s`); continue; }
-                if (now() - (row.lease_checked_at || 0) >= leaseCheckMs) {
-                    const lease = await desks.get(row.machine, row.desk, bare(row.owner)).catch(() => undefined);
-                    if (lease === null) { await finish(row, 'host_lost', 'its machine no longer holds the desk', { release: false }); continue; }
-                    if (lease) {
-                        if (row.actor_id) await saveProfile(row).catch(() => log.warn('[Run] saved sign-ins could not be refreshed'));
-                        await store.update(db, row.id, { lease_checked_at: now() });
-                    }
-                }
                 await db.tx(async (t) => {
                     const fresh = await store.get(t, row.id);
                     if (!fresh || fresh.state !== 'running') return;
@@ -601,8 +644,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
      *  and a test that ticks right after creating one would see it unplaced). Every caller during a pass shares that
      *  one follow-up. */
     function tick() {
+        if (stopping) return Promise.resolve();
+        const due = tickDue();
         if (!running) {
-            running = tickOnce().finally(() => { running = null; });
+            running = due.then(count => tickOnce(SESSIONS_PER_TICK - count)).finally(() => { running = null; });
             return running;
         }
         if (!again) again = running.catch(() => {}).then(() => { again = null; return tick(); });
@@ -617,10 +662,16 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         present: (row) => store.present(row, now()),
         start() {
             if (timer || !desks.enabled) return;
+            stopping = false;
             timer = setInterval(() => { tick().catch((e) => log.warn(`[Run] session tick: ${e.message}`)); }, tickMs);
             if (timer.unref) timer.unref();
         },
-        async stop() { if (timer) clearInterval(timer); timer = null; if (running) await running.catch(() => {}); },
+        async stop() {
+            stopping = true;
+            if (timer) clearInterval(timer);
+            timer = null;
+            await Promise.allSettled([running, again, expiring, renewing]);
+        },
         status: () => ({ enabled: desks.enabled, note: desks.note, tick_ms: tickMs, max_open: maxOpen }),
     };
 }
