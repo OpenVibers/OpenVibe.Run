@@ -309,5 +309,5 @@ Vast, RunPod, GPU.ai), cheapest first, with the pick and why any route cannot ru
 <!-- versions:start -->
 - openvibe-contracts: v0.477.0
 - openvibe-sdk: v0.226.0
-- openvibe-shared: v4.468.0
+- openvibe-shared: v4.472.0
 <!-- versions:end -->
