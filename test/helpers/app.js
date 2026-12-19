@@ -33,8 +33,21 @@ function listen(server) {
  * dispatcher's token for audience openvibe.bot). tokenRequests counts the mint calls, so a test can see
  * that the client caches its token instead of fetching one per call.
  */
+// One RSA keypair per test process (MU-T1): keygen is ~50-200 ms under load and checks.test.js boots
+// ~20 times; the stub's identity (issuer, kid) is unchanged, only its per-boot regeneration is gone.
+let cachedNetworkKeys = null;
+function networkKeys() {
+    if (!cachedNetworkKeys) cachedNetworkKeys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    return cachedNetworkKeys;
+}
+let cachedStreamKey = null;
+function streamPrivateKey() {
+    if (!cachedStreamKey) cachedStreamKey = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).replace(/\n/g, '\\n');
+    return cachedStreamKey;
+}
+
 async function startNetwork() {
-    const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const { publicKey, privateKey } = networkKeys();
     const publicPem = publicKey.export({ type: 'spki', format: 'pem' });
     const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' });
     const issuer = 'http://network.test';
@@ -149,7 +162,7 @@ async function boot(opts = {}) {
         RUN_JOBS: 'off',
         // No offers cache in tests: a check that changes the published offers (t.setOffers) must see them at once.
         RUN_OFFERS_TTL_MS: '0',
-        RUN_STREAM_PRIVATE_KEY: crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).replace(/\n/g, '\\n'),
+        RUN_STREAM_PRIVATE_KEY: streamPrivateKey(),
         ...(opts.env || {}),
     };
     for (const k of Object.keys(require.cache)) if (k.includes(`${path.sep}server${path.sep}`)) delete require.cache[k];

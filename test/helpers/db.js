@@ -9,14 +9,28 @@
  *   TIPS-style: RUN_TEST_STORE=pg runs every test file on the containers instead of PGlite.
  */
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const { createDb } = require('openvibe-sdk/db');
+const { createTestDb } = require('openvibe-sdk/testing');
 const { MIGRATIONS } = require('../../server/db');
+
+// The SDK snapshot cache migrates with the default 7-day N-1 window, which holds contract migrations.
+// Run has none today (every migration is expand, so windowDays cannot bite); if one lands, this guard
+// falls back to the direct migrate below (windowDays: 0) instead of silently testing a held schema.
+const hasContractMigration = fs.readdirSync(MIGRATIONS).some((f) => f.endsWith('.sql') && /--\s*phase:\s*contract/.test(fs.readFileSync(path.join(MIGRATIONS, f), 'utf8')));
 
 const quiet = { log() {}, warn() {}, error: (...a) => console.error(...a) };
 const pgAvailable = () => !!(process.env.OV_TEST_PG_URL && process.env.OV_TEST_PG_DIRECT_URL);
 
 async function testDb({ store = process.env.RUN_TEST_STORE || 'pglite', max = 4 } = {}) {
     if (store !== 'pg') {
+        if (!hasContractMigration) {
+            // Disk-snapshot reuse (openvibe-sdk/testing): the first boot migrates, later boots in this and
+            // every later process load the snapshot instead of re-running all migrations (MU-T1).
+            const td = await createTestDb({ migrations: MIGRATIONS, service: 'run-test', log: quiet });
+            return { db: td.db, store: 'pglite', close: () => td.close().catch(() => {}) };
+        }
         const db = createDb({ pglite: true, service: 'run-test', log: quiet });
         await db.migrate({ dir: MIGRATIONS, log: quiet, windowDays: 0 });
         return { db, store: 'pglite', close: () => db.close().catch(() => {}) };
