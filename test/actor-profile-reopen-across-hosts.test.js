@@ -1,6 +1,6 @@
 'use strict';
 
-// An orderly end on A followed by a newly created kept browser on B. The
+// Reopen a kept browser on B after orderly shutdown or loss of A. The
 // normal Run service handles placement and persistence; desk hosts are mocks.
 // This is not a running-session migration, a real browser, or a machine sleep test.
 const assert = require('node:assert/strict');
@@ -51,7 +51,8 @@ const { boot, check, done } = require('./helpers/app');
             return { result: 'ack', data: structuredClone(liveDesk.profile) };
         },
     };
-    const t = await boot({ appOpts: { desks, computeAdapters: {}, now: () => Date.UTC(2026, 11, 19) } });
+    let now = Date.UTC(2026, 11, 19);
+    const t = await boot({ appOpts: { desks, computeAdapters: {}, now: () => now } });
     const sessions = t.app.locals.sessions;
     async function open(machine) {
         const { row } = await sessions.create(owner, 'service:actor', { kind: 'browser', machine }, { template: 'kept-browser', actor });
@@ -81,6 +82,57 @@ const { boot, check, done } = require('./helpers/app');
                 ['lease', b, next.desk], ['profile_import', b, next.desk],
             ], 'save and release on A precede placement and restore on B');
             await sessions.finish(next, 'ended');
+        });
+
+        await check('after host loss a new kept desk restores only the saved profile and the owner sees why the old one ended', async () => {
+            const recoveryActor = 'act_01JZ0000000000000000000004';
+            const ownerAuth = { token: t.network.signUser({ subject }) };
+            const actorAuth = {
+                token: t.network.signService({ sub: 'svc:actor', cap: ['run.session.create'] }),
+                headers: { 'X-OV-Subject': subject },
+            };
+            async function request(method, path, { as = ownerAuth, body, status = 200 } = {}) {
+                const r = await t.call(method, '/api/v1' + path, { ...as, body });
+                assert.equal(r.status, status, method + ' ' + path + ': ' + r.text);
+                return r.json;
+            }
+            const read = (id) => request('GET', '/sessions/' + id);
+            async function create(machine) {
+                const allocated = await request('POST', '/sessions?template=kept-browser&actor=' + recoveryActor,
+                    { as: actorAuth, body: { kind: 'browser', machine }, status: 201 });
+                await sessions.tick();
+                const running = await read(allocated.id);
+                assert.deepEqual([running.state, running.placement.machine, running.placement.trust],
+                    ['running', machine, 'user-owned']);
+                return running;
+            }
+            const lost = await create(a);
+            const oldDesk = lost.placement.desk;
+            const local = machines.get(a).get(oldDesk);
+            assert.deepEqual(local.profile, blank());
+            local.profile = structuredClone(preferences);
+            now += 31_000;
+            await sessions.tick();
+            assert.deepEqual(calls.at(-1), ['profile_export', a, oldDesk], 'lease check saved a profile while A was reachable');
+            local.profile.origins[0].entries.push(['draft', 'unsaved local change']);
+            machines.get(a).delete(oldDesk);
+            const preLoss = calls.length;
+            now += 31_000;
+            await sessions.tick();
+
+            const ended = await read(lost.id);
+            assert.deepEqual([ended.state, ended.end.reason], ['ended', 'host_lost']);
+            assert.deepEqual(calls.slice(preLoss), [], 'no export or release can be attempted on the absent desk');
+            assert.deepEqual((await request('GET', '/sessions')).sessions, [], 'no session restarts without a fresh request');
+
+            const resumed = await create(b);
+            const newDesk = resumed.placement.desk;
+            assert.notEqual(resumed.id, lost.id);
+            assert.notEqual(newDesk, oldDesk);
+            assert.deepEqual(calls.slice(preLoss), [['lease', b, newDesk], ['profile_import', b, newDesk]]);
+            assert.deepEqual(machines.get(b).get(newDesk).profile, preferences, 'only the saved snapshot crosses hosts');
+            assert.equal((await read(lost.id)).end.reason, 'host_lost', 'the old session remains closed');
+            await request('POST', '/sessions/' + resumed.id + '/end');
         });
     } finally { await t.close(); }
 })().then(done).catch(error => { console.error(error); process.exitCode = 1; });
