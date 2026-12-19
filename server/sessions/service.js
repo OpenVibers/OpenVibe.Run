@@ -506,7 +506,57 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!row || !subject || String(subject) === bare(row.owner)) return false;
         return Boolean(await db.maybe('SELECT 1 FROM run_session_control_guests WHERE session_id = $1 AND subject = $2', [row.id, String(subject)]));
     }
-    function snapshot() { return { available: false, message: 'Snapshots are not available on this machine.' }; }
+    // ── Snapshots (E2): durable restorable records of a session ──
+    // A snapshot is Run's own record (run_session_snapshots): the desk's kind/size/lifetime and, for a kept
+    // browser, the moment its sealed sign-ins were last saved. The desk runs on Bot's machine and is never
+    // copied; restoring opens a fresh session of the same kind whose start imports that saved profile, as a
+    // kept desk already does. Without the durable signing key an Actor's sign-ins cannot be sealed, so an
+    // Actor session's snapshot stays honestly unavailable; a plain session's metadata snapshot needs no key.
+    const SNAPSHOT_UNAVAILABLE = 'Snapshots are not available on this machine.';
+    const presentSnapshot = (r) => r ? {
+        id: r.id, session_id: r.session_id, kind: r.kind, template: r.template, actor_id: r.actor_id || null,
+        size: { width: Number(r.width), height: Number(r.height) }, ttl_s: Number(r.ttl_s), idle_s: Number(r.idle_s),
+        requirements: r.requirements ? (typeof r.requirements === 'string' ? JSON.parse(r.requirements) : r.requirements) : null,
+        machine_asked: r.machine_asked || null, compute_pool: r.compute_pool || null,
+        captured: { machine: r.machine_id || null, desk: r.desk || null, profile_updated_at: r.profile_updated_at == null ? null : new Date(Number(r.profile_updated_at)).toISOString(), timeline_last_id: r.timeline_last_id == null ? null : Number(r.timeline_last_id) },
+        created_at: new Date(Number(r.created_at)).toISOString(),
+    } : null;
+    async function snapshot(row) {
+        if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        if (row.actor_id && !profiles.enabled) return { available: false, message: SNAPSHOT_UNAVAILABLE };
+        const rows = await db.many('SELECT * FROM run_session_snapshots WHERE session_id = $1 ORDER BY created_at DESC, id DESC LIMIT 10', [row.id]);
+        return { available: true, snapshot: presentSnapshot(rows[0]), snapshots: rows.map(presentSnapshot) };
+    }
+    async function takeSnapshot(row) {
+        if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        if (row.actor_id && !profiles.enabled) throw new SessionError(503, 'run.snapshot.unavailable', SNAPSHOT_UNAVAILABLE);
+        const fresh = await store.get(db, row.id);
+        if (!fresh) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        if (fresh.actor_id && fresh.state === 'running') await saveProfile(fresh);
+        const prof = fresh.actor_id ? await db.maybe('SELECT updated_at FROM run_actor_profiles WHERE owner = $1 AND actor_id = $2', [fresh.owner, fresh.actor_id]) : null;
+        const tl = await db.maybe('SELECT MAX(id) AS max FROM run_session_actions WHERE session_id = $1', [fresh.id]);
+        const id = `snap_${require('openvibe-contracts').ids.ulid()}`;
+        const at = now();
+        await db.query(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, actor_id, width, height, ttl_s, idle_s, requirements, machine_asked, compute_pool, machine_id, desk, profile_updated_at, timeline_last_id, created_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
+            [id, fresh.id, fresh.owner, fresh.kind, fresh.template || 'browser', fresh.actor_id || null, Number(fresh.width), Number(fresh.height), Number(fresh.ttl_s), Number(fresh.idle_s),
+             fresh.requirements ? JSON.stringify(fresh.requirements) : null, fresh.machine_asked || null, fresh.compute_pool || null, fresh.machine || null, fresh.desk || null,
+             prof ? Number(prof.updated_at) : null, tl && tl.max != null ? Number(tl.max) : null, at]);
+        return presentSnapshot(await db.maybe('SELECT * FROM run_session_snapshots WHERE id = $1', [id]));
+    }
+    async function restoreSnapshot(row, snapshotId = null) {
+        if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        const snap = snapshotId
+            ? await db.maybe('SELECT * FROM run_session_snapshots WHERE id = $1 AND session_id = $2', [String(snapshotId), row.id])
+            : await db.maybe('SELECT * FROM run_session_snapshots WHERE session_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1', [row.id]);
+        if (!snap) throw new SessionError(404, 'run.snapshot.not_found', 'this session has no snapshot to restore');
+        if (snap.actor_id && !profiles.enabled) throw new SessionError(503, 'run.snapshot.unavailable', SNAPSHOT_UNAVAILABLE);
+        const requirements = snap.requirements ? (typeof snap.requirements === 'string' ? JSON.parse(snap.requirements) : snap.requirements) : null;
+        const body = { kind: snap.kind, width: Number(snap.width), height: Number(snap.height), ttl_s: Number(snap.ttl_s), idle_s: Number(snap.idle_s),
+            ...(requirements ? { requirements } : {}), ...(snap.machine_asked ? { machine: snap.machine_asked } : {}) };
+        const out = await create(row.owner, row.via, body, { template: snap.template, ...(snap.actor_id ? { actor: snap.actor_id } : {}), ...(snap.compute_pool ? { pool: snap.compute_pool } : {}) });
+        return { ...out, snapshot: presentSnapshot(snap) };
+    }
 
     /**
      * The session's newest frame, as a small JPEG (plan 2026-11-07: the live still Surf's card shows and the Dock
@@ -778,7 +828,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     }
 
     return {
-        create, act, finish, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, tick, SessionError,
+        create, act, finish, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, takeSnapshot, restoreSnapshot, tick, SessionError,
         createFillRequest, approveFill, decideFill, listFillRequests, getFillRequest,
         get: (id) => store.get(db, id),
         list: (owner, opts) => store.listOf(db, owner, opts),

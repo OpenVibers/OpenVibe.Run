@@ -1,0 +1,125 @@
+'use strict';
+// Durable session snapshots (E2): POST captures the session's saved sign-ins plus its restore shape;
+// GET reads them back; restore opens a fresh session of that shape whose desk imports the captured
+// profile. Another person's snapshot is a 404, never a confirmation. Without Run's durable signing key
+// an Actor session's snapshot stays honestly unavailable.
+const assert = require('node:assert/strict');
+const { ids } = require('openvibe-contracts');
+const { boot, check, done } = require('./helpers/app');
+
+(async () => {
+    const machine = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2C';
+    const desktops = new Map();
+    const desks = {
+        enabled: true,
+        async hosts() { return [{ machine_id: machine, trust: 'first-party', shared: true, online: true, free: 4 }]; },
+        async lease(_host, subject, body) {
+            desktops.set(body.desk, { subject, profile: { cookies: [], origins: [] } });
+            return body;
+        },
+        async get(_host, desk) { return desktops.get(desk) || null; },
+        async end(_host, desk) { return desktops.delete(desk) ? { ended: true } : null; },
+        async act(_host, desk, subject, command) {
+            const local = desktops.get(desk);
+            assert.ok(local, 'Run must send to a leased desk');
+            const ack = (data) => ({ id: command.id, result: 'ack', data });
+            const action = command.value && command.value.action;
+            if (action === 'profile_import') { local.profile = structuredClone(command.value.profile); return ack({ done: true }); }
+            if (action === 'profile_export') return ack(structuredClone(local.profile));
+            return ack({});
+        },
+    };
+    const t = await boot({ appOpts: { desks } });
+    const sessions = t.app.locals.sessions;
+    const subject = ids.newId('user');
+    const other = ids.newId('user');
+    const as = (s) => ({ token: t.network.signUser({ subject: s }) });
+    const owner = as(subject);
+    const stranger = as(other);
+    const actorId = 'act_01JZ0000000000000000000009';
+    async function call(method, path, opts = {}) {
+        const r = await t.call(method, '/api/v1' + path, { ...opts });
+        return r;
+    }
+    async function must(method, path, opts = {}, status = 200) {
+        const r = await call(method, path, opts);
+        assert.equal(r.status, status, method + ' ' + path + ': ' + r.text);
+        return r.json;
+    }
+    try {
+        let plain;
+        await check('a plain session starts unavailable-free: no snapshot yet, capture, read back, restore', async () => {
+            plain = await must('POST', '/sessions', { token: owner.token, body: { kind: 'browser' } }, 201);
+            await sessions.tick();
+            const before = await must('GET', `/sessions/${plain.id}/snapshot`, { token: owner.token });
+            assert.deepStrictEqual(before, { available: true, snapshot: null, snapshots: [] });
+            const made = await must('POST', `/sessions/${plain.id}/snapshot`, { token: owner.token, body: {} }, 201);
+            assert.equal(made.snapshot.session_id, plain.id);
+            assert.deepStrictEqual([made.snapshot.kind, made.snapshot.template, made.snapshot.actor_id], ['browser', 'browser', null]);
+            assert.equal(made.snapshot.captured.machine, machine);
+            const after = await must('GET', `/sessions/${plain.id}/snapshot`, { token: owner.token });
+            assert.equal(after.snapshot.id, made.snapshot.id);
+            assert.equal(after.snapshots.length, 1);
+            const restored = await must('POST', `/sessions/${plain.id}/snapshot/restore`, { token: owner.token, body: {} }, 201);
+            assert.notEqual(restored.id, plain.id);
+            assert.equal(restored.state, 'placing');
+            await sessions.tick();
+            const current = await must('GET', `/sessions/${restored.id}`, { token: owner.token });
+            assert.equal(current.state, 'running');
+            assert.equal(current.placement.machine, machine);
+            await must('POST', `/sessions/${restored.id}/end`, { token: owner.token, body: {} });
+        });
+
+        await check('a kept session snapshot flushes sign-ins; restore after end imports them on the new desk', async () => {
+            const svc = { token: t.network.signService({ sub: 'svc:actor', cap: ['run.session.create', 'run.session.control'] }), headers: { 'X-OV-Subject': subject } };
+            const kept = await must('POST', `/sessions?template=kept-browser&actor=${actorId}`, { ...svc, body: { kind: 'browser' } }, 201);
+            await sessions.tick();
+            const running = await must('GET', `/sessions/${kept.id}`, { token: owner.token });
+            assert.equal(running.state, 'running');
+            const desk = desktops.get(running.placement.desk);
+            desk.profile.origins.push({ origin: 'https://snap.example.test', entries: [['page', 'kept text']] });
+            const made = await must('POST', `/sessions/${kept.id}/snapshot`, { token: owner.token, body: {} }, 201);
+            assert.equal(made.snapshot.actor_id, actorId);
+            assert.ok(made.snapshot.captured.profile_updated_at, 'the capture flushed the saved sign-ins: ' + JSON.stringify(made.snapshot));
+            // Restoring while the Actor's session is still open is the profile-busy conflict, not a silent second desk.
+            const busy = await call('POST', `/sessions/${kept.id}/snapshot/restore`, { token: owner.token, body: {} });
+            assert.equal(busy.status, 409, busy.text);
+            await must('POST', `/sessions/${kept.id}/end`, { token: owner.token, body: {} });
+            const restored = await must('POST', `/sessions/${kept.id}/snapshot/restore`, { token: owner.token, body: { snapshot_id: made.snapshot.id } }, 201);
+            await sessions.tick();
+            const current = await must('GET', `/sessions/${restored.id}`, { token: owner.token });
+            assert.equal(current.state, 'running');
+            const restoredDesk = desktops.get(current.placement.desk);
+            assert.deepStrictEqual(restoredDesk.profile.origins, [{ origin: 'https://snap.example.test', entries: [['page', 'kept text']] }], 'the new desk imported the captured sign-ins');
+            await must('POST', `/sessions/${restored.id}/end`, { token: owner.token, body: {} });
+        });
+
+        await check('another person gets 404 everywhere; a bogus snapshot id is a 404, not a guess', async () => {
+            for (const [method, suffix] of [['GET', '/snapshot'], ['POST', '/snapshot'], ['POST', '/snapshot/restore']]) {
+                const r = await call(method, `/sessions/${plain.id}${suffix}`, method === 'GET' ? { token: stranger.token } : { token: stranger.token, body: {} });
+                assert.equal(r.status, 404, method + suffix + ': ' + r.text);
+            }
+            const bogus = await call('POST', `/sessions/${plain.id}/snapshot/restore`, { token: owner.token, body: { snapshot_id: 'snap_nope' } });
+            assert.equal(bogus.status, 404, bogus.text);
+            assert.equal(bogus.json.code, 'run.snapshot.not_found');
+        });
+
+        await check('without the durable key an Actor snapshot stays unavailable; metadata needs no key', async () => {
+            const off = await boot({ appOpts: { desks }, env: { RUN_STREAM_PRIVATE_KEY: '' } });
+            try {
+                const plain2 = await off.call('POST', '/api/v1/sessions', { token: off.network.signUser({ subject }), body: { kind: 'browser' } });
+                assert.equal(plain2.status, 201, plain2.text);
+                const got = await off.call('GET', `/api/v1/sessions/${plain2.json.id}/snapshot`, { token: off.network.signUser({ subject }) });
+                assert.equal(got.status, 200, got.text);
+                assert.equal(got.json.available, true, 'a plain session snapshot is metadata in Run\'s own database');
+                const actorRow = { id: plain2.json.id, actor_id: actorId };
+                assert.deepStrictEqual(await off.app.locals.sessions.snapshot(actorRow),
+                    { available: false, message: 'Snapshots are not available on this machine.' });
+                await assert.rejects(off.app.locals.sessions.takeSnapshot(actorRow), (e) => e.status === 503 && /not available/.test(e.message));
+            } finally { await off.close(); }
+        });
+    } finally {
+        await t.close();
+    }
+    done();
+})().catch((e) => { console.error(e.stack || e); process.exit(1); });

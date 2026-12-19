@@ -12,6 +12,9 @@
  *   GET  /api/v1/sessions/:id/still          run.session.read     the newest frame (JPEG, at most 640 px, at most 1/s);
  *                                                                 the curtain picture while "Curtain now" is up
  *   POST /api/v1/sessions/:id/curtain        run.session.control  { up } → run.session@1
+ *   GET  /api/v1/sessions/:id/snapshot       run.session.read     → { available, snapshot, snapshots } (E2)
+ *   POST /api/v1/sessions/:id/snapshot       run.session.control  → 201 { snapshot }
+ *   POST /api/v1/sessions/:id/snapshot/restore run.session.control  { snapshot_id? } → 201 run.session@1 + snapshot
  *
  * The still is the one exception to this API's "401 for a signed-out caller": anyone who is not the session's person,
  * or a first-party service holding run.session.read and naming them, gets the same 404 as a session that does not
@@ -156,7 +159,17 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
     }));
     r.get('/sessions/:id/snapshot', wrap(async (req, res) => {
         const row = await mine(req, res, 'run.session.read');
-        if (row) res.json(sessions.snapshot(row));
+        if (row) res.json(await sessions.snapshot(row));
+    }));
+    r.post('/sessions/:id/snapshot', wrap(async (req, res) => {
+        const row = await mine(req, res, 'run.session.control');
+        if (row) res.status(201).json({ snapshot: await sessions.takeSnapshot(row) });
+    }));
+    r.post('/sessions/:id/snapshot/restore', wrap(async (req, res) => {
+        const row = await mine(req, res, 'run.session.control');
+        if (!row) return;
+        const out = await sessions.restoreSnapshot(row, req.body && typeof req.body === 'object' ? req.body.snapshot_id : null);
+        res.status(out.created === false ? 200 : 201).json({ ...sessions.present(out.row), snapshot: out.snapshot });
     }));
     r.post('/sessions/:id/control/grant', wrap(async (req, res) => {
         const row = await mine(req, res, 'run.session.control');
