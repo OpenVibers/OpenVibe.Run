@@ -10,11 +10,16 @@ const { boot, check, done } = require('./helpers/app');
 (async () => {
     const machine = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2C';
     const desktops = new Map();
+    const imports = new Set();
+    let beforeLeaseReply = null;
     const desks = {
         enabled: true,
         async hosts() { return [{ machine_id: machine, trust: 'first-party', shared: true, online: true, free: 4 }]; },
         async lease(_host, subject, body) {
-            desktops.set(body.desk, { subject, profile: { cookies: [], origins: [] } });
+            desktops.set(body.desk, { subject, session: body.session, profile: { cookies: [], origins: [] } });
+            const hook = beforeLeaseReply;
+            beforeLeaseReply = null;
+            if (hook) await hook(body);
             return body;
         },
         async get(_host, desk) { return desktops.get(desk) || null; },
@@ -24,7 +29,7 @@ const { boot, check, done } = require('./helpers/app');
             assert.ok(local, 'Run must send to a leased desk');
             const ack = (data) => ({ id: command.id, result: 'ack', data });
             const action = command.value && command.value.action;
-            if (action === 'profile_import') { local.profile = structuredClone(command.value.profile); return ack({ done: true }); }
+            if (action === 'profile_import') { imports.add(local.session); local.profile = structuredClone(command.value.profile); return ack({ done: true }); }
             if (action === 'profile_export') return ack(structuredClone(local.profile));
             return ack({});
         },
@@ -92,6 +97,48 @@ const { boot, check, done } = require('./helpers/app');
             const restoredDesk = desktops.get(current.placement.desk);
             assert.deepStrictEqual(restoredDesk.profile.origins, [{ origin: 'https://snap.example.test', entries: [['page', 'kept text']] }], 'the new desk imported the captured sign-ins');
             await must('POST', `/sessions/${restored.id}/end`, { token: owner.token, body: {} });
+        });
+
+        await check('pending snapshot restore verifies the profile again on a new lease and stale-start recovery', async () => {
+            const db = t.db;
+            const sesId = `ses_${ids.ulid()}`;
+            await db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, template, actor_id, created_at, updated_at)
+                VALUES ($1, $2, 'browser', 'ended', 1024, 700, 900, 300, 'd', 'kept-browser', $3, 1, 1)`, [sesId, `user:${subject}`, actorId]);
+            const row = await sessions.get(sesId);
+            const key = [`user:${subject}`, actorId];
+            const saved = await db.value('SELECT sealed FROM run_actor_profiles WHERE owner = $1 AND actor_id = $2', key);
+            assert.ok(saved, 'the prior test saved only fictional page data');
+            const snap = await sessions.takeSnapshot(row);
+            for (const recovering of [false, true]) {
+                beforeLeaseReply = async () => {
+                    // Change the local fake profile to an empty browser while placement is pending.
+                    await db.query('UPDATE run_actor_profiles SET sealed = NULL WHERE owner = $1 AND actor_id = $2', key);
+                    if (recovering) throw Object.assign(new Error('fixture: lease acknowledgement deferred to recovery'), { uncertain: true });
+                };
+                let pendingId;
+                try {
+                    const pending = await must('POST', `/sessions/${sesId}/snapshot/restore`, { token: owner.token, body: { snapshot_id: snap.id } }, 201);
+                    pendingId = pending.id;
+                    await sessions.tick();
+                    if (recovering) {
+                        assert.equal((await sessions.get(pendingId)).state, 'starting');
+                        await db.query('UPDATE run_sessions SET updated_at = $2 WHERE id = $1', [pendingId, Date.now() - 61_000]);
+                        await sessions.tick();
+                    }
+                    const checked = await sessions.get(pendingId);
+                    assert.equal(checked.state, 'ended', 'a changed profile stops the restored desktop before it starts');
+                    assert.equal(checked.end_reason, 'unplaceable');
+                    assert.match(checked.end_detail, /sign-ins changed/);
+                    assert.equal(checked.started_at, null);
+                    assert.equal(checked.restore_profile_digest, null, 'the temporary pin is dropped with the terminal placement');
+                    assert.equal(imports.has(pendingId), false, 'no changed profile was sent to the fixture desk');
+                    assert.equal(desktops.has(checked.desk), false, 'the pending lease was released');
+                } finally {
+                    if (pendingId) await sessions.finish(await sessions.get(pendingId), 'ended');
+                    await db.query('UPDATE run_actor_profiles SET sealed = $3 WHERE owner = $1 AND actor_id = $2', [...key, saved]);
+                    beforeLeaseReply = null;
+                }
+            }
         });
 
         await check('another person gets 404 everywhere; a bogus snapshot id is a 404, not a guess', async () => {

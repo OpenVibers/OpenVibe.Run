@@ -21,6 +21,16 @@ const {ids}=require('openvibe-contracts');
   assert.match(form2.text,/other currencies/, 'report section names other currencies');
   assert.match(form2.text,/EUR 0\.\d{4}/, 'the EUR amount is rendered in the report: ' + (form2.text.match(/other currencies[\s\S]{0,300}/)||['<none>'])[0]);
   const json2=await t.call('GET','/api/v1/compute?format=json',as(owner));assert.equal(json2.status,200);assert.ok(json2.json.pools, 'legacy JSON still answers from status');
+  const reportUrl='/api/v1/compute/users/report';
+  const dateLimit=8640000000000000;
+  for(const [from,to] of [[dateLimit+1,dateLimit+2],[-dateLimit-2,-dateLimit-1],[now-0.5,now]]){
+   const invalid=await t.call('GET',`${reportUrl}?from=${from}&to=${to}`,as(owner));
+   assert.equal(invalid.status,422,invalid.text);
+   assert.equal(invalid.json.code,'run.compute.report_range');
+  }
+  const bounded=await t.call('GET',`${reportUrl}?from=${dateLimit-1}&to=${dateLimit}`,as(owner));
+  assert.equal(bounded.status,200,bounded.text);
+  assert.equal(bounded.json.to,new Date(dateLimit).toISOString());
   // FIX round 2: snapshot restore keeps the captured placement strategy under this boot's real pool.
   const sesId='ses_01J8Z4M2Q0R7T9YV3K6N8P1W2B7';
   await t.db.query(`INSERT INTO run_sessions (id,owner,kind,state,width,height,ttl_s,idle_s,request_digest,compute_pool,compute_strategy,created_at,updated_at) VALUES ($1,$2,'browser','ended',1024,700,900,300,'d','browser','cheapest',1,1)`,[sesId,`user:${owner}`]);

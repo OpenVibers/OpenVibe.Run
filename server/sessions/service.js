@@ -149,6 +149,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             width: body.width || 1280, height: body.height || 800, ttl_s: body.ttl_s || 3600, idle_s: body.idle_s || 900,
             compute_pool: pool, compute_strategy: strategy, compute_decision: null, template, actor_id: actorId, machine_asked: body.machine || null, requirements: body.requirements || null, idempotency_key: body.idempotency_key || null,
             request_digest: digest, reasons: [], task_id: body.task_id || null, curtain: false, task_origins: taskOrigins,
+            ...(compute.restoreProfileDigest ? { restore_profile_digest: compute.restoreProfileDigest } : {}),
             control_lease: { thing: `run.session:${id}`, holder: { kind: 'person', subject: bare(owner) }, since_ms: at, expires_ms: at + 60_000, watchers: [], seq: 1 },
             created_at: at, updated_at: at,
         };
@@ -187,7 +188,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             // Stop may not have seen a POST which Bot has accepted but not answered. Preserve the
             // terminal tuple and arrange a delayed, durable cleanup as well as the immediate attempt.
             const cleanupAt = release && fresh.state === 'starting' && fresh.machine && fresh.desk ? ended.ended_at + STARTING_STALE_MS : null;
-            const saved = await store.update(t, row.id, { state: 'ended', ended_at: ended.ended_at, end_reason: reason, end_detail: ended.end_detail, metered_minutes: metered, desk_cleanup_after: cleanupAt, updated_at: now() });
+            const saved = await store.update(t, row.id, { state: 'ended', ended_at: ended.ended_at, end_reason: reason, end_detail: ended.end_detail, metered_minutes: metered, desk_cleanup_after: cleanupAt, updated_at: now(),
+                ...(fresh.restore_profile_digest != null ? { restore_profile_digest: null } : {}) });
             stills.delete(row.id);
             await emit(t, saved, 'run.session.ended');
             return saved;
@@ -529,13 +531,11 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const rows = await db.many('SELECT * FROM run_session_snapshots WHERE session_id = $1 ORDER BY created_at DESC, id DESC LIMIT 10', [row.id]);
         return { available: true, snapshot: presentSnapshot(rows[0]), snapshots: rows.map(presentSnapshot) };
     }
+    const digestProfile = (value) => value == null ? null : crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
     const profileDigestOf = async (owner, actorId) => {
         if (!actorId || !profiles.enabled) return null;
-        try {
-            const value = await profiles.read(owner, actorId);
-            if (value == null) return null;
-            return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
-        } catch { return null; }
+        try { return digestProfile(await profiles.read(owner, actorId)); }
+        catch { return null; }
     };
 
     async function takeSnapshot(row) {
@@ -582,7 +582,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             ...(requirements ? { requirements } : {}), ...(snap.machine_asked ? { machine: snap.machine_asked } : {}) };
         const out = await create(row.owner, row.via, body, { template: snap.template, ...(snap.actor_id ? { actor: snap.actor_id } : {}), ...(snap.compute_pool ? { pool: snap.compute_pool } : {}),
             ...(snap.compute_strategy ? { strategy: snap.compute_strategy } : {}),
-            ...(savedOrigins != null ? { origins: savedOrigins } : {}) });
+            ...(savedOrigins != null ? { origins: savedOrigins } : {}),
+            ...(snap.actor_id ? { restoreProfileDigest: snap.profile_digest } : {}) });
         return { ...out, snapshot: presentSnapshot(snap) };
     }
 
@@ -682,8 +683,15 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             const current = await store.get(db, row.id);
             if (!current || current.state === 'ended') { await releaseDesk(row); return current; }
             if (current.state !== 'starting' || current.machine !== row.machine || current.desk !== row.desk) return current;
-            try { await profileCommand(row, 'profile_import', { profile: await profiles.read(row.owner, row.actor_id) }, startingFence(row)); }
-            catch (e) {
+            try {
+                const profile = await profiles.read(current.owner, current.actor_id);
+                // The queued restore and its recovery must import exactly the profile they check.
+                // Keep one read so a later read cannot choose a different profile.
+                if (current.restore_profile_digest != null && digestProfile(profile) !== current.restore_profile_digest) {
+                    return finish(current, 'unplaceable', 'Saved sign-ins changed since this snapshot; take a new snapshot instead of restoring this one.', { expectedPlacement: current });
+                }
+                await profileCommand(current, 'profile_import', { profile }, startingFence(current));
+            } catch (e) {
                 if (e.code === 'run.session.not_running') {
                     const fresh = await store.get(db, row.id);
                     if (!fresh || fresh.state === 'ended') await releaseDesk(row);
@@ -694,7 +702,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             }
         }
         const started = await db.tx(async (t) => {
-            const saved = await store.update(t, row.id, { state: 'running', started_at: row.started_at || now(), last_used_at: now(), lease_checked_at: now(), updated_at: now() }, row);
+            const saved = await store.update(t, row.id, { state: 'running', started_at: row.started_at || now(), last_used_at: now(), lease_checked_at: now(), updated_at: now(),
+                ...(row.restore_profile_digest != null ? { restore_profile_digest: null } : {}) }, row);
             if (saved) await emit(t, saved, 'run.session.started');
             return saved;
         });

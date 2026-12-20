@@ -371,7 +371,9 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
  // across people. Unreleased rentals have no settled charges yet, so they allocate nothing.
  async function userReport({from,to}={}) {
   const F=Number(from),T=Number(to);
-  if(!Number.isInteger(F)||!Number.isInteger(T)||T<=F||T-F>366*86400000) throw Object.assign(new Error('from and to must be integer ms timestamps with from < to spanning at most 366 days'),{status:422,code:'run.compute.report_range'});
+  // A database bigint can be an integer outside the range Date#toISOString can represent.
+  const dateMs=v=>Number.isSafeInteger(v)&&Math.abs(v)<=8640000000000000;
+  if(!dateMs(F)||!dateMs(T)||T<=F||T-F>366*86400000) throw Object.assign(new Error('from and to must be integer ms timestamps with from < to spanning at most 366 days'),{status:422,code:'run.compute.report_range'});
   const at=now();
   const overlap=(a,b,c,d)=>Math.max(0,Math.min(b,d)-Math.max(a,c));
   const rows=await db.many('SELECT * FROM run_sessions WHERE started_at IS NOT NULL AND started_at < $1 AND COALESCE(ended_at,$2) > $3',[T,at,F]);
