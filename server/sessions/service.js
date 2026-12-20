@@ -327,6 +327,9 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const v = contracts.validate('run.session-control-request@1', cmd);
         if (!v.valid) throw new SessionError(422, 'run.session.invalid', `invalid command: ${(v.errors && v.errors[0] && v.errors[0].message) || 'bad value'}`.slice(0, 300));
         if (cmd.kind === 'browser' && ['active_origin', 'blind_fill'].includes(cmd.value && cmd.value.action)) throw new SessionError(403, 'run.fill.internal_action', 'this browser action is available only through the blind sign-in flow');
+        // Saved sign-in profiles (raw cookies/storage) never travel in an ordinary controller reply:
+        // export/import/sign-out run only on the internal service path (profileCommand), never via act.
+        if (cmd.kind === 'browser' && ['profile_export', 'profile_import', 'profile_sign_out'].includes(cmd.value && cmd.value.action)) throw new SessionError(403, 'run.fill.internal_action', 'saved sign-ins are handled only through the internal session service');
         if (cmd.kind === 'browser' && Object.hasOwn(cmd.value, 'origins')) throw new SessionError(422, 'run.session.invalid', 'The task origins were fixed when the session was created.');
         if (cmd.kind === 'browser' && row.kind === 'desktop') throw new SessionError(422, 'run.session.kind_mismatch', 'a desktop is used with screen and input: its browser is a window on it');
         const id = cmd.id || `c-${now().toString(36)}`;

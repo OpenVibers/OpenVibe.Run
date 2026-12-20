@@ -53,6 +53,10 @@ const { boot, check, done } = require('./helpers/app');
             browsers.set(four.desk, { cookies: [{ name: 'login', value: 'synthetic-signin-a', domain: '.a.example', path: '/' }], origins: [{ origin: 'https://a.example', entries: [['theme', 'dark']] }], session_origins: [{ origin: 'https://a.example', entries: [['draft', 'x'.repeat(48000)]] }] });
             await sessions.finish(four, 'ended');
             const five = await start();
+            // Raw profile data never travels in an ordinary controller reply: profile operations are internal-only.
+            let blocked = null;
+            try { await sessions.act(five, { kind: 'browser', value: { action: 'profile_export' } }); } catch (e) { blocked = e; }
+            assert.ok(blocked && blocked.status === 403, `act(profile_export) refused as internal-only (got ${blocked && blocked.status})`);
             assert.deepEqual(browsers.get(five.desk).cookies.map(c => c.domain), ['.a.example'], 'cookies retained despite the oversize session draft');
             assert.deepEqual(browsers.get(five.desk).origins, [{ origin: 'https://a.example', entries: [['theme', 'dark']] }], 'local storage retained');
             assert.deepEqual(browsers.get(five.desk).session_origins, [], 'the oversize session draft was omitted, not fatal');
