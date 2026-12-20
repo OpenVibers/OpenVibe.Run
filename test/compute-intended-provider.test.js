@@ -159,12 +159,26 @@ const { createSandboxProviders } = require('../server/compute/sandbox-providers'
         assert.equal(alice.desk_hours, 2);
         assert.equal(bob.desk_hours, 1);
         assert.equal(alice.rental_cost_micros, '1333333', 'two thirds of the settled $2.00');
-        assert.equal(bob.rental_cost_micros, '666666');
+        assert.equal(bob.rental_cost_micros, '666667', 'rounding dust goes to the last share so allocations sum exactly');
         assert.equal(report.totals.unattributed_rental_micros, '1000000', 'the idle machine\'s settled hour is nobody\'s desk cost');
         assert.equal(report.totals.desk_hours, 3);
 
         await assert.rejects(broker.userReport({ from: F + 2 * H, to: F }), (e) => e.status === 422 && e.code === 'run.compute.report_range');
         await assert.rejects(broker.userReport({ from: 'x', to: F }), (e) => e.code === 'run.compute.report_range');
+
+        // FIX round: idle time on a used machine is unattributed (not spread), non-USD never mixes into
+        // USD, and a rental with garbage timestamps is skipped, not fatal.
+        await insertSession('ses_eur', 'user:alice', 'bot-3', F, F + H / 2);
+        await t2.db.query(`INSERT INTO run_compute_rentals (id,pool,provider,remote_id,machine,state,month,currency,hourly_micros,reserved_micros,spent_micros,quote,created_at,deadline,released_at) VALUES ('rent_eur','browsers','e2b','rem','bot-3','released','2026-11','EUR',1000000,0,900000,'{}',$1,$2,$2)`, [F, F + H]);
+        await t2.db.query("INSERT INTO run_compute_charges (rental,month,amount_micros) VALUES ('rent_eur','2026-11',900000)");
+        await t2.db.query(`INSERT INTO run_compute_rentals (id,pool,provider,remote_id,machine,state,month,currency,hourly_micros,reserved_micros,spent_micros,quote,created_at,deadline,released_at) VALUES ('rent_bad','browsers','e2b','rem','bot-9','released','2026-11','USD',1000000,0,100,'{}',-50,0,NULL)`);
+        await t2.db.query("INSERT INTO run_compute_charges (rental,month,amount_micros) VALUES ('rent_bad','2026-11',100)");
+        const report2 = await broker.userReport({ from: F, to: F + 2 * H });
+        const alice2 = report2.users.find((u) => u.owner === 'alice');
+        assert.equal(alice2.rental_cost_micros, '1333333', 'USD allocation unchanged by the EUR rental');
+        assert.equal(alice2.rental_cost_by_currency.EUR, '450000', 'EUR used half allocated in EUR micros, kept separate: ' + JSON.stringify(alice2.rental_cost_by_currency));
+        assert.equal(report2.totals.unattributed_by_currency.EUR, '450000', 'the idle half of the EUR hour stays unattributed, not spread to alice');
+        assert.equal(report2.totals.unattributed_rental_micros, '1000000', 'backwards-timestamp rental contributes nothing and does not throw');
     } finally { await t2.close(); }
 
     console.log('compute-intended-provider: adapters, tick E2E zero-to-settled, and the desk-hour report passed');

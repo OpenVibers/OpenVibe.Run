@@ -104,6 +104,39 @@ const { boot, check, done } = require('./helpers/app');
             assert.equal(bogus.json.code, 'run.snapshot.not_found');
         });
 
+        await check('restore carries the saved origin boundary and refuses a changed profile (FIX)', async () => {
+            const db = t.db;
+            const sesId = 'ses_01J8Z4M2Q0R7T9YV3K6N8P1W2A7';
+            await db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, task_origins, created_at, updated_at)
+                VALUES ($1, $2, 'browser', 'ended', 1024, 700, 900, 300, 'd', '["https://snap.example.test"]'::jsonb, 1, 1)`, [sesId, `user:${subject}`]);
+            const row = await sessions.get(sesId);
+            const snap = await sessions.takeSnapshot(row);
+            const restored = await sessions.restoreSnapshot(row, snap.id);
+            assert.deepStrictEqual(restored.row.task_origins, ['https://snap.example.test'], 'the origin boundary survives snapshot + restore');
+            await must('POST', `/sessions/${restored.row.id}/end`, { token: owner.token, body: {} });
+
+            // Profile moved on after capture: restore must refuse, never silently open the new sign-ins.
+            const actorSes = 'ses_01J8Z4M2Q0R7T9YV3K6N8P1W2A8';
+            await db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, template, actor_id, created_at, updated_at)
+                VALUES ($1, $2, 'browser', 'ended', 1024, 700, 900, 300, 'd', 'kept-browser', $3, 1, 1)`, [actorSes, `user:${subject}`, actorId]);
+            // The kept-session check above left a real sealed profile for this actor; capture its digest,
+            // then change the stored sign-ins (here: corrupt the sealed blob, so the content no longer
+            // matches what was captured).
+            const actorRow = await sessions.get(actorSes);
+            const actorSnap = await sessions.takeSnapshot(actorRow);
+            assert.ok(actorSnap.captured.profile_updated_at, 'capture recorded the profile version: ' + JSON.stringify(actorSnap.captured));
+            await db.query('UPDATE run_actor_profiles SET sealed = $3 WHERE owner = $1 AND actor_id = $2', [`user:${subject}`, actorId, '!!!corrupted-sealed!!!']);
+            await assert.rejects(sessions.restoreSnapshot(actorRow, actorSnap.id),
+                (e) => e.status === 409 && e.code === 'run.snapshot.profile_changed');
+        });
+
+        await check('restore needs the create scope, not merely control of the old session (FIX)', async () => {
+            const controlOnly = { token: t.network.signService({ sub: 'svc:restore-cap', cap: ['run.session.control'] }), headers: { 'X-OV-Subject': subject } };
+            const r = await call('POST', `/sessions/${plain.id}/snapshot/restore`, { ...controlOnly, body: {} });
+            assert.equal(r.status, 403, r.text);
+            assert.equal(r.json.code, 'capability.denied');
+        });
+
         await check('without the durable key an Actor snapshot stays unavailable; metadata needs no key', async () => {
             const off = await boot({ appOpts: { desks }, env: { RUN_STREAM_PRIVATE_KEY: '' } });
             try {

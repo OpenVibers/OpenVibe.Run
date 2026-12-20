@@ -165,8 +165,9 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
         const row = await mine(req, res, 'run.session.control');
         if (row) res.status(201).json({ snapshot: await sessions.takeSnapshot(row) });
     }));
+    // Restore opens a new (billable) session, so it needs the create scope, not merely control of the old one.
     r.post('/sessions/:id/snapshot/restore', wrap(async (req, res) => {
-        const row = await mine(req, res, 'run.session.control');
+        const row = await mine(req, res, 'run.session.create');
         if (!row) return;
         const out = await sessions.restoreSnapshot(row, req.body && typeof req.body === 'object' ? req.body.snapshot_id : null);
         res.status(out.created === false ? 200 : 201).json({ ...sessions.present(out.row), snapshot: out.snapshot });

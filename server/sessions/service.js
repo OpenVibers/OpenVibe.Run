@@ -22,6 +22,7 @@
  * run_usage_outbox (Run's usage relay posts it to Billing, server/jobs/usage.js). EVENTS: run.session.started when
  * the desk answered, run.session.ended when it ended, in run_events_outbox, in the same transaction.
  */
+const crypto = require('crypto');
 const contracts = require('openvibe-contracts');
 const store = require('./store');
 const { parseOrigins } = require('./origins');
@@ -119,9 +120,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (strategy && !require('openvibe-sdk/compute').STRATEGIES.includes(strategy)) throw new SessionError(422, 'run.compute.strategy', 'unknown compute strategy');
         if (strategy && !pool) throw new SessionError(422, 'run.compute.pool', 'a strategy requires a compute pool');
         if (pool) { if (!broker) throw new SessionError(503, 'run.compute.off'); await broker.poolConfig(pool); }
-        if (Object.hasOwn(body, 'origins') && !cfg.originsEnabled) throw new SessionError(403, 'run.session.origins_disabled', 'Task origin boundaries are not enabled here yet.');
+        const internalOrigins = Object.hasOwn(compute, 'origins');
+        if (!internalOrigins && Object.hasOwn(body, 'origins') && !cfg.originsEnabled) throw new SessionError(403, 'run.session.origins_disabled', 'Task origin boundaries are not enabled here yet.');
         let taskOrigins;
-        try { taskOrigins = parseOrigins(body.origins); }
+        try { taskOrigins = parseOrigins(internalOrigins ? compute.origins : body.origins); }
         catch (e) { throw new SessionError(422, 'run.session.invalid', e.message); }
         const { origins: _boundary, ...contractBody } = body;
         const v = contracts.validate('run.session-create-request@1', contractBody);
@@ -527,6 +529,15 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const rows = await db.many('SELECT * FROM run_session_snapshots WHERE session_id = $1 ORDER BY created_at DESC, id DESC LIMIT 10', [row.id]);
         return { available: true, snapshot: presentSnapshot(rows[0]), snapshots: rows.map(presentSnapshot) };
     }
+    const profileDigestOf = async (owner, actorId) => {
+        if (!actorId || !profiles.enabled) return null;
+        try {
+            const value = await profiles.read(owner, actorId);
+            if (value == null) return null;
+            return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+        } catch { return null; }
+    };
+
     async function takeSnapshot(row) {
         if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
         if (row.actor_id && !profiles.enabled) throw new SessionError(503, 'run.snapshot.unavailable', SNAPSHOT_UNAVAILABLE);
@@ -534,14 +545,16 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!fresh) throw new SessionError(404, 'run.session.not_found', 'no such session');
         if (fresh.actor_id && fresh.state === 'running') await saveProfile(fresh);
         const prof = fresh.actor_id ? await db.maybe('SELECT updated_at FROM run_actor_profiles WHERE owner = $1 AND actor_id = $2', [fresh.owner, fresh.actor_id]) : null;
+        const profileDigest = fresh.actor_id ? await profileDigestOf(fresh.owner, fresh.actor_id) : null;
         const tl = await db.maybe('SELECT MAX(id) AS max FROM run_session_actions WHERE session_id = $1', [fresh.id]);
         const id = `snap_${require('openvibe-contracts').ids.ulid()}`;
         const at = now();
-        await db.query(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, actor_id, width, height, ttl_s, idle_s, requirements, machine_asked, compute_pool, machine_id, desk, profile_updated_at, timeline_last_id, created_at)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
+        await db.query(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, actor_id, width, height, ttl_s, idle_s, requirements, machine_asked, compute_pool, machine_id, desk, profile_updated_at, timeline_last_id, task_origins, created_at, profile_digest)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
             [id, fresh.id, fresh.owner, fresh.kind, fresh.template || 'browser', fresh.actor_id || null, Number(fresh.width), Number(fresh.height), Number(fresh.ttl_s), Number(fresh.idle_s),
              fresh.requirements ? JSON.stringify(fresh.requirements) : null, fresh.machine_asked || null, fresh.compute_pool || null, fresh.machine || null, fresh.desk || null,
-             prof ? Number(prof.updated_at) : null, tl && tl.max != null ? Number(tl.max) : null, at]);
+             prof ? Number(prof.updated_at) : null, tl && tl.max != null ? Number(tl.max) : null,
+             fresh.task_origins != null ? JSON.stringify(fresh.task_origins) : null, at, profileDigest]);
         return presentSnapshot(await db.maybe('SELECT * FROM run_session_snapshots WHERE id = $1', [id]));
     }
     async function restoreSnapshot(row, snapshotId = null) {
@@ -551,10 +564,18 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             : await db.maybe('SELECT * FROM run_session_snapshots WHERE session_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1', [row.id]);
         if (!snap) throw new SessionError(404, 'run.snapshot.not_found', 'this session has no snapshot to restore');
         if (snap.actor_id && !profiles.enabled) throw new SessionError(503, 'run.snapshot.unavailable', SNAPSHOT_UNAVAILABLE);
+        // The restored desk opens the actor's CURRENT saved sign-ins at start; if they changed since the
+        // snapshot, restoring would silently open a different browser than the one captured. Refuse instead.
+        if (snap.actor_id && profiles.enabled && snap.profile_digest != null) {
+            const curDigest = await profileDigestOf(snap.owner, snap.actor_id);
+            if (curDigest !== snap.profile_digest) throw new SessionError(409, 'run.snapshot.profile_changed', 'Saved sign-ins changed since this snapshot; take a new snapshot instead of restoring this one.');
+        }
         const requirements = snap.requirements ? (typeof snap.requirements === 'string' ? JSON.parse(snap.requirements) : snap.requirements) : null;
+        const savedOrigins = snap.task_origins == null ? null : (typeof snap.task_origins === 'string' ? JSON.parse(snap.task_origins) : snap.task_origins);
         const body = { kind: snap.kind, width: Number(snap.width), height: Number(snap.height), ttl_s: Number(snap.ttl_s), idle_s: Number(snap.idle_s),
             ...(requirements ? { requirements } : {}), ...(snap.machine_asked ? { machine: snap.machine_asked } : {}) };
-        const out = await create(row.owner, row.via, body, { template: snap.template, ...(snap.actor_id ? { actor: snap.actor_id } : {}), ...(snap.compute_pool ? { pool: snap.compute_pool } : {}) });
+        const out = await create(row.owner, row.via, body, { template: snap.template, ...(snap.actor_id ? { actor: snap.actor_id } : {}), ...(snap.compute_pool ? { pool: snap.compute_pool } : {}),
+            ...(savedOrigins != null ? { origins: savedOrigins } : {}) });
         return { ...out, snapshot: presentSnapshot(snap) };
     }
 
