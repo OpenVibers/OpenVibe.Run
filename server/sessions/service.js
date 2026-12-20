@@ -549,12 +549,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const tl = await db.maybe('SELECT MAX(id) AS max FROM run_session_actions WHERE session_id = $1', [fresh.id]);
         const id = `snap_${require('openvibe-contracts').ids.ulid()}`;
         const at = now();
-        await db.query(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, actor_id, width, height, ttl_s, idle_s, requirements, machine_asked, compute_pool, machine_id, desk, profile_updated_at, timeline_last_id, task_origins, created_at, profile_digest)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+        await db.query(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, actor_id, width, height, ttl_s, idle_s, requirements, machine_asked, compute_pool, machine_id, desk, profile_updated_at, timeline_last_id, task_origins, created_at, profile_digest, compute_strategy)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
             [id, fresh.id, fresh.owner, fresh.kind, fresh.template || 'browser', fresh.actor_id || null, Number(fresh.width), Number(fresh.height), Number(fresh.ttl_s), Number(fresh.idle_s),
              fresh.requirements ? JSON.stringify(fresh.requirements) : null, fresh.machine_asked || null, fresh.compute_pool || null, fresh.machine || null, fresh.desk || null,
              prof ? Number(prof.updated_at) : null, tl && tl.max != null ? Number(tl.max) : null,
-             fresh.task_origins != null ? JSON.stringify(fresh.task_origins) : null, at, profileDigest]);
+             fresh.task_origins != null ? JSON.stringify(fresh.task_origins) : null, at, profileDigest, fresh.compute_strategy || null]);
         return presentSnapshot(await db.maybe('SELECT * FROM run_session_snapshots WHERE id = $1', [id]));
     }
     async function restoreSnapshot(row, snapshotId = null) {
@@ -566,6 +566,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (snap.actor_id && !profiles.enabled) throw new SessionError(503, 'run.snapshot.unavailable', SNAPSHOT_UNAVAILABLE);
         // The restored desk opens the actor's CURRENT saved sign-ins at start; if they changed since the
         // snapshot, restoring would silently open a different browser than the one captured. Refuse instead.
+        if (snap.actor_id && profiles.enabled && snap.profile_digest == null) {
+            // Captured before profile digests existed (or the capture could not read the profile): whether
+            // the sign-ins are still the captured ones is unverifiable, and reopening blind is how a wrong
+            // browser gets restored. Refuse; a fresh snapshot carries a digest.
+            throw new SessionError(409, 'run.snapshot.profile_unverifiable', 'This snapshot cannot prove its saved sign-ins are unchanged; take a new snapshot instead of restoring this one.');
+        }
         if (snap.actor_id && profiles.enabled && snap.profile_digest != null) {
             const curDigest = await profileDigestOf(snap.owner, snap.actor_id);
             if (curDigest !== snap.profile_digest) throw new SessionError(409, 'run.snapshot.profile_changed', 'Saved sign-ins changed since this snapshot; take a new snapshot instead of restoring this one.');
@@ -575,6 +581,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const body = { kind: snap.kind, width: Number(snap.width), height: Number(snap.height), ttl_s: Number(snap.ttl_s), idle_s: Number(snap.idle_s),
             ...(requirements ? { requirements } : {}), ...(snap.machine_asked ? { machine: snap.machine_asked } : {}) };
         const out = await create(row.owner, row.via, body, { template: snap.template, ...(snap.actor_id ? { actor: snap.actor_id } : {}), ...(snap.compute_pool ? { pool: snap.compute_pool } : {}),
+            ...(snap.compute_strategy ? { strategy: snap.compute_strategy } : {}),
             ...(savedOrigins != null ? { origins: savedOrigins } : {}) });
         return { ...out, snapshot: presentSnapshot(snap) };
     }

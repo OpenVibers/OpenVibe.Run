@@ -165,6 +165,23 @@ const { createSandboxProviders } = require('../server/compute/sandbox-providers'
 
         await assert.rejects(broker.userReport({ from: F + 2 * H, to: F }), (e) => e.status === 422 && e.code === 'run.compute.report_range');
         await assert.rejects(broker.userReport({ from: 'x', to: F }), (e) => e.code === 'run.compute.report_range');
+        await assert.rejects(broker.userReport({ from: F + 0.5, to: F + H }), (e) => e.code === 'run.compute.report_range', 'fractional ms is a 422, not a BigInt throw');
+
+        // FIX round 2: overlapping desks share one busy union (idle is not erased), and a rental that
+        // never bound still reports its settled cost as unattributed instead of vanishing.
+        const G = F + 10 * H;
+        await insertSession('ses_ov_a', 'user:alice', 'bot-4', G, G + H / 2);
+        await insertSession('ses_ov_b', 'user:bob', 'bot-4', G, G + H / 2);
+        await t2.db.query(`INSERT INTO run_compute_rentals (id,pool,provider,remote_id,machine,state,month,currency,hourly_micros,reserved_micros,spent_micros,quote,created_at,deadline,released_at) VALUES ('rent_ov','browsers','e2b','rem','bot-4','released','2026-11','USD',1000000,0,1000000,'{}',$1,$2,$2)`, [G, G + H]);
+        await t2.db.query("INSERT INTO run_compute_charges (rental,month,amount_micros) VALUES ('rent_ov','2026-11',1000000)");
+        await t2.db.query(`INSERT INTO run_compute_rentals (id,pool,provider,remote_id,machine,state,month,currency,hourly_micros,reserved_micros,spent_micros,quote,created_at,deadline,released_at) VALUES ('rent_nb','browsers','e2b','rem',NULL,'released','2026-11','USD',1000000,0,400000,'{}',$1,$2,$2)`, [G, G + H]);
+        await t2.db.query("INSERT INTO run_compute_charges (rental,month,amount_micros) VALUES ('rent_nb','2026-11',400000)");
+        const report3 = await broker.userReport({ from: G, to: G + 2 * H });
+        const alice3 = report3.users.find((u) => u.owner === 'alice');
+        const bob3 = report3.users.find((u) => u.owner === 'bob');
+        assert.equal(alice3.rental_cost_micros, '250000', 'overlapping desks split the used half: ' + alice3.rental_cost_micros);
+        assert.equal(bob3.rental_cost_micros, '250000');
+        assert.equal(report3.totals.unattributed_rental_micros, '900000', 'idle half of rent_ov (500000) + whole never-bound rent_nb (400000)');
 
         // FIX round: idle time on a used machine is unattributed (not spread), non-USD never mixes into
         // USD, and a rental with garbage timestamps is skipped, not fatal.

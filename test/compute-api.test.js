@@ -12,6 +12,22 @@ const {ids}=require('openvibe-contracts');
   assert.equal((await t.call('GET','/api/v1/compute?format=json',as(stranger))).status,403);
   assert.equal((await t.call('GET','/api/v1/compute?format=json',as(owner))).status,200);
   const form=await t.call('GET','/api/v1/compute',as(owner));assert.equal(form.status,200);assert.match(form.text,/Compute pools/);
+  // FIX round 2: non-USD report costs are visible in the operator HTML, not hidden behind the USD column.
+  const now=Date.now();
+  await t.db.query("INSERT INTO run_sessions (id,owner,kind,state,width,height,ttl_s,idle_s,request_digest,machine,started_at,created_at,updated_at) VALUES ('ses_eurapi',$1,'browser','ended',1024,700,900,300,'d','bot-eur',$2,$2,$2)",[`user:${owner}`,now-1800000]);
+  await t.db.query(`INSERT INTO run_compute_rentals (id,pool,provider,remote_id,machine,state,month,currency,hourly_micros,reserved_micros,spent_micros,quote,created_at,deadline,released_at) VALUES ('rent_eurapi','browser','e2b','rem','bot-eur','released','2026-12','EUR',1000000,0,900000,'{}',$1,$2,$2)`,[now-3600000,now]);
+  await t.db.query("INSERT INTO run_compute_charges (rental,month,amount_micros) VALUES ('rent_eurapi','2026-12',900000)");
+  const form2=await t.call('GET','/api/v1/compute',as(owner));assert.equal(form2.status,200);
+  assert.match(form2.text,/other currencies/, 'report section names other currencies');
+  assert.match(form2.text,/EUR 0\.\d{4}/, 'the EUR amount is rendered in the report: ' + (form2.text.match(/other currencies[\s\S]{0,300}/)||['<none>'])[0]);
+  const json2=await t.call('GET','/api/v1/compute?format=json',as(owner));assert.equal(json2.status,200);assert.ok(json2.json.pools, 'legacy JSON still answers from status');
+  // FIX round 2: snapshot restore keeps the captured placement strategy under this boot's real pool.
+  const sesId='ses_01J8Z4M2Q0R7T9YV3K6N8P1W2B7';
+  await t.db.query(`INSERT INTO run_sessions (id,owner,kind,state,width,height,ttl_s,idle_s,request_digest,compute_pool,compute_strategy,created_at,updated_at) VALUES ($1,$2,'browser','ended',1024,700,900,300,'d','browser','cheapest',1,1)`,[sesId,`user:${owner}`]);
+  const snapRow=await t.app.locals.sessions.get(sesId);
+  const snap=await t.app.locals.sessions.takeSnapshot(snapRow);
+  const restored=await t.app.locals.sessions.restoreSnapshot(snapRow,snap.id);
+  assert.equal(restored.row.compute_strategy,'cheapest','strategy survives snapshot + restore, not the pool default');
   const start=await t.call('POST','/api/v1/sessions?pool=browser&strategy=own',{...as(owner),body:{kind:'browser'}});
   assert.equal(start.status,201,start.text);await t.app.locals.sessions.tick();
   const s=await t.call('GET',`/api/v1/sessions/${start.json.id}?explain=1`,as(owner));

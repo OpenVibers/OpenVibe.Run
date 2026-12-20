@@ -137,6 +137,19 @@ const { boot, check, done } = require('./helpers/app');
             assert.equal(r.json.code, 'capability.denied');
         });
 
+        await check('a legacy snapshot without a profile digest refuses instead of reopening blind (FIX round 2)', async () => {
+            const db = t.db;
+            // Legacy actor snapshot (no digest): unverifiable sign-ins must refuse, never reopen blind.
+            const legacySes = 'ses_01J8Z4M2Q0R7T9YV3K6N8P1W2B0';
+            await db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, template, actor_id, created_at, updated_at)
+                VALUES ($1, $2, 'browser', 'ended', 1024, 700, 900, 300, 'd', 'kept-browser', $3, 1, 1)`, [legacySes, `user:${subject}`, actorId]);
+            const legacyRow = await sessions.get(legacySes);
+            const legacySnap = await sessions.takeSnapshot(legacyRow);
+            await db.query('UPDATE run_session_snapshots SET profile_digest = NULL WHERE id = $1', [legacySnap.id]);
+            await assert.rejects(sessions.restoreSnapshot(legacyRow, legacySnap.id),
+                (e) => e.status === 409 && e.code === 'run.snapshot.profile_unverifiable');
+        });
+
         await check('without the durable key an Actor snapshot stays unavailable; metadata needs no key', async () => {
             const off = await boot({ appOpts: { desks }, env: { RUN_STREAM_PRIVATE_KEY: '' } });
             try {

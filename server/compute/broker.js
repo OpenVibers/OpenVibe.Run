@@ -371,7 +371,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
  // across people. Unreleased rentals have no settled charges yet, so they allocate nothing.
  async function userReport({from,to}={}) {
   const F=Number(from),T=Number(to);
-  if(!Number.isFinite(F)||!Number.isFinite(T)||T<=F||T-F>366*86400000) throw Object.assign(new Error('from and to must be ms timestamps with from < to spanning at most 366 days'),{status:422,code:'run.compute.report_range'});
+  if(!Number.isInteger(F)||!Number.isInteger(T)||T<=F||T-F>366*86400000) throw Object.assign(new Error('from and to must be integer ms timestamps with from < to spanning at most 366 days'),{status:422,code:'run.compute.report_range'});
   const at=now();
   const overlap=(a,b,c,d)=>Math.max(0,Math.min(b,d)-Math.max(a,c));
   const rows=await db.many('SELECT * FROM run_sessions WHERE started_at IS NOT NULL AND started_at < $1 AND COALESCE(ended_at,$2) > $3',[T,at,F]);
@@ -402,13 +402,27 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    // Each desk's overlap inside this rental's window slice, not the whole report window.
    const sliced=rows.filter(x=>x.machine===r.machine&&finite(x.started_at)&&finite(x.created_at)&&finite(deskDeadline(x))).map(x=>{
     const end=Math.min(x.ended_at==null?at:Number(x.ended_at),deskDeadline(x));
-    return {owner:bare(x.owner),ms:overlap(Number(x.started_at),end,winStart,winEnd)};
-   }).filter(x=>x.ms>0);
+    const s0=Math.max(Number(x.started_at),winStart), s1=Math.min(end,winEnd);
+    return {owner:bare(x.owner),ms:overlap(Number(x.started_at),end,winStart,winEnd),from:s0,to:s1};
+   }).filter(x=>x.ms>0&&x.to>x.from);
    const totalMs=sliced.reduce((n,x)=>n+x.ms,0);
-   const windowMs=winEnd-winStart;
+   const windowMs=Math.round(winEnd-winStart);
+   // Used time is the UNION of busy intervals (FIX round 2): two overlapping desks for the same half
+   // hour used half the machine-hour once, not twice — summing desk-ms would erase real idle time.
+   let unionMs=0;
+   {
+    const ivs=sliced.map(x=>[x.from,x.to]).sort((a,b)=>a[0]-b[0]);
+    let cs=null,ce=null;
+    for(const [a,b] of ivs){
+     if(cs==null){cs=a;ce=b;}
+     else if(a<=ce){ce=Math.max(ce,b);}
+     else {unionMs+=ce-cs;cs=a;ce=b;}
+    }
+    if(cs!=null) unionMs+=ce-cs;
+   }
    // Only the used fraction of the slice is allocated; the idle remainder stays unattributed (FIX):
    // spreading the whole slice across whoever ran would charge people for time no desk used.
-   const usedCost=totalMs>0?periodCost*BigInt(Math.min(Math.round(totalMs),windowMs))/BigInt(windowMs):0n;
+   const usedCost=unionMs>0?periodCost*BigInt(Math.min(Math.round(unionMs),windowMs))/BigInt(windowMs):0n;
    let allocated=0n;
    sliced.forEach((x,i)=>{
     // Rounding dust goes to the last share so allocations sum to usedCost exactly.
@@ -421,6 +435,20 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    const rest=periodCost-allocated;
    if(currency==='USD') unattributed+=rest;
    else unattributedByCurrency[currency]=String(BigInt(unattributedByCurrency[currency]||'0')+rest);
+  }
+  // Rentals that never bound still settled money (reservation charges): no desk ever ran on them, so
+  // their whole in-window cost is unattributed — omitting them hid paid idle time entirely (FIX round 2).
+  for(const r of await db.many('SELECT * FROM run_compute_rentals WHERE machine IS NULL')){
+   const lifeStart=Number(r.created_at),lifeEnd=Number(r.released_at ?? r.deadline);
+   if(!Number.isFinite(lifeStart)||!Number.isFinite(lifeEnd)||lifeEnd<=lifeStart) continue;
+   const winStart=Math.max(lifeStart,F),winEnd=Math.min(lifeEnd,T);
+   if(winEnd<=winStart) continue;
+   const currency=String(r.currency||'USD').toUpperCase();
+   const settled=BigInt(await db.value('SELECT COALESCE(SUM(amount_micros),0) FROM run_compute_charges WHERE rental=$1',[r.id])||0);
+   if(settled===0n) continue;
+   const periodCost=settled*BigInt(Math.round(winEnd-winStart))/BigInt(Math.round(lifeEnd-lifeStart));
+   if(currency==='USD') unattributed+=periodCost;
+   else unattributedByCurrency[currency]=String(BigInt(unattributedByCurrency[currency]||'0')+periodCost);
   }
   const list=[...users.values()].map(u=>({
    owner:u.owner,sessions:u.sessions,desk_seconds:Math.round(u.desk_ms/100)/10,desk_hours:Math.round(u.desk_ms/360)/10000,
