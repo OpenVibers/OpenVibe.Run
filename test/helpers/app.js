@@ -24,7 +24,10 @@ const { serviceAuth, ids } = require('openvibe-contracts');
 const { testDb } = require('./db');
 
 function listen(server) {
-    return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`)));
+    return new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`));
+    });
 }
 
 /**
@@ -150,7 +153,16 @@ async function startNetwork() {
 
 async function boot(opts = {}) {
     const network = await startNetwork();
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'run-test-'));
+    let dir = null;
+    let store = null;
+    let app = null;
+    let server = null;
+    let config = null;
+    let clock = null;
+    let logs = null;
+    let log = null;
+    try {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'run-test-'));
     const env = {
         NODE_ENV: 'test',
         BASE_URL: 'http://run.test',
@@ -168,20 +180,18 @@ async function boot(opts = {}) {
     for (const k of Object.keys(require.cache)) if (k.includes(`${path.sep}server${path.sep}`)) delete require.cache[k];
     const { loadConfig } = require('../../server/config');
     const { createApp } = require('../../server/app');
-    const config = loadConfig(env);
-    const clock = { offset: 0 };
-    const logs = [];
-    const log = { log: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')) };
-    let store = null;
-    let app = null;
-    let server = null;
+    config = loadConfig(env);
+    clock = { offset: 0 };
+    logs = [];
+    log = { log: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')) };
     try {
         store = opts.db ? { db: opts.db, store: opts.db.store, close: async () => {} } : await testDb({ store: opts.store });
         app = createApp({ config, db: store.db, valkey: opts.valkey || null, now: () => Date.now() + clock.offset, log, ...(opts.appOpts || {}) });
         await app.locals.keys.load();
         app.locals.tickets.start();
-        server = await new Promise((resolve) => {
+        server = await new Promise((resolve, reject) => {
             const s = http.createServer(app);
+            s.once('error', reject);
             s.listen(0, '127.0.0.1', () => resolve(s));
         });
     } catch (err) {
@@ -191,7 +201,14 @@ async function boot(opts = {}) {
         if (app?.locals?.tickets?.stop) { try { app.locals.tickets.stop(); } catch { /* already down */ } }
         if (store) await store.close().catch(() => {});
         await network.close().catch(() => {});
-        fs.rmSync(dir, { recursive: true, force: true });
+        if (dir) fs.rmSync(dir, { recursive: true, force: true });
+        throw err;
+    }
+    } catch (err) {
+        // Scratch creation (or anything before the inner boot try) failed after the stub Network
+        // started: it must not stay listening with no close handler handed back.
+        await network.close().catch(() => {});
+        if (dir) fs.rmSync(dir, { recursive: true, force: true });
         throw err;
     }
     const base = `http://127.0.0.1:${server.address().port}`;

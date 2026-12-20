@@ -35,7 +35,13 @@ async function testDb({ store = process.env.RUN_TEST_STORE || 'pglite', max = 4 
             return { db: td.db, store: 'pglite', close: () => td.close().catch(() => {}) };
         }
         const db = createDb({ pglite: true, service: 'run-test', log: quiet });
-        await db.migrate({ dir: MIGRATIONS, log: quiet, windowDays: 0 });
+        try {
+            await db.migrate({ dir: MIGRATIONS, log: quiet, windowDays: 0 });
+        } catch (err) {
+            // A failed migration must not leak the opened PGlite instance.
+            await db.close().catch(() => {});
+            throw err;
+        }
         return { db, store: 'pglite', close: () => db.close().catch(() => {}) };
     }
     if (!pgAvailable()) throw new Error('store pg needs OV_TEST_PG_URL and OV_TEST_PG_DIRECT_URL (openvibe-sdk scripts/test-services.sh up)');
@@ -43,29 +49,11 @@ async function testDb({ store = process.env.RUN_TEST_STORE || 'pglite', max = 4 
     const owner = `${name}_owner`;
     const pw = crypto.randomBytes(16).toString('hex');
     const su = createDb({ url: process.env.OV_TEST_PG_DIRECT_URL, service: 'run-test-admin', max: 1, log: quiet });
-    const database = await su.value('SELECT current_database()');
-    // Catalog DDL races other test files' catalog writes ('tuple concurrently updated', XX000): the files run in
-    // parallel and every one GRANTs CONNECT on the same database row. Retry it a few times, in setup as in drop
-    // (Run's pin PR #323 failed in setup, 11-16; Bot #486 did the same).
     const ddl = async (stmt) => {
         for (let i = 0; ; i++) {
             try { return await su.query(stmt); } catch (err) { if (err.code !== 'XX000' || i >= 5) throw err; await new Promise((ok) => setTimeout(ok, 100 * (i + 1))); }
         }
     };
-    for (const stmt of [
-        `CREATE ROLE ${owner} LOGIN PASSWORD '${pw}'`,
-        `CREATE ROLE ${name} LOGIN PASSWORD '${pw}'`,
-        `GRANT CONNECT ON DATABASE ${database} TO ${owner}, ${name}`,
-        `CREATE SCHEMA ${name} AUTHORIZATION ${owner}`,
-        `ALTER ROLE ${owner} SET search_path = ${name}`,
-        `ALTER ROLE ${name} SET search_path = ${name}`,
-        `ALTER ROLE ${name} SET statement_timeout = '15s'`,
-        `ALTER ROLE ${name} SET lock_timeout = '5s'`,
-        `GRANT USAGE ON SCHEMA ${name} TO ${name}`,
-        `ALTER DEFAULT PRIVILEGES FOR ROLE ${owner} IN SCHEMA ${name} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${name}`,
-        `ALTER DEFAULT PRIVILEGES FOR ROLE ${owner} IN SCHEMA ${name} GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO ${name}`,
-    ]) await ddl(stmt);
-    const as = (url, user) => { const u = new URL(url); u.username = user; u.password = pw; return u.toString(); };
     async function drop() {
         try {
             await su.query('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = ANY($1)', [[name, owner]]);
@@ -80,6 +68,24 @@ async function testDb({ store = process.env.RUN_TEST_STORE || 'pglite', max = 4 
     }
     let db;
     try {
+    const database = await su.value('SELECT current_database()');
+    // Catalog DDL races other test files' catalog writes ('tuple concurrently updated', XX000): the files run in
+    // parallel and every one GRANTs CONNECT on the same database row. Retry it a few times, in setup as in drop
+    // (Run's pin PR #323 failed in setup, 11-16; Bot #486 did the same).
+    for (const stmt of [
+        `CREATE ROLE ${owner} LOGIN PASSWORD '${pw}'`,
+        `CREATE ROLE ${name} LOGIN PASSWORD '${pw}'`,
+        `GRANT CONNECT ON DATABASE ${database} TO ${owner}, ${name}`,
+        `CREATE SCHEMA ${name} AUTHORIZATION ${owner}`,
+        `ALTER ROLE ${owner} SET search_path = ${name}`,
+        `ALTER ROLE ${name} SET search_path = ${name}`,
+        `ALTER ROLE ${name} SET statement_timeout = '15s'`,
+        `ALTER ROLE ${name} SET lock_timeout = '5s'`,
+        `GRANT USAGE ON SCHEMA ${name} TO ${name}`,
+        `ALTER DEFAULT PRIVILEGES FOR ROLE ${owner} IN SCHEMA ${name} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${name}`,
+        `ALTER DEFAULT PRIVILEGES FOR ROLE ${owner} IN SCHEMA ${name} GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO ${name}`,
+    ]) await ddl(stmt);
+    const as = (url, user) => { const u = new URL(url); u.username = user; u.password = pw; return u.toString(); };
         const ownerDb = createDb({ url: as(process.env.OV_TEST_PG_DIRECT_URL, owner), service: 'run-test-migrate', max: 1, log: quiet });
         try { await ownerDb.migrate({ dir: MIGRATIONS, log: quiet, windowDays: 0 }); } finally { await ownerDb.close(); }
         db = createDb({ url: as(process.env.OV_TEST_PG_URL, name), service: 'run-test', max, log: quiet });
