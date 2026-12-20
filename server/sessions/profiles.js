@@ -29,17 +29,26 @@ function createProfiles({ config, db, now = Date.now, log = console }) {
     }
     async function write(owner, actor, value) {
         if (!value || !Array.isArray(value.cookies) || !Array.isArray(value.origins)) throw error(502, 'This computer could not save its sign-ins.');
-        // A large session draft must not block the cookie/local save: retain those, omit session storage,
-        // and report what was left out. (The browser trims first; this is the backstop for direct saves.)
+        // One final budget on the final form (the browser measures the same way before exporting): a
+        // session draft — or even empty per-origin session metadata, or the omission report itself — must
+        // not block the cookie/local save. Drop session storage first, then omission metadata, and only
+        // then let seal refuse a cookie/local save that cannot fit on its own. (The browser trims first;
+        // this is the backstop for direct saves.)
         let omittedSessionOrigins = 0;
-        if (Buffer.byteLength(JSON.stringify(value)) > 47000 && Array.isArray(value.session_origins) && value.session_origins.some(o => o && o.entries && o.entries.length)) {
+        let omittedMeta = false;
+        if (Buffer.byteLength(JSON.stringify(value)) > 47000 && Array.isArray(value.session_origins) && value.session_origins.length) {
             omittedSessionOrigins = value.session_origins.filter(o => o && o.entries && o.entries.length).length;
             value = { ...value, session_origins: [] };
         }
+        if (Buffer.byteLength(JSON.stringify(value)) > 47000 && Array.isArray(value.omitted_origins)) {
+            omittedMeta = true;
+            const { omitted_origins, ...rest } = value;
+            value = rest;
+        }
         await db.exec(`INSERT INTO run_actor_profiles(owner,actor_id,sealed,updated_at) VALUES($1,$2,$3,$4)
             ON CONFLICT(owner,actor_id) DO UPDATE SET sealed=EXCLUDED.sealed,updated_at=EXCLUDED.updated_at`, [owner, actor, seal(owner, actor, value), now()]);
-        if (omittedSessionOrigins) log.warn(`[profiles] omitted session storage for ${omittedSessionOrigins} origin(s): saved sign-ins exceeded the size limit`);
-        return { omitted_session_origins: omittedSessionOrigins };
+        if (omittedSessionOrigins || omittedMeta) log.warn(`[profiles] omitted session storage for ${omittedSessionOrigins} origin(s)${omittedMeta ? ' and the omission report' : ''}: saved sign-ins exceeded the size limit`);
+        return { omitted_session_origins: omittedSessionOrigins, omitted_origins_dropped: omittedMeta };
     }
     async function sites(owner, actor) {
         const p = await read(owner, actor);

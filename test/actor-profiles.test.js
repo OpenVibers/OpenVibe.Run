@@ -57,6 +57,23 @@ const { boot, check, done } = require('./helpers/app');
             assert.deepEqual(browsers.get(five.desk).origins, [{ origin: 'https://a.example', entries: [['theme', 'dark']] }], 'local storage retained');
             assert.deepEqual(browsers.get(five.desk).session_origins, [], 'the oversize session draft was omitted, not fatal');
             await sessions.finish(five, 'ended');
+            // Empty per-origin session metadata alone can bust the budget: omitted, cookies retained, reopened clean.
+            const six = await start();
+            browsers.set(six.desk, { cookies: [{ name: 'login', value: 'x'.repeat(45500), domain: '.a.example', path: '/' }], origins: [{ origin: 'https://a.example', entries: [['theme', 'dark']] }], session_origins: Array.from({ length: 60 }, (_, i) => ({ origin: `https://s${i}.example`, entries: [] })) });
+            await sessions.finish(six, 'ended');
+            const seven = await start();
+            assert.strictEqual(browsers.get(seven.desk).cookies[0] && browsers.get(seven.desk).cookies[0].value, 'x'.repeat(45500), 'cookies retained when only empty session metadata busts the budget');
+            assert.deepEqual(browsers.get(seven.desk).session_origins, [], 'the empty session metadata was omitted');
+            await sessions.finish(seven, 'ended');
+            // The omission report itself can be the last straw: dropped after session storage, final form fits.
+            const eight = await start();
+            browsers.set(eight.desk, { cookies: [{ name: 'login', value: 'y'.repeat(45500), domain: '.a.example', path: '/' }], origins: [], session_origins: [{ origin: 'https://a.example', entries: [['t', 'x']] }], omitted_origins: Array.from({ length: 80 }, (_, i) => `https://omitted-${i}.example`) });
+            await sessions.finish(eight, 'ended');
+            const nine = await start();
+            assert.strictEqual(browsers.get(nine.desk).cookies[0] && browsers.get(nine.desk).cookies[0].value, 'y'.repeat(45500), 'cookies retained at the limit after both trims');
+            assert.deepEqual(browsers.get(nine.desk).session_origins, []);
+            assert.strictEqual(browsers.get(nine.desk).omitted_origins, undefined, 'the omission report was dropped to fit the final budget');
+            await sessions.finish(nine, 'ended');
         });
     } finally { await t.close(); }
 })().then(done).catch(e => { console.error(e); process.exit(1); });
