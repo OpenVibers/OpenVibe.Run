@@ -28,7 +28,10 @@ async function testDb({ store = process.env.RUN_TEST_STORE || 'pglite', max = 4 
         if (!hasContractMigration) {
             // Disk-snapshot reuse (openvibe-sdk/testing): the first boot migrates, later boots in this and
             // every later process load the snapshot instead of re-running all migrations (MU-T1).
-            const td = await createTestDb({ migrations: MIGRATIONS, service: 'run-test', log: quiet });
+            // Pass the selected store explicitly: createTestDb otherwise falls back to the ambient
+            // OV_TEST_STORE, so OV_TEST_STORE=pg overrides both an explicit PGlite boot here and
+            // RUN_TEST_STORE=pglite (which selected this branch) and fails without container URLs.
+            const td = await createTestDb({ migrations: MIGRATIONS, store: 'pglite', service: 'run-test', log: quiet });
             return { db: td.db, store: 'pglite', close: () => td.close().catch(() => {}) };
         }
         const db = createDb({ pglite: true, service: 'run-test', log: quiet });

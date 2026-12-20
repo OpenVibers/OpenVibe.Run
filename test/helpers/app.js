@@ -172,14 +172,28 @@ async function boot(opts = {}) {
     const clock = { offset: 0 };
     const logs = [];
     const log = { log: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')) };
-    const store = opts.db ? { db: opts.db, store: opts.db.store, close: async () => {} } : await testDb({ store: opts.store });
-    const app = createApp({ config, db: store.db, valkey: opts.valkey || null, now: () => Date.now() + clock.offset, log, ...(opts.appOpts || {}) });
-    await app.locals.keys.load();
-    app.locals.tickets.start();
-    const server = await new Promise((resolve) => {
-        const s = http.createServer(app);
-        s.listen(0, '127.0.0.1', () => resolve(s));
-    });
+    let store = null;
+    let app = null;
+    let server = null;
+    try {
+        store = opts.db ? { db: opts.db, store: opts.db.store, close: async () => {} } : await testDb({ store: opts.store });
+        app = createApp({ config, db: store.db, valkey: opts.valkey || null, now: () => Date.now() + clock.offset, log, ...(opts.appOpts || {}) });
+        await app.locals.keys.load();
+        app.locals.tickets.start();
+        server = await new Promise((resolve) => {
+            const s = http.createServer(app);
+            s.listen(0, '127.0.0.1', () => resolve(s));
+        });
+    } catch (err) {
+        // Failed boot (no close handler reaches the caller): close whatever did start — the HTTP
+        // server, the tickets loop, the store, the stub Network — instead of leaking it.
+        if (server) { server.closeAllConnections?.(); await new Promise((r) => server.close(() => r())).catch(() => {}); }
+        if (app?.locals?.tickets?.stop) { try { app.locals.tickets.stop(); } catch { /* already down */ } }
+        if (store) await store.close().catch(() => {});
+        await network.close().catch(() => {});
+        fs.rmSync(dir, { recursive: true, force: true });
+        throw err;
+    }
     const base = `http://127.0.0.1:${server.address().port}`;
     const { stream, outbox, tickets, events: runEvents, dispatch } = app.locals;
 
