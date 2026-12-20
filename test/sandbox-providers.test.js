@@ -20,6 +20,19 @@ const {createSandboxProviders,createPriceReader}=require('../server/compute/sand
   await a.release('remote'); deleted=true; assert.equal((await a.health('remote')).deleted,true);
   config.providers[name].region='elsewhere';assert.deepEqual(await a.quote(),[]);
  }
+ // An E2B template shaped differently from the priced row must not vanish silently: the quote names both shapes
+ // as not provisionable (with the price's own date), and provision refuses with both shapes in the message.
+ const tplConfig={providers:{e2b:{key:'fake-key',project:'app',price_id:'e2b-us-2x4',region:'provider-default',image:'tpl-small'}}};
+ const tplPrices=async()=>[{id:'e2b-us-2x4',provider:'e2b',region:'provider-default',hourly:.1656,ram_mb:4096,cpu:2,expires_at:now+60000,checked_at:'2026-12-12T00:00:00Z',source:'https://e2b.dev/pricing'}];
+ const tplFetch=async(url)=>({ok:true,status:200,json:async()=>url.includes('/templates/')?{cpuCount:2,memoryMB:2048}:{sandboxID:'remote'}});
+ const tplRun=createSandboxProviders({config:tplConfig,now:()=>now,prices:tplPrices,fetchImpl:tplFetch});
+ const mismatched=await tplRun.e2b.quote();
+ assert.equal(mismatched.length,1,'the priced shape is still quoted, marked unprovisionable');
+ assert.equal(mismatched[0].provisionable,false);
+ assert.match(mismatched[0].reason,/template is 2 CPU \/ 2048 MB/);
+ assert.match(mismatched[0].reason,/priced shape is 2 CPU \/ 4096 MB/);
+ assert.equal(mismatched[0].checked_at,'2026-12-12T00:00:00Z','the price date travels with the quote');
+ await assert.rejects(tplRun.e2b.provision(mismatched[0],{label:'ov-test',image:'tpl-small',runtime_ms:60000}),/2048 MB.*4096 MB|4096 MB.*2048 MB/);
  let attempts=0;
  const read=createPriceReader({now:()=>now,fetchImpl:async()=>{attempts++;throw Error('offline');}});
  assert.deepEqual(await read(),[]);assert.equal(attempts,1);
