@@ -118,6 +118,33 @@ The SDK dependency is pinned to the reviewed job commit until its PR is merged a
 replace that pin with the resulting SDK release before shipping. Do not deploy this PR before
 Opus reviews money, worker enrollment, privacy and cancellation behavior.
 
+## Local synthetic placement measurement (D5–D6)
+
+Run `node scripts/bench-compute-placement.js` after installing the pinned dependencies. It reports serial p50/p95
+wall time with a monotonic clock, 20 warmups and 200 samples per case: placement with 1, 8 and 32 already-authorized
+first-party fixture hosts, a synthetic quote, and a broker dry-run decision. It uses the real Run broker and
+the pinned SDK policy with local in-memory observations. The mock permits only selection-record writes in memory;
+it has no DB connection, external fetch, provider mutation, or enrollment call. Neither a route nor a production
+setting is changed.
+
+Record the exact commit, Node version and test machine with numbers you compare. This isolates JavaScript broker and
+SDK work, not SQL, HTTP, rental startup, host capacity, desk isolation, or actual pricing. Do not use the fixture
+memory numbers to configure a pool; measured host peaks and owner funding/payout decisions remain separate.
+
+One reference run on 2026-12-19, 13:36 UTC (Linux x86-64 cloud worker, Node v24.24.0, Run base `a70e9ef1`,
+locked SDK v0.226.0):
+
+| Fixture | p50 (ms) | p95 (ms) |
+| --- | ---: | ---: |
+| 1 authorized host | 0.015466 | 0.143326 |
+| 8 authorized hosts | 0.181790 | 1.558974 |
+| 32 authorized hosts | 0.120167 | 2.452533 |
+| Mock quote | 0.001973 | 0.003127 |
+| Dry-run decision | 0.000645 | 0.001818 |
+
+This is one bounded synthetic run, not a latency target or a scaling curve. The 32-host median was lower than
+the 8-host median in this run; the result does not establish the relative speed of those sizes.
+
 ## Owner-managed sandboxes (ask 356)
 
 Network `/admin#ai` → platform settings → **OpenVibe.Run** exposes `run.compute` and
