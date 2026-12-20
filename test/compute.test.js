@@ -63,6 +63,32 @@ const {loadCompute}=require('../server/compute/config');
   assert.match((await broker.provision('browsers',q)).reason,/unresolved/,'month rollover cannot forget an unknown purchase');
   const privateChoice=await broker.decide({compute_pool:'browsers',compute_strategy:'private',owner:'user:alice',kind:'browser'},[{machine_id:'community',trust:'community',online:true,free:10}]);
   assert.equal(privateChoice.selected,null);
+  // Public offers: the configured template id stays operator-only even when an adapter's reason names it, and
+  // both price timestamps (source checked_at, quote quoted_at) survive the public projection.
+  let mode='refuse';
+  const qE={provider:'e2b',id:'p1',hourly:.1656,currency:'USD',ram_mb:4096,cpu:2,gpu_mb:0,tier:'partner',region:'provider-default',setup:0,billing_seconds:1,expires_at:time+3600000,checked_at:'2026-12-12T00:00:00Z',quoted_at:'2026-12-20T00:00:00.000Z',source:'https://e2b.dev/pricing',provisionable:false,reason:'e2b template dimensions unavailable for tpl-secret-123 (deleted or malformed template), priced shape is 2 CPU / 4096 MB'};
+  const adapters2={e2b:{quote:async()=>[qE],provision:async()=>{if(mode==='refuse'){const e=new Error('e2b template dimensions unavailable for tpl-secret-123 (deleted or malformed template)');e.code='template_refusal';throw e;}if(mode==='ambiguous')throw new Error('provider timeout');return{id:'remote'};},health:async()=>({deleted:false,state:'running'}),release:async()=>{}}};
+  const config2={compute:{enabled:true,dry_run:false,owner:'alice',pools:{vps2:{kind:'linux',currency:'USD',providers:['e2b'],min_warm:0,strategy:'automatic'}},inventory:{},providers:{e2b:{key:'stub',monthly_cap:'10',currency:'USD',image:'tpl-secret-123',costs_bounded:true,extra_hourly:'0'}}}};
+  const broker2=createBroker({db:t.db,config:config2,desks,adapters:adapters2,now:()=>time});
+  const pub=await broker2.offers({kind:'linux'});
+  const pubRoute=pub.routes.find(r=>r.provider==='e2b');
+  assert.ok(pubRoute,'the e2b route is offered');
+  assert.equal(pubRoute.checked_at,'2026-12-12T00:00:00Z','source check time reaches the public offer');
+  assert.equal(pubRoute.quoted_at,'2026-12-20T00:00:00.000Z','quote time reaches the public offer');
+  assert.ok(!JSON.stringify(pubRoute).includes('tpl-secret-123'),'the configured template id never leaves in a public offer');
+  assert.ok(!JSON.stringify(pub.cheapest_quote).includes('tpl-secret-123'),'nor in the cheapest quote');
+  // A pre-send template refusal releases the budget hold; an ambiguous send keeps it (and blocks the next rental).
+  const qRent={...qE,provisionable:true};
+  const refused=await broker2.provision('vps2',qRent);
+  assert.match(refused.reason,/dimensions unavailable/);
+  assert.ok(!/unknown/.test(refused.reason),'a template refusal is not an unknown outcome');
+  assert.ok((await t.db.maybe("SELECT count(*)::int AS n FROM run_compute_rentals WHERE provider='e2b' AND state='released'")).n>=1,'the pre-send refusal releases its hold');
+  mode='ok';
+  assert.ok((await broker2.provision('vps2',qRent)).rental,'the released hold does not strand the cap: the next rental proceeds');
+  mode='ambiguous';
+  assert.match((await broker2.provision('vps2',qRent)).reason,/unknown/);
+  assert.ok((await t.db.maybe("SELECT count(*)::int AS n FROM run_compute_rentals WHERE provider='e2b' AND state='uncertain'")).n>=1,'an ambiguous send keeps its hold');
+  assert.match((await broker2.provision('vps2',qRent)).reason,/unresolved/,'the uncertain hold still blocks new rentals');
   console.log('compute cap, concurrent reservation, dry run, restart, release confirmation, unknown outcome and rollover: passed');
  } finally {await t.close();}
 })().catch(e=>{console.error(e);process.exit(1);});

@@ -44,7 +44,7 @@ function createSandboxProviders({ config, fetchImpl = globalThis.fetch, now = Da
                     // shape's resources only, read on the price's checked_at (II.14).
                     const dims = templateDims(template);
                     return quotes.map(q => !dims ? { ...q, provisionable: false,
-                            reason: `e2b template dimensions unavailable for ${pc().image} (deleted or malformed template), priced shape is ${q.cpu} CPU / ${q.ram_mb} MB` }
+                            reason: `e2b template dimensions unavailable (deleted or malformed template), priced shape is ${q.cpu} CPU / ${q.ram_mb} MB` }
                         : dims.cpu === q.cpu && dims.mb === q.ram_mb ? q
                         : { ...q, provisionable: false,
                             reason: `e2b template is ${dims.cpu} CPU / ${dims.mb} MB, priced shape is ${q.cpu} CPU / ${q.ram_mb} MB` });
@@ -64,9 +64,13 @@ function createSandboxProviders({ config, fetchImpl = globalThis.fetch, now = Da
                 if (name === 'e2b') {
                     const template = await call('GET', '/' + encodeURIComponent(image), undefined, 'templates');
                     const dims = templateDims(template);
-                    if (!dims) throw new Error(`e2b template dimensions unavailable for ${image} (deleted or malformed template)`);
+                    // Pre-send refusals (nothing bought yet): coded so the broker releases the budget hold
+                    // instead of stranding it as an unknown outcome. The template id stays in this
+                    // operator-facing error only, never in a public quote reason.
+                    const refuse = (message) => { const e = new Error(message); e.code = 'template_refusal'; return e; };
+                    if (!dims) throw refuse(`e2b template dimensions unavailable for ${image} (deleted or malformed template)`);
                     if (dims.cpu !== q.cpu || dims.mb !== q.ram_mb)
-                        throw new Error(`e2b template is ${dims.cpu} CPU / ${dims.mb} MB, quoted shape is ${q.cpu} CPU / ${q.ram_mb} MB`);
+                        throw refuse(`e2b template is ${dims.cpu} CPU / ${dims.mb} MB, quoted shape is ${q.cpu} CPU / ${q.ram_mb} MB`);
                 }
                 if (name === 'e2b') body = { templateID: image, timeout: seconds, cpuCount: q.cpu, autoPause: false, metadata: { name: label } };
                 if (name === 'fly') body = { name: label, region: q.region, config: { image, auto_destroy: true,

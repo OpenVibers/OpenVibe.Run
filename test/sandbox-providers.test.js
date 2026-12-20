@@ -33,16 +33,17 @@ const {createSandboxProviders,createPriceReader}=require('../server/compute/sand
  assert.match(mismatched[0].reason,/priced shape is 2 CPU \/ 4096 MB/);
  assert.equal(mismatched[0].checked_at,'2026-12-12T00:00:00Z','the price date travels with the quote');
  assert.equal(mismatched[0].quoted_at,new Date(now).toISOString(),'quoted_at is when the quote was made, checked_at when its source was read');
- await assert.rejects(tplRun.e2b.provision(mismatched[0],{label:'ov-test',image:'tpl-small',runtime_ms:60000}),/2048 MB.*4096 MB|4096 MB.*2048 MB/);
+ await assert.rejects(tplRun.e2b.provision(mismatched[0],{label:'ov-test',image:'tpl-small',runtime_ms:60000}),(e)=>{assert.equal(e.code,'template_refusal');assert.match(e.message,/2048 MB.*4096 MB|4096 MB.*2048 MB/);return true;});
  // Deleted or malformed templates say so plainly, in quote and provision alike, never with undefined dimensions.
  for(const tpl of [{deleted:true},{cpuCount:'two',memoryMB:4096},{cpuCount:2}]) {
   const badRun=createSandboxProviders({config:tplConfig,now:()=>now,prices:tplPrices,fetchImpl:async(url)=>({ok:true,status:200,json:async()=>url.includes('/templates/')?tpl:{sandboxID:'remote'}})});
   const bad=await badRun.e2b.quote();
   assert.equal(bad.length,1);assert.equal(bad[0].provisionable,false);
   assert.match(bad[0].reason,/template dimensions unavailable/);
+  assert.ok(!bad[0].reason.includes('tpl-small'),'the public quote reason never names the configured template');
   assert.equal(bad[0].quoted_at,new Date(now).toISOString());
   assert.equal(bad[0].checked_at,'2026-12-12T00:00:00Z');
-  await assert.rejects(badRun.e2b.provision(bad[0],{label:'ov-test',image:'tpl-small',runtime_ms:60000}),/template dimensions unavailable/);
+  await assert.rejects(badRun.e2b.provision(bad[0],{label:'ov-test',image:'tpl-small',runtime_ms:60000}),(e)=>{assert.equal(e.code,'template_refusal');assert.match(e.message,/template dimensions unavailable/);return true;});
  }
  let attempts=0;
  const read=createPriceReader({now:()=>now,fetchImpl:async()=>{attempts++;throw Error('offline');}});

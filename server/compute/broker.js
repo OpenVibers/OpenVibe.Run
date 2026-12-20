@@ -132,7 +132,14 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    await db.query("UPDATE run_compute_rentals SET remote_id=$2,state='starting' WHERE id=$1",[r.id,String(remote.id)]);
    await journal('provision.accepted',{remote_id:String(remote.id)},r);
    return {rental:r.id};
-  } catch {
+  } catch (err) {
+   // A coded pre-send refusal (template changed/deleted/malformed: validated before any purchase request)
+   // bought nothing, so its hold is released. Anything else may have bought, so the hold is preserved.
+   if (err && err.code === 'template_refusal') {
+    await db.query("UPDATE run_compute_rentals SET state='released',last_error=$2 WHERE id=$1",[r.id,String(err.message).slice(0,200)]);
+    await journal('provision.template_refused',{provider:q.provider},r);
+    return {reason:String(err.message)};
+   }
    await db.query("UPDATE run_compute_rentals SET state='uncertain',last_error='provision outcome unknown; reservation retained' WHERE id=$1",[r.id]);
    await journal('provision.uncertain',{},r); return {reason:'provider outcome unknown; reservation retained'};
   }
@@ -350,10 +357,13 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    if(error) errors.push({provider:name,error});
    for(const q of qs.filter(q=>q.hourly>0 && wantPlan(q) && (max_hourly==null || usd(q)<=max_hourly))) {
     const pc=cfg.providers[name] || {};
-    const why=q.provisionable===false?(q.reason || 'quote only'):!pc.key?'needs a key':micros(pc.monthly_cap || '0')===0n?'needs a monthly cap':cfg.dry_run?'quotes only (dry run)':undefined;
+    let why=q.provisionable===false?(q.reason || 'quote only'):!pc.key?'needs a key':micros(pc.monthly_cap || '0')===0n?'needs a monthly cap':cfg.dry_run?'quotes only (dry run)':undefined;
+    // The configured template/snapshot id is operator-only: scrub it from any adapter reason before it can
+    // leave in this public route (or the cheapest quote, which is the same object).
+    if(why && pc.image && why.includes(String(pc.image))) why=why.split(String(pc.image)).join('configured template');
     routes.push({route:'provider',provider:name,id:q.id,region:q.region,tier:q.tier,ram_mb:q.ram_mb,gpu_mb:q.gpu_mb || 0,...(q.gpu?{gpu:q.gpu}:{}),
      ...(q.disk_gb?{disk_gb:q.disk_gb}:{}),...(q.network?{network:q.network}:{}),hourly:q.hourly,currency:q.currency,hourly_usd:Math.round(usd(q)*1e6)/1e6,
-     billing_seconds:q.billing_seconds,source:q.source || null,available:!why,...(why?{reason:why}:{})});
+     billing_seconds:q.billing_seconds,source:q.source || null,checked_at:q.checked_at || null,quoted_at:q.quoted_at || null,available:!why,...(why?{reason:why}:{})});
    }
   }
   const rank=(r)=>(r.route==='node'?0:1);
