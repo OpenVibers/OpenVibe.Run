@@ -370,7 +370,9 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
  // by their desk seconds there; time no desk used stays unattributed and is reported as such, never spread
  // across people. Unreleased rentals have no settled charges yet, so they allocate nothing.
  async function userReport({from,to}={}) {
-  const F=Number(from),T=Number(to);
+  // Query strings may be blank (or repeated); only a single nonblank number is a bound.
+  const parseMs=v=>typeof v==='number'||(typeof v==='string'&&v.trim()!=='')?Number(v):NaN;
+  const F=parseMs(from),T=parseMs(to);
   // A database bigint can be an integer outside the range Date#toISOString can represent.
   const dateMs=v=>Number.isSafeInteger(v)&&Math.abs(v)<=8640000000000000;
   if(!dateMs(F)||!dateMs(T)||T<=F||T-F>366*86400000) throw Object.assign(new Error('from and to must be integer ms timestamps with from < to spanning at most 366 days'),{status:422,code:'run.compute.report_range'});

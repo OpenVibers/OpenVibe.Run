@@ -557,7 +557,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
              fresh.task_origins != null ? JSON.stringify(fresh.task_origins) : null, at, profileDigest, fresh.compute_strategy || null]);
         return presentSnapshot(await db.maybe('SELECT * FROM run_session_snapshots WHERE id = $1', [id]));
     }
-    async function restoreSnapshot(row, snapshotId = null) {
+    async function restoreSnapshot(row, snapshotId = null, via = null) {
         if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
         const snap = snapshotId
             ? await db.maybe('SELECT * FROM run_session_snapshots WHERE id = $1 AND session_id = $2', [String(snapshotId), row.id])
@@ -580,7 +580,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const savedOrigins = snap.task_origins == null ? null : (typeof snap.task_origins === 'string' ? JSON.parse(snap.task_origins) : snap.task_origins);
         const body = { kind: snap.kind, width: Number(snap.width), height: Number(snap.height), ttl_s: Number(snap.ttl_s), idle_s: Number(snap.idle_s),
             ...(requirements ? { requirements } : {}), ...(snap.machine_asked ? { machine: snap.machine_asked } : {}) };
-        const out = await create(row.owner, row.via, body, { template: snap.template, ...(snap.actor_id ? { actor: snap.actor_id } : {}), ...(snap.compute_pool ? { pool: snap.compute_pool } : {}),
+        const out = await create(row.owner, via, body, { template: snap.template, ...(snap.actor_id ? { actor: snap.actor_id } : {}), ...(snap.compute_pool ? { pool: snap.compute_pool } : {}),
             ...(snap.compute_strategy ? { strategy: snap.compute_strategy } : {}),
             ...(savedOrigins != null ? { origins: savedOrigins } : {}),
             ...(snap.actor_id ? { restoreProfileDigest: snap.profile_digest } : {}) });

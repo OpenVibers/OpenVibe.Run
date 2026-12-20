@@ -14,7 +14,7 @@
  *   POST /api/v1/sessions/:id/curtain        run.session.control  { up } → run.session@1
  *   GET  /api/v1/sessions/:id/snapshot       run.session.read     → { available, snapshot, snapshots } (E2)
  *   POST /api/v1/sessions/:id/snapshot       run.session.control  → 201 { snapshot }
- *   POST /api/v1/sessions/:id/snapshot/restore run.session.control  { snapshot_id? } → 201 run.session@1 + snapshot
+ *   POST /api/v1/sessions/:id/snapshot/restore run.session.create   { snapshot_id? } → 201 run.session@1 + snapshot
  *
  * The still is the one exception to this API's "401 for a signed-out caller": anyone who is not the session's person,
  * or a first-party service holding run.session.read and naming them, gets the same 404 as a session that does not
@@ -47,8 +47,10 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
         if (!USER_SUBJECT.test(subject) || !ids.isSubjectId('user', subject)) { problem(res, req, 422, 'run.session.subject_required', 'a service opens a session for a person: X-OV-Subject usr_…'); return null; }
         return { owner: `user:${subject}`, via: `service:${sub.slice(4)}`, actor: { kind: 'ai', subject: sub } };
     }
-    async function mine(req, res, cap, allowGuest = false) {
-        const w = who(req, res, cap);
+    function mine(req, res, cap, allowGuest = false) {
+        return sessionFor(req, res, who(req, res, cap), allowGuest);
+    }
+    async function sessionFor(req, res, w, allowGuest = false) {
         if (!w) return null;
         const id = String(req.params.id || '');
         const row = SESSION_RE.test(id) ? await sessions.get(id) : null;
@@ -167,9 +169,10 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
     }));
     // Restore opens a new (billable) session, so it needs the create scope, not merely control of the old one.
     r.post('/sessions/:id/snapshot/restore', wrap(async (req, res) => {
-        const row = await mine(req, res, 'run.session.create');
+        const caller = who(req, res, 'run.session.create');
+        const row = await sessionFor(req, res, caller);
         if (!row) return;
-        const out = await sessions.restoreSnapshot(row, req.body && typeof req.body === 'object' ? req.body.snapshot_id : null);
+        const out = await sessions.restoreSnapshot(row, req.body && typeof req.body === 'object' ? req.body.snapshot_id : null, caller.via);
         res.status(out.created === false ? 200 : 201).json({ ...sessions.present(out.row), snapshot: out.snapshot });
     }));
     r.post('/sessions/:id/control/grant', wrap(async (req, res) => {

@@ -184,6 +184,36 @@ const { boot, check, done } = require('./helpers/app');
             assert.equal(r.json.code, 'capability.denied');
         });
 
+        await check('restore records the caller, not the original opener, in the session and events', async () => {
+            const actorService = {
+                token: t.network.signService({ sub: 'svc:actor', cap: ['run.session.create'] }),
+                headers: { 'X-OV-Subject': subject },
+            };
+            const observed = [];
+            for (const [opener, restorer, useId] of [[actorService, owner, true], [owner, actorService, false]]) {
+                const old = await must('POST', '/sessions', { ...opener, body: { kind: 'browser' } }, 201);
+                const { snapshot } = await must('POST', `/sessions/${old.id}/snapshot`, { ...owner, body: {} }, 201);
+                await must('POST', `/sessions/${old.id}/end`, { ...owner, body: {} });
+                const reopened = await must('POST', `/sessions/${old.id}/snapshot/restore`, {
+                    ...restorer, body: useId ? { snapshot_id: snapshot.id } : {},
+                }, 201);
+                try {
+                    await sessions.tick();
+                    const current = await must('GET', `/sessions/${reopened.id}`, owner);
+                    const began = (await t.outboxRows('run.session.started')).find((e) => e.payload.id === reopened.id);
+                    assert.ok(began, 'the restored desk started');
+                    const persistedVia = await t.db.value('SELECT via FROM run_sessions WHERE id = $1', [reopened.id]);
+                    observed.push([old.via, reopened.via, current.via, began.payload.via, persistedVia]);
+                } finally {
+                    await must('POST', `/sessions/${reopened.id}/end`, { ...owner, body: {} });
+                }
+            }
+            assert.deepStrictEqual(observed, [
+                ['service:actor', null, null, null, null],
+                [null, 'service:actor', 'service:actor', 'service:actor', 'service:actor'],
+            ]);
+        });
+
         await check('a legacy snapshot without a profile digest refuses instead of reopening blind (FIX round 2)', async () => {
             const db = t.db;
             // Legacy actor snapshot (no digest): unverifiable sign-ins must refuse, never reopen blind.

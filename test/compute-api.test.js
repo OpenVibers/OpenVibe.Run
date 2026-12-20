@@ -28,6 +28,15 @@ const {ids}=require('openvibe-contracts');
    assert.equal(invalid.status,422,invalid.text);
    assert.equal(invalid.json.code,'run.compute.report_range');
   }
+  const malformed=['from=&to=1','from=%20%20&to=1','from=-1&to=','from=-1&to=%20%20','to=1','from=-1','from=0&from=0&to=1'];
+  const bad=await Promise.all(malformed.map(query=>t.call('GET',`${reportUrl}?${query}`,as(owner))));
+  assert.deepEqual(bad.map(r=>[r.status,r.json.code]),malformed.map(()=>[422,'run.compute.report_range']));
+  const epoch=await t.call('GET',`${reportUrl}?from=%200%20&to=1`,as(owner));
+  assert.equal(epoch.status,200,epoch.text);
+  assert.equal(epoch.json.from,'1970-01-01T00:00:00.000Z');
+  const low=await t.call('GET',`${reportUrl}?from=${-dateLimit}&to=${-dateLimit+1}`,as(owner));
+  assert.equal(low.status,200,low.text);
+  assert.equal(low.json.from,new Date(-dateLimit).toISOString());
   const bounded=await t.call('GET',`${reportUrl}?from=${dateLimit-1}&to=${dateLimit}`,as(owner));
   assert.equal(bounded.status,200,bounded.text);
   assert.equal(bounded.json.to,new Date(dateLimit).toISOString());
