@@ -29,20 +29,33 @@ function createProfiles({ config, db, now = Date.now, log = console }) {
     }
     async function write(owner, actor, value) {
         if (!value || !Array.isArray(value.cookies) || !Array.isArray(value.origins)) throw error(502, 'This computer could not save its sign-ins.');
+        // A large session draft must not block the cookie/local save: retain those, omit session storage,
+        // and report what was left out. (The browser trims first; this is the backstop for direct saves.)
+        let omittedSessionOrigins = 0;
+        if (Buffer.byteLength(JSON.stringify(value)) > 47000 && Array.isArray(value.session_origins) && value.session_origins.some(o => o && o.entries && o.entries.length)) {
+            omittedSessionOrigins = value.session_origins.filter(o => o && o.entries && o.entries.length).length;
+            value = { ...value, session_origins: [] };
+        }
         await db.exec(`INSERT INTO run_actor_profiles(owner,actor_id,sealed,updated_at) VALUES($1,$2,$3,$4)
             ON CONFLICT(owner,actor_id) DO UPDATE SET sealed=EXCLUDED.sealed,updated_at=EXCLUDED.updated_at`, [owner, actor, seal(owner, actor, value), now()]);
+        if (omittedSessionOrigins) log.warn(`[profiles] omitted session storage for ${omittedSessionOrigins} origin(s): saved sign-ins exceeded the size limit`);
+        return { omitted_session_origins: omittedSessionOrigins };
     }
     async function sites(owner, actor) {
         const p = await read(owner, actor);
-        return [...new Set([...p.cookies.map(c => String(c.domain || '').replace(/^\./, '').toLowerCase()), ...p.origins.map(o => { try { return new URL(o.origin).hostname; } catch { return ''; } })].filter(Boolean))].sort();
+        const originHost = (o) => { try { return new URL(o.origin).hostname; } catch { return ''; } };
+        return [...new Set([...p.cookies.map(c => String(c.domain || '').replace(/^\./, '').toLowerCase()),
+            ...p.origins.map(originHost),
+            ...(Array.isArray(p.session_origins) ? p.session_origins.map(originHost) : [])].filter(Boolean))].sort();
     }
     async function forget(owner, actor, site) {
         const p = await read(owner, actor);
         // Signing out of a site signs out of its subdomains too (accounts.google.com when the person signs out of
-        // google.com): a cookie or a storage origin on the site or under it goes.
+        // google.com): a cookie or a storage origin on the site or under it goes — session storage included.
         const under = (host) => { const h = String(host || '').replace(/^\./, '').toLowerCase(); return h === site || h.endsWith(`.${site}`); };
         p.cookies = p.cookies.filter(c => !under(c.domain));
         p.origins = p.origins.filter(o => { try { return !under(new URL(o.origin).hostname); } catch { return true; } });
+        if (Array.isArray(p.session_origins)) p.session_origins = p.session_origins.filter(o => { try { return !under(new URL(o.origin).hostname); } catch { return true; } });
         await write(owner, actor, p);
     }
     async function lock(owner, actor, fn) {
