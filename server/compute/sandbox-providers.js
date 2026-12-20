@@ -1,6 +1,12 @@
 'use strict';
 const { NAMES } = require('./settings');
 // Public prices come from Exchange. No caller-supplied URL or credential reaches a provider.
+function templateDims(template) {
+    // A deleted template answers {deleted:true}, a malformed one may carry strings or nothing; only positive
+    // finite numbers are dimensions a quote or a refusal may name. Anything else is unavailable, said plainly.
+    const cpu = template && template.cpuCount, mb = template && template.memoryMB;
+    return Number.isFinite(cpu) && Number.isFinite(mb) && cpu > 0 && mb > 0 ? { cpu, mb } : null;
+}
 function createSandboxProviders({ config, fetchImpl = globalThis.fetch, now = Date.now, prices }) {
     return Object.fromEntries(NAMES.map(name => {
         const pc = () => config.providers[name] || {};
@@ -24,18 +30,24 @@ function createSandboxProviders({ config, fetchImpl = globalThis.fetch, now = Da
                 const usable = (p) => p.provider === name && p.expires_at > now() && p.hourly > 0 && Number.isFinite(p.hourly) && p.ram_mb >= 1024 && p.cpu >= 1;
                 // Before a price and region are chosen in Run's settings, the provider's dated prices still answer the
                 // public offers (GET /api/v1/compute/offers), quote-only and saying why; renting needs the choice.
+                // quoted_at is when this quote was made; the price's checked_at (spread from its source row) is
+                // when that source was read. The two clocks travel separately and are never conflated.
                 if (!pc().price_id) return (await prices()).filter(usable).map(p => ({ ...p, tier: 'partner', billing_seconds: 1, gpu_mb: 0,
+                    quoted_at: new Date(now()).toISOString(),
                     provisionable: false, reason: 'choose its price and region in Run\'s settings to rent it' }));
                 const quotes = (await prices()).filter(p => usable(p) && p.id === pc().price_id && p.region === pc().region)
-                    .map(p => ({ ...p, tier: 'partner', billing_seconds: 1, provisionable: true, gpu_mb: 0 }));
+                    .map(p => ({ ...p, tier: 'partner', billing_seconds: 1, provisionable: true, gpu_mb: 0, quoted_at: new Date(now()).toISOString() }));
                 if (name === 'e2b' && pc().key && pc().image) {
                     const template = await call('GET', '/' + encodeURIComponent(pc().image), undefined, 'templates');
                     // A template shaped differently from the priced row is quoted as unprovisionable, naming both
                     // shapes, never dropped silently or rented at the wrong shape. The rate covers the priced
                     // shape's resources only, read on the price's checked_at (II.14).
-                    return quotes.map(q => template.cpuCount === q.cpu && template.memoryMB === q.ram_mb ? q
+                    const dims = templateDims(template);
+                    return quotes.map(q => !dims ? { ...q, provisionable: false,
+                            reason: `e2b template dimensions unavailable for ${pc().image} (deleted or malformed template), priced shape is ${q.cpu} CPU / ${q.ram_mb} MB` }
+                        : dims.cpu === q.cpu && dims.mb === q.ram_mb ? q
                         : { ...q, provisionable: false,
-                            reason: `e2b template is ${template.cpuCount} CPU / ${template.memoryMB} MB, priced shape is ${q.cpu} CPU / ${q.ram_mb} MB` });
+                            reason: `e2b template is ${dims.cpu} CPU / ${dims.mb} MB, priced shape is ${q.cpu} CPU / ${q.ram_mb} MB` });
                 }
                 // A Baseten machine cannot take the join code yet: its environment field is not confirmed, and a rental that
                 // cannot join is money for nothing. Quote only until it is (12-13).
@@ -51,8 +63,10 @@ function createSandboxProviders({ config, fetchImpl = globalThis.fetch, now = Da
                     ttlMinutes: Math.ceil(seconds / 60), autoStopInterval: Math.ceil(seconds / 60), autoDeleteInterval: 0, cpu: q.cpu, memory: q.ram_mb / 1024, disk: q.disk_gb || 5 };
                 if (name === 'e2b') {
                     const template = await call('GET', '/' + encodeURIComponent(image), undefined, 'templates');
-                    if (template.cpuCount !== q.cpu || template.memoryMB !== q.ram_mb)
-                        throw new Error(`e2b template is ${template.cpuCount} CPU / ${template.memoryMB} MB, quoted shape is ${q.cpu} CPU / ${q.ram_mb} MB`);
+                    const dims = templateDims(template);
+                    if (!dims) throw new Error(`e2b template dimensions unavailable for ${image} (deleted or malformed template)`);
+                    if (dims.cpu !== q.cpu || dims.mb !== q.ram_mb)
+                        throw new Error(`e2b template is ${dims.cpu} CPU / ${dims.mb} MB, quoted shape is ${q.cpu} CPU / ${q.ram_mb} MB`);
                 }
                 if (name === 'e2b') body = { templateID: image, timeout: seconds, cpuCount: q.cpu, autoPause: false, metadata: { name: label } };
                 if (name === 'fly') body = { name: label, region: q.region, config: { image, auto_destroy: true,

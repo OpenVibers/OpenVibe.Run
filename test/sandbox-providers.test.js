@@ -10,7 +10,7 @@ const {createSandboxProviders,createPriceReader}=require('../server/compute/sand
   calls.push({url,...opts}); return {ok:!deleted,status:deleted?404:200,json:async()=>({id:'remote',name:'remote',sandboxID:'remote',state:'running',cpuCount:2,memoryMB:4096})};
  }});
  for(const [name,a] of Object.entries(adapters)) {
-  deleted=false; const [q]=await a.quote(); assert.ok(q);assert.deepEqual(await a.quote({gpu_mb:1}),[]);
+  deleted=false; const [q]=await a.quote(); assert.ok(q);assert.equal(q.quoted_at,new Date(now).toISOString());assert.deepEqual(await a.quote({gpu_mb:1}),[]);
   assert.deepEqual(await a.provision(q,{label:'ov-test',image:'prepared',runtime_ms:120000}),{id:'remote'});
   const request=calls.at(-1);assert.equal(request.redirect,'error');assert.ok(!request.body.includes('fake-key'));
   if(name==='baseten')assert.equal(JSON.parse(request.body).lifecycle.expiration_policies[0].value,'120s');
@@ -32,7 +32,18 @@ const {createSandboxProviders,createPriceReader}=require('../server/compute/sand
  assert.match(mismatched[0].reason,/template is 2 CPU \/ 2048 MB/);
  assert.match(mismatched[0].reason,/priced shape is 2 CPU \/ 4096 MB/);
  assert.equal(mismatched[0].checked_at,'2026-12-12T00:00:00Z','the price date travels with the quote');
+ assert.equal(mismatched[0].quoted_at,new Date(now).toISOString(),'quoted_at is when the quote was made, checked_at when its source was read');
  await assert.rejects(tplRun.e2b.provision(mismatched[0],{label:'ov-test',image:'tpl-small',runtime_ms:60000}),/2048 MB.*4096 MB|4096 MB.*2048 MB/);
+ // Deleted or malformed templates say so plainly, in quote and provision alike, never with undefined dimensions.
+ for(const tpl of [{deleted:true},{cpuCount:'two',memoryMB:4096},{cpuCount:2}]) {
+  const badRun=createSandboxProviders({config:tplConfig,now:()=>now,prices:tplPrices,fetchImpl:async(url)=>({ok:true,status:200,json:async()=>url.includes('/templates/')?tpl:{sandboxID:'remote'}})});
+  const bad=await badRun.e2b.quote();
+  assert.equal(bad.length,1);assert.equal(bad[0].provisionable,false);
+  assert.match(bad[0].reason,/template dimensions unavailable/);
+  assert.equal(bad[0].quoted_at,new Date(now).toISOString());
+  assert.equal(bad[0].checked_at,'2026-12-12T00:00:00Z');
+  await assert.rejects(badRun.e2b.provision(bad[0],{label:'ov-test',image:'tpl-small',runtime_ms:60000}),/template dimensions unavailable/);
+ }
  let attempts=0;
  const read=createPriceReader({now:()=>now,fetchImpl:async()=>{attempts++;throw Error('offline');}});
  assert.deepEqual(await read(),[]);assert.equal(attempts,1);
