@@ -20,13 +20,22 @@ const KEY = require('crypto').randomBytes(16).toString('hex');
             assert.match(r.text, /^# OpenVibe\.Run\n/);
             assert.ok(r.text.includes('http://run.test/index.md'), 'home link points at its Markdown twin');
             assert.ok(r.text.includes('http://run.test/terms'));
-            for (const p of ['/terms', '/privacy']) {
+            for (const p of ['/', '/updates', '/terms', '/privacy']) {
                 const acc = await t.call('GET', p, { token: null, headers: { Accept: 'text/markdown' } });
                 assert.match(acc.headers.get('content-type') || '', /^text\/markdown/, `${p} negotiates Markdown`);
                 assert.match(acc.headers.get('vary') || '', /Accept/i, `${p} varies on Accept`);
                 const html = await t.call('GET', p, { token: null, headers: { Accept: 'text/html' } });
                 assert.match(html.headers.get('vary') || '', /Accept/i, `${p} varies on Accept for HTML too`);
             }
+            // A shared cache keyed on Vary: Accept serves each negotiated representation after the other was read.
+            const negotiatedHtml = await t.call('GET', '/', { token: null, headers: { Accept: 'text/html' } });
+            assert.match(negotiatedHtml.headers.get('content-type') || '', /^text\/html/);
+            const negotiatedMd = await t.call('GET', '/', { token: null, headers: { Accept: 'text/markdown' } });
+            assert.match(negotiatedMd.headers.get('content-type') || '', /^text\/markdown/);
+            assert.ok(negotiatedMd.text.startsWith('---\n'), 'negotiated / returns Markdown after the HTML home was read');
+            const htmlAgain = await t.call('GET', '/', { token: null, headers: { Accept: 'text/html' } });
+            assert.match(htmlAgain.headers.get('content-type') || '', /^text\/html/);
+            assert.ok(htmlAgain.text.includes('<main'), 'HTML home stays HTML after the Markdown representation');
             assert.ok(r.text.includes('\n## Optional\n'), 'llms.txt has an Optional section');
             assert.ok(r.text.includes('https://openvibe.services/docs/api/run'));
             assert.ok(r.text.includes('http://run.test/openapi.json'));
