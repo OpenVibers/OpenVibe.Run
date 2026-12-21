@@ -45,7 +45,7 @@ Public Run JSON and Markdown with curl and jq:
 \`\`\`sh
 curl -fsS "${base}/openapi.json" | jq '.paths | keys | length'
 curl -fsS "${base}/.well-known/agent.json" | jq '{name, api, openapi}'
-curl -fsS -H "Accept: text/markdown" "${base}/" | head -20
+curl -fsS "${base}/index.md" | head -20
 \`\`\``;
 }
 

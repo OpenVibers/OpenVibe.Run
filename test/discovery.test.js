@@ -33,8 +33,15 @@ const KEY = require('crypto').randomBytes(16).toString('hex');
             assert.ok(r.text.includes('## Command line'), 'llms.txt has a Command line section');
             assert.ok(r.text.includes(`curl -fsS "http://run.test/openapi.json" | jq '.paths | keys | length'`));
             assert.ok(r.text.includes(`curl -fsS "http://run.test/.well-known/agent.json" | jq '{name, api, openapi}'`));
-            assert.ok(r.text.includes(`curl -fsS -H "Accept: text/markdown" "http://run.test/" | head -20`));
+            assert.ok(r.text.includes(`curl -fsS "http://run.test/index.md" | head -20`));
             assert.ok(r.text.indexOf('## Command line') < r.text.indexOf('## Optional\n'), 'command line comes before Optional');
+            // The recipe uses the verified Markdown twin, so a warm cached HTML home cannot be returned for it.
+            const warmHtml = await t.call('GET', '/', { token: null, headers: { Accept: 'text/html' } });
+            assert.match(warmHtml.headers.get('content-type') || '', /^text\/html/);
+            const twin = await t.call('GET', '/index.md', { token: null });
+            assert.strictEqual(twin.status, 200);
+            assert.match(twin.headers.get('content-type') || '', /^text\/markdown/);
+            assert.ok(twin.text.startsWith('---\n'), 'index.md returns Markdown even after the cached HTML home was read');
             assert.ok(!/\/internal\/|\/admin|\/jobs|\/stream/.test(r.text), 'no private or machine route is listed');
             const m = await t.call('GET', '/.well-known/agent.json', { token: null });
             assert.strictEqual(m.status, 200);
