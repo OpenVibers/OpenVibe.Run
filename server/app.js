@@ -213,6 +213,15 @@ function createApp(opts = {}) {
         res.setHeader('Link', agentLinks('/updates'));
         res.type('html').send(home.renderUpdates({ config }));
     });
+    // The workflows Run runs (plan new 337): built from the plays it lists, priced from the limits it enforces.
+    app.get('/workflows', (req, res, next) => {
+        res.vary('Accept');
+        if (wantsTwin(req)) return next();
+        res.setHeader('Content-Security-Policy', home.HOME_CSP);
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        res.setHeader('Link', agentLinks('/workflows'));
+        res.type('html').send(require('./web/workflows').renderWorkflows({ config }));
+    });
     { const legal = require('openvibe-shared/legal');
       // Shared's legal template starts the navbar without links, so /terms and /privacy showed its fallback
       // (Home, My Account, Themes) instead of Run's own pages. Add Run's list to that init call.

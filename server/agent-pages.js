@@ -9,6 +9,7 @@ function createAgentPages({ config }) {
     async function renderPublicPage(path) {
         if (path === '/') return { html: home.renderHome({ config }) };
         if (path === '/updates') return { html: home.renderUpdates({ config }) };
+        if (path === '/workflows') return { html: require('./web/workflows').renderWorkflows({ config }) };
         return null;
     }
 

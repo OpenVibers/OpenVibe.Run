@@ -6,6 +6,11 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Added
 
+- `/workflows`, the public catalogue of the agent workflows Run runs (plan new 337): one card per play Run lists (today
+  the `race`), with its roles, steps and stop rule, its price (billed per second each side runs, at most the wall time
+  given, 5 minutes by default, shared by the sides, with a link to the live hourly offers for its machine class), the
+  authorized `POST /api/v1/races` and `GET /api/v1/plays` calls with the token and capability each needs, and the very
+  `agents.play@1` document `GET /api/v1/plays` answers. In the navbar, the sitemap, `llms.txt` and as a Markdown twin.
 - The Arena's race on the one engine (compare-arena-ecosystem.md §3, contracts 0.422.0): the `race` play as
   `agents.play@1` (one role per side, one parallel phase, an even budget split, `blind: true`, stop on person), listed
   by `GET /api/v1/plays`; `POST /api/v1/races` starts one child `linux` job per side (2–4) under one parent race with
