@@ -55,6 +55,7 @@ class SessionError extends Error {
 function createSessions({ config, db, desks, outbox, now = () => Date.now(), log = console, broker = null, notifyFill = async () => {}, choices = null }) {
     const placementChoices = choices || require('../placement-choices').createPlacementChoices({ db, now });
     const profiles = require('./profiles').createProfiles({ config, db, now, log });
+    const { omits, keepOmitted, keptDetail } = require('./profile-categories');
     const cfg = config.sessions || {};
     const tickMs = cfg.tickMs || 2000;
     const leaseCheckMs = cfg.leaseCheckMs || 30_000;
@@ -171,7 +172,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const running = row.state === 'running';
         if (release && running && row.machine && row.desk && desks.enabled) {
             if (row.actor_id) {
-                try { await saveProfile(row, true); } catch { detail = 'The last sign-in changes could not be saved; the earlier saved copy is kept.'; }
+                try { const kept = await saveProfile(row, true); detail = detail || keptDetail(kept); } catch { detail = 'The last sign-in changes could not be saved; the earlier saved copy is kept.'; }
             }
             await releaseDesk(row);
         }
@@ -371,12 +372,17 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!locked) return profiles.lock(row.owner, row.actor_id, () => saveProfile(row, true));
         const fresh = await store.get(db, row.id);
         if (!fresh || fresh.state === 'ended') return;
-        await profiles.write(row.owner, row.actor_id, await profileCommand(fresh, 'profile_export'));
+        const exported = await profileCommand(fresh, 'profile_export');
+        // Only open the saved copy when the export leaves a category out; an unreadable copy has nothing to keep.
+        const saved = omits(exported) ? await profiles.read(row.owner, row.actor_id).catch(() => null) : null;
+        const { profile, kept } = keepOmitted(saved, exported);
+        await profiles.write(row.owner, row.actor_id, profile);
+        return kept;
     }
     async function profileSites(owner, actorId) {
         const row = await db.maybe("SELECT * FROM run_sessions WHERE owner=$1 AND actor_id=$2 AND state='running'", [owner, actorId]);
-        if (row) await saveProfile(row);
-        return { sites: await profiles.sites(owner, actorId) };
+        const kept = row ? await saveProfile(row) : null;
+        return { sites: await profiles.sites(owner, actorId), ...(kept && kept.length ? { kept } : {}) };
     }
     async function signOut(owner, actorId, site) {
         if (!/^[a-z0-9.-]{1,253}$/.test(site || '')) throw new SessionError(422, 'run.profile.invalid', 'Choose a site.');

@@ -42,7 +42,10 @@ function createProfiles({ config, db, now = Date.now, log = console }) {
         // google.com): a cookie or a storage origin on the site or under it goes.
         const under = (host) => { const h = String(host || '').replace(/^\./, '').toLowerCase(); return h === site || h.endsWith(`.${site}`); };
         p.cookies = p.cookies.filter(c => !under(c.domain));
-        p.origins = p.origins.filter(o => { try { return !under(new URL(o.origin).hostname); } catch { return true; } });
+        const keep = (o) => { try { return !under(new URL(o.origin).hostname); } catch { return true; } };
+        p.origins = p.origins.filter(keep);
+        // A category kept from an earlier host is signed out of too.
+        if (Array.isArray(p.session_origins)) p.session_origins = p.session_origins.filter(keep);
         await write(owner, actor, p);
     }
     async function lock(owner, actor, fn) {

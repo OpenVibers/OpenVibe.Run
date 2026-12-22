@@ -122,8 +122,8 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
     r.post('/sessions/:id/profile/save', wrap(async (req, res) => {
         const row = await mine(req, res, 'run.session.control');
         if (!row) return;
-        await sessions.saveProfile(row);
-        res.json({ saved: true });
+        const kept = await sessions.saveProfile(row);
+        res.json({ saved: true, kept: kept || [] });
     }));
     r.post('/sessions/:id/fill-requests', wrap(async (req, res) => {
         const row = await mine(req, res, 'run.session.control', true);
