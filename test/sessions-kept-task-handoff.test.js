@@ -134,6 +134,30 @@ const { boot, check, done } = require('./helpers/app');
             assert.deepEqual(alphaActions.find(x => x.action === 'owner_take_back')?.actor, { kind: 'person', subject });
             assert.ok(betaActions.every(x => x.command_id.startsWith('beta-')), 'B history contains only its own commands');
             assert.deepEqual(betaActions.find(x => x.command_id === 'beta-type')?.actor, { kind: 'person', subject });
+
+            // The owner hands desk A back to the AI: its next command lands on A, and B does not move.
+            const aiRead = (id) => ({ id, kind: 'browser', value: { action: 'read' } });
+            const refused = await request('POST', session(a, '/commands'), { as: actor, body: aiRead('alpha-ai-early'), status: 403 });
+            assert.notEqual(refused.delivery, 'delivered', 'the AI cannot act on A while the owner holds it');
+            const betaHeld = await lease(b);
+            const released = (await act(a, '/control/grant', { holder })).lease;
+            assert.deepEqual([released.holder, released.seq], [holder, alphaRenewed.seq + 1]);
+            t.clock.offset += 1000;
+            receipt(await act(a, '/commands', aiRead('alpha-ai-after'), actor), a, 'alpha-ai-after', { url: alpha.origin, text: 'Alpha owner edit' });
+            const alphaAfter = await lease(a);
+            assert.deepEqual([alphaAfter.holder, alphaAfter.seq], [holder, released.seq], 'the AI command keeps the lease it was given');
+            await request('POST', session(a, '/person-commands'), { as: actor, body: { id: 'alpha-owner-late', kind: 'input', value: { action: 'type', text: 'late' } }, status: 403 });
+            assert.deepEqual(await lease(b), betaHeld, 'handing A back must not touch the lease on B');
+            assert.deepEqual((await request('GET', session(b, '/timeline'))).actions, betaActions, 'handing A back adds nothing to B history');
+            const alphaFinal = (await request('GET', session(a, '/timeline'))).actions;
+            const after = alphaFinal.filter(x => !alphaActions.some(y => y.id === x.id)).map(x => [x.command_id, x.action, x.actor, x.result]);
+            assert.deepEqual(after.reverse(), [
+                ['alpha-ai-early', 'read', holder, 'refused'],
+                ['control:' + released.seq, 'granted', holder, 'ack'],
+                ['alpha-ai-after', 'read', holder, 'ack'],
+                ['alpha-owner-late', null, { kind: 'person', subject }, 'refused'],
+            ], 'A history names who acted, in order, and what was refused');
+            receipt(await read(b, 'beta-last'), b, 'beta-last', { url: beta.origin, text: 'Beta owner edit' });
         });
     } finally { await t.close(); }
 })().then(done).catch(e => { console.error(e); process.exit(1); });
