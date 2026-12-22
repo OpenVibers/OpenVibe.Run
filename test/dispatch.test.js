@@ -814,16 +814,24 @@ async function main() {
             await t.db.exec("UPDATE run_jobs SET state = 'succeeded' WHERE state IN ('placed', 'running')");
             t.setOffers([offer({ capacity: { workers: { function: 1 } } })]);
             const project = PROJECT();
+            const reads = t.network.internalReads.n;
+            const posted = bot.callsOf('POST', '/api/v1/jobs').length;
             const firstJob = await submit({}, { project });
             const secondJob = await submit({}, { project });
             const one = (await t.dispatch.poll()).find((a) => a.job_id === firstJob.id);
             assert.strictEqual(one.state, 'placed');
-            const held = (await t.dispatch.poll()).find((a) => a.job_id === secondJob.id);
-            assert.strictEqual(held.state, 'queued');
+            assert.ok(t.network.internalReads.n > reads, 'placement reads the authorized internal offer list');
+            assert.ok(t.network.tokenRequests.scopes.includes('network.registry.read'), 'the internal read is scoped');
+            assert.strictEqual(bot.callsOf('POST', '/api/v1/jobs').length, posted + 1, 'only the admitted job reaches Bot');
+            assert.strictEqual((await t.dispatch.poll()).find((a) => a.job_id === secondJob.id).state, 'queued');
+            await t.db.exec(`UPDATE run_jobs SET state = 'running' WHERE id = '${firstJob.id}'`);
+            assert.strictEqual((await t.dispatch.poll()).find((a) => a.job_id === secondJob.id).state, 'queued', 'a running job still holds its slot');
+            assert.strictEqual(bot.callsOf('POST', '/api/v1/jobs').length, posted + 1, 'the held job is never sent to Bot');
             await t.db.exec(`UPDATE run_jobs SET state = 'succeeded' WHERE id = '${firstJob.id}'`);
             const later = (await t.dispatch.poll()).find((a) => a.job_id === secondJob.id);
             assert.strictEqual(later.state, 'placed');
             assert.strictEqual(later.node_id, DEVICE);
+            assert.strictEqual(bot.callsOf('POST', '/api/v1/jobs').length, posted + 2, 'the held job is sent once a slot frees');
         });
 
         await check('no secret and no job output is ever logged by the bridge', async () => {
