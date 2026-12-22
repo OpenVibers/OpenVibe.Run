@@ -117,7 +117,8 @@ Jobs: `POST /api/v1/jobs` (201/200 idempotent), `GET /jobs/:id`, `GET /jobs`, `P
   Network's signing key. `Last-Event-ID` resumes after a `seq`; output is best effort (a chunk lost with the node's
   link is not resent).
 - Sessions: `ttl_s` (3600 default), `idle_s` (900), a lease check every `RUN_SESSION_LEASE_CHECK_MS` (30 s), at most
-  `RUN_SESSIONS_PER_PERSON` (3); a dropped lease ends `host_lost`; no host waits `placing` then `unplaceable`.
+  `RUN_SESSIONS_PER_PERSON` (3); a dropped lease ends `host_lost`; no host waits `placing` then `unplaceable`. A host that is not the person's own counts only
+  when Bot lists it `shared` (each desk in its own sandbox); anything else is skipped and logged, never used instead.
 - CSP: add origins to `helmet` in [server/app.js](server/app.js). Phone first for the home/compute pages; no Font
   Awesome.
 - Never log a token, a stream ticket, a provider key or a person's args. "Calm reduces, only Off removes": a filter

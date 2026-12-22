@@ -39,7 +39,7 @@ const coreOf = (p) => ({ cookies: p.cookies, origins: p.origins });
     let leaseUncertain = false;
     const desks = {
         enabled: true,
-        hosts: async () => offered.map(machine_id => ({ machine_id, online: true, free: 4, max_browser_desks: 4, shared: false, ...HOSTS[machine_id] })),
+        hosts: async () => offered.map(machine_id => ({ machine_id, online: true, free: 4, max_browser_desks: 4, shared: true, ...HOSTS[machine_id] })),
         lease: async (machine, _s, b) => {
             browsers.set(b.desk, { machine, session: b.session, profile: { cookies: [], origins: [] } });
             if (leaseUncertain) throw Object.assign(new Error('the reply was lost'), { uncertain: true });
