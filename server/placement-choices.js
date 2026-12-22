@@ -15,10 +15,12 @@
  *
  *   get(subject) → { community, updated_at }      allowsCommunity(subject) → boolean      set(subject, community)
  */
+const { createContributorChoices } = require('./contributor-choices');
 const SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 function createPlacementChoices({ db, now = () => Date.now(), ttlMs = 30_000 }) {
     const cache = new Map();
+    const contributors = createContributorChoices({ db, now });
     async function get(subject) {
         const s = String(subject || '').replace(/^user:/, '');
         if (!db || !SUBJECT.test(s)) return { community: false, updated_at: null };
@@ -38,7 +40,7 @@ function createPlacementChoices({ db, now = () => Date.now(), ttlMs = 30_000 }) 
         cache.delete(s);
         return get(s);
     }
-    return { get, set, allowsCommunity: async (subject) => (await get(subject)).community };
+    return { get, set, allowsCommunity: async (subject) => (await get(subject)).community, contributors };
 }
 
 module.exports = { createPlacementChoices };

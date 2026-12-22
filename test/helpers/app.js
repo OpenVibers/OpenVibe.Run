@@ -200,8 +200,6 @@ async function boot(opts = {}) {
         if (server) { server.closeAllConnections?.(); await new Promise((r) => server.close(() => r())).catch(() => {}); }
         if (app?.locals?.tickets?.stop) { try { app.locals.tickets.stop(); } catch { /* already down */ } }
         if (store) await store.close().catch(() => {});
-        await network.close().catch(() => {});
-        if (dir) fs.rmSync(dir, { recursive: true, force: true });
         throw err;
     }
     } catch (err) {
