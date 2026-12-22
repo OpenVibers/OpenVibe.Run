@@ -14,16 +14,14 @@
  * ttl_ms, limits, net, inputs) plus the fields platform.job@1 has no place for and 0001_jobs.sql has no
  * column for — `requirements` (platform.workload-requirements@1, required by run.job-read-result@1 and by
  * placement), `placed_at` (timings.placed_at) and `cancel_requested` (a cancel of a placed or running job,
- * which the dispatcher bridge turns into a job_cancel in plan T14 step 6), `sent_to` (the worker a frame was sent
- * to, written before the send: see markSending) and, once a job has ended, `args_ended` / `args_held` (its long
- * text arguments: migrations/0025_job_args_end.sql). server/dispatch/index.js assembles the frame from the
- * platform.job@1 keys alone and validates it before anything is sent.
+ * which the dispatcher bridge turns into a job_cancel in plan T14 step 6). server/dispatch/index.js
+ * assembles the frame from the platform.job@1 keys alone and validates it before anything is sent.
  *
  * The store is row access only: every state change happens inside the caller's transaction, so the
  * run.job.* event (server/jobs/events.js) exists if and only if the change committed.
  */
 const contracts = require('openvibe-contracts');
-const { argsOf } = require('./ended-args');
+const { identity } = require('./args-end');
 const { fail, iso, readCursor, cursorOf, requirementsDefault, newJobId } = require('../util');
 
 // Run's own error code per platform.job-frame@1 job_exit reason (run.job-read-result@1 $defs.error).
@@ -60,13 +58,10 @@ function canonical(v) {
 /** The comparable part of a request / a stored row: an idempotent repeat is judged on exactly this. */
 function recordOf(row) {
     const job = obj(row.job);
-    // An ended job keeps only a long text's hash (job.args_ended): compared beside args, never as one of its values.
-    const { args, ended } = argsOf(job);
     return {
         class: row.class,
         artifact: job.artifact ?? null,
-        args,
-        args_ended: ended,
+        args: identity(job.args, row.args_ended),   // an ended job may keep only a long text's hash
         inputs: job.inputs ?? [],
         limits: job.limits,
         ttl_ms: Number(row.ttl_ms),
@@ -210,43 +205,6 @@ const active = (db, limit) => db.many(`SELECT * FROM run_jobs WHERE state IN ('p
 /** Jobs whose lifetime ran out (created_at + ttl_ms <= at) and that have not ended, oldest first: the sweeper. */
 const dueTtl = (db, at, limit = 500) => db.many(`SELECT * FROM run_jobs WHERE state IN ('queued', 'placed', 'running') AND created_at + ttl_ms <= $1 ORDER BY created_at, id LIMIT $2`, [at, limit]);
 
-/**
- * The send fence (placement): before a frame leaves Run, the queued row adds the worker it goes to to job.sent_to (a list:
- * a send retried on another worker keeps the first one there, since that frame may have landed too), and a row that is no
- * longer queued is not sent. So a job that ends either never left Run (its long args go at once) or names every worker that
- * may hold it (they stay, job.args_held, until each one answers for the job: migrations/0025_job_args_end.sql,
- * server/jobs/poller.js releaseHeld). → the row, or null (not queued any more).
- */
-const markSending = (db, id, worker) => db.maybe(
-    `UPDATE run_jobs SET job = jsonb_set(job, '{sent_to}', CASE
-         WHEN jsonb_typeof(job->'sent_to') <> 'array' OR job->'sent_to' IS NULL THEN jsonb_build_array($2::text)
-         WHEN job->'sent_to' ? $2::text THEN job->'sent_to'
-         ELSE job->'sent_to' || to_jsonb($2::text) END)
-     WHERE id = $1 AND state = 'queued' RETURNING *`,
-    [id, worker]);
-
-/**
- * Ended jobs still holding their long args, last changed at or before `before`, in (updated_at, id) order after `after`
- * (the poller's own cursor, { at, id }; null starts from the oldest). Walking on past the rows a worker keeps answering
- * "still running" for means those can never fill every page and leave the rest unasked.
- */
-function held(db, before, limit, after = null) {
-    const params = [before, limit];
-    let page = '';
-    if (after) { params.push(after.at, after.id); page = ' AND (updated_at, id) > ($3::bigint, $4::text)'; }
-    return db.many(`SELECT * FROM run_jobs WHERE job ? 'args_held' AND updated_at <= $1${page} ORDER BY updated_at, id LIMIT $2`, params);
-}
-
-/**
- * `worker` answered for an ended job (it ended there, or it never had it): it leaves job.args_held, and once no worker is
- * left the long args leave the row (the migration's own function). → the row, or null (that worker was not waited on).
- */
-const releaseArgs = (db, id, worker) => db.maybe(
-    `UPDATE run_jobs SET job = CASE WHEN (job->'args_held') - $2::text = '[]'::jsonb THEN run_job_args_end(job)
-                                    ELSE jsonb_set(job, '{args_held}', (job->'args_held') - $2::text) END
-     WHERE id = $1 AND jsonb_typeof(job->'args_held') = 'array' AND job->'args_held' ? $2::text
-       AND state IN ('succeeded', 'failed', 'cancelled', 'expired') RETURNING *`, [id, worker]);
-
 /** Every project's jobs: GET /api/v1/admin/jobs (run.job.admin); project_id narrows it. */
 function adminList(db, { project_id: projectId = null, state = null, limit = 50, cursor = null } = {}) {
     const where = [];
@@ -282,8 +240,7 @@ async function cancel(db, id, projectId, at) {
 /**
  * Copy what Bot answers for a job (plan T14 step 6, R1c): state, placement, timings, exit, result and the
  * metered wall clock. Run keeps its own job record otherwise untouched; the first placement stamps
- * placed_at, which run.job-read-result@1 requires from `placed` on. An end state copied here is the placed
- * worker's own word (job.worker_ended: migrations/0025_job_args_end.sql). → the row, or null.
+ * placed_at, which run.job-read-result@1 requires from `placed` on. → the row, or null.
  */
 async function mirror(db, id, bot = {}, at) {
     const placed = bot.node_id ? at : null;
@@ -310,8 +267,7 @@ async function mirror(db, id, bot = {}, at) {
              wall_ms = GREATEST(wall_ms, COALESCE($11, 0)),
              usage_read = GREATEST(usage_read, COALESCE($12, 0)),
              job = CASE WHEN $13::bigint IS NULL OR job ? 'placed_at' THEN job
-                        ELSE jsonb_set(job, '{placed_at}', to_jsonb($13::bigint)) END
-                   || CASE WHEN $2::text IN ('succeeded', 'failed', 'cancelled', 'expired') THEN '{"worker_ended": true}'::jsonb ELSE '{}'::jsonb END,
+                        ELSE jsonb_set(job, '{placed_at}', to_jsonb($13::bigint)) END,
              placement_line = COALESCE($15, placement_line),
              placement_option_key = COALESCE($16, placement_option_key),
              placement_step_kind = COALESCE($17, placement_step_kind),
@@ -331,11 +287,9 @@ async function mirror(db, id, bot = {}, at) {
  * The first settlement wins; a second is a no-op (changed:false), so the run.job.* event of a state is
  * enqueued once. `exit` is the platform.job-frame@1 job_exit reason, `code` its exit status; the error
  * code is derived from the reason unless the caller names one (run.job.unplaceable, run.job.ttl).
- * `workerEnded` is true only when the worker the job is placed on reported this end (the poller's mirror): any
- * other end (a ttl, a failure Run gave up on) leaves the job's long args held until that worker answers
- * (migrations/0025_job_args_end.sql). → { row, changed }
+ * → { row, changed }
  */
-async function settle(db, id, { state, exit = null, code = null, result = null, wallMs = null, errorCode = null, errorDetail = null, at, workerEnded = false }) {
+async function settle(db, id, { state, exit = null, code = null, result = null, wallMs = null, errorCode = null, errorDetail = null, at }) {
     if (!isEndState(state)) fail(422, 'run.invalid_input', `settle: ${state} is not an end state`);
     // run.job-read-result@1 requires `error` on failed and expired and null everywhere else, so an error
     // code is only ever written for those two: a caller asking for one on a cancel or a success is ignored
@@ -346,12 +300,11 @@ async function settle(db, id, { state, exit = null, code = null, result = null, 
         `UPDATE run_jobs SET state = $2, exit_reason = COALESCE($3, exit_reason), exit_code = $4, result = $5,
                 wall_ms = GREATEST(wall_ms, COALESCE($6, 0)), finished_ms = $7, updated_at = $7,
                 error_code = CASE WHEN $8::boolean THEN COALESCE($9, $10) ELSE NULL END,
-                error_detail = CASE WHEN $8::boolean THEN $11 ELSE NULL END,
-                job = CASE WHEN $12::boolean THEN job || '{"worker_ended": true}'::jsonb ELSE job END
+                error_detail = CASE WHEN $8::boolean THEN $11 ELSE NULL END
          WHERE id = $1 AND state NOT IN ('succeeded', 'failed', 'cancelled', 'expired')
          RETURNING *`,
         [id, state, exit, code, result === null || result === undefined ? null : JSON.stringify(result), wallMs,
-            at, failed, errorCode, derived, errorDetail, workerEnded === true]);
+            at, failed, errorCode, derived, errorDetail]);
     if (row) return { row, changed: true };
     return { row: await get(db, id), changed: false };
 }
@@ -405,6 +358,4 @@ module.exports = {
     put, mint, get, getMany, getOwn, list, adminList, cancel, mirror, settle, toJob, readResult, frameOf,
     // The poller's reads (waiting → placed → active → ended).
     waiting, active, dueTtl,
-    // The send fence and the ended jobs whose long args wait for their workers' word.
-    markSending, held, releaseArgs,
 };

@@ -343,33 +343,6 @@ async function main() {
             assert.ok(adapter.status().malformed >= 3);
         });
 
-        await check('a browser job cancelled while the provider may hold it keeps its long args until the provider says it ended (review 2)', async () => {
-            const page = 'p'.repeat(6000);
-            const stored = async (id) => (await t.db.one('SELECT job FROM run_jobs WHERE id = $1', [id])).job;
-            const job = await submit({ args: { url: 'https://example.com', page } });
-            const project = await projectOf(job.id);
-            provider.mode.fail5xx.set(job.id, 1);
-            assert.strictEqual((await pollOne(job.id)).state, 'queued');            // the send's answer was a 503 …
-            // … after the provider had taken the job: hosted, queued there.
-            provider.jobs.set(job.id, { id: job.id, request: null, state: 'queued', started_ms: null, finished_ms: null, wall_ms: 0, exit_reason: null, exit_code: null, result: null });
-            const asked = await t.call('POST', `/api/v1/jobs/${job.id}/cancel`, { cap: ['run.job.cancel'], project, sub: 'svc:builder' });
-            assert.strictEqual(asked.json.state, 'cancelled', asked.text);
-            const held = await stored(job.id);
-            assert.deepStrictEqual([held.sent_to, held.args.page === page, held.args_held], [['browser-provider'], true, ['browser-provider']]);
-            provider.mode.fail5xx.set(job.id, 1);                                    // the stop Run sends is lost too
-            await t.dispatch.poll();
-            await t.db.exec('UPDATE run_jobs SET updated_at = updated_at - 60000 WHERE id = $1', [job.id]);
-            await t.dispatch.poll();
-            assert.strictEqual(provider.jobs.get(job.id).state, 'queued');
-            assert.strictEqual((await stored(job.id)).args.page, page, 'still queued at the provider: the text stays');
-            provider.finish(job.id, { state: 'cancelled', exit: 'cancelled', code: null, wallMs: 0 });
-            const released = (await t.dispatch.poll()).find((a) => a.job_id === job.id);
-            assert.strictEqual(released.args_released, true);
-            const gone = await stored(job.id);
-            assert.deepStrictEqual([gone.args, Object.keys(gone.args_ended), gone.args_held], [{ url: 'https://example.com' }, ['page'], undefined]);
-            assert.strictEqual((await read(job.id, project)).json.state, 'cancelled');
-        });
-
         await check('the provider\'s key is never in a log, a status or a read result', async () => {
             assert.ok(t.logs.some((l) => /browser provider/.test(l)), 'the bridge logged its provider calls');
             assert.ok(!t.logs.some((l) => l.includes(KEY)), t.logs.join('\n'));
