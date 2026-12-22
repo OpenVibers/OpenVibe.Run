@@ -20,16 +20,37 @@ const KEY = require('crypto').randomBytes(16).toString('hex');
             assert.match(r.text, /^# OpenVibe\.Run\n/);
             assert.ok(r.text.includes('http://run.test/index.md'), 'home link points at its Markdown twin');
             assert.ok(r.text.includes('http://run.test/terms'));
-            for (const p of ['/terms', '/privacy']) {
+            for (const p of ['/', '/updates', '/terms', '/privacy']) {
                 const acc = await t.call('GET', p, { token: null, headers: { Accept: 'text/markdown' } });
                 assert.match(acc.headers.get('content-type') || '', /^text\/markdown/, `${p} negotiates Markdown`);
                 assert.match(acc.headers.get('vary') || '', /Accept/i, `${p} varies on Accept`);
                 const html = await t.call('GET', p, { token: null, headers: { Accept: 'text/html' } });
                 assert.match(html.headers.get('vary') || '', /Accept/i, `${p} varies on Accept for HTML too`);
             }
+            // A shared cache keyed on Vary: Accept serves each negotiated representation after the other was read.
+            const negotiatedHtml = await t.call('GET', '/', { token: null, headers: { Accept: 'text/html' } });
+            assert.match(negotiatedHtml.headers.get('content-type') || '', /^text\/html/);
+            const negotiatedMd = await t.call('GET', '/', { token: null, headers: { Accept: 'text/markdown' } });
+            assert.match(negotiatedMd.headers.get('content-type') || '', /^text\/markdown/);
+            assert.ok(negotiatedMd.text.startsWith('---\n'), 'negotiated / returns Markdown after the HTML home was read');
+            const htmlAgain = await t.call('GET', '/', { token: null, headers: { Accept: 'text/html' } });
+            assert.match(htmlAgain.headers.get('content-type') || '', /^text\/html/);
+            assert.ok(htmlAgain.text.includes('<main'), 'HTML home stays HTML after the Markdown representation');
             assert.ok(r.text.includes('\n## Optional\n'), 'llms.txt has an Optional section');
             assert.ok(r.text.includes('https://openvibe.services/docs/api/run'));
             assert.ok(r.text.includes('http://run.test/openapi.json'));
+            assert.ok(r.text.includes('## Command line'), 'llms.txt has a Command line section');
+            assert.ok(r.text.includes(`curl -fsS "http://run.test/openapi.json" | jq '.paths | keys | length'`));
+            assert.ok(r.text.includes(`curl -fsS "http://run.test/.well-known/agent.json" | jq '{name, api, openapi}'`));
+            assert.ok(r.text.includes(`curl -fsS "http://run.test/index.md" | head -20`));
+            assert.ok(r.text.indexOf('## Command line') < r.text.indexOf('## Optional\n'), 'command line comes before Optional');
+            // The recipe uses the verified Markdown twin, so a warm cached HTML home cannot be returned for it.
+            const warmHtml = await t.call('GET', '/', { token: null, headers: { Accept: 'text/html' } });
+            assert.match(warmHtml.headers.get('content-type') || '', /^text\/html/);
+            const twin = await t.call('GET', '/index.md', { token: null });
+            assert.strictEqual(twin.status, 200);
+            assert.match(twin.headers.get('content-type') || '', /^text\/markdown/);
+            assert.ok(twin.text.startsWith('---\n'), 'index.md returns Markdown even after the cached HTML home was read');
             assert.ok(!/\/internal\/|\/admin|\/jobs|\/stream/.test(r.text), 'no private or machine route is listed');
             const m = await t.call('GET', '/.well-known/agent.json', { token: null });
             assert.strictEqual(m.status, 200);

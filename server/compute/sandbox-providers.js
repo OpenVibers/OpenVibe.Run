@@ -30,7 +30,12 @@ function createSandboxProviders({ config, fetchImpl = globalThis.fetch, now = Da
                     .map(p => ({ ...p, tier: 'partner', billing_seconds: 1, provisionable: true, gpu_mb: 0 }));
                 if (name === 'e2b' && pc().key && pc().image) {
                     const template = await call('GET', '/' + encodeURIComponent(pc().image), undefined, 'templates');
-                    return quotes.filter(q => template.cpuCount === q.cpu && template.memoryMB === q.ram_mb);
+                    // A template shaped differently from the priced row is quoted as unprovisionable, naming both
+                    // shapes, never dropped silently or rented at the wrong shape. The rate covers the priced
+                    // shape's resources only, read on the price's checked_at (II.14).
+                    return quotes.map(q => template.cpuCount === q.cpu && template.memoryMB === q.ram_mb ? q
+                        : { ...q, provisionable: false,
+                            reason: `e2b template is ${template.cpuCount} CPU / ${template.memoryMB} MB, priced shape is ${q.cpu} CPU / ${q.ram_mb} MB` });
                 }
                 // A Baseten machine cannot take the join code yet: its environment field is not confirmed, and a rental that
                 // cannot join is money for nothing. Quote only until it is (12-13).
@@ -46,7 +51,8 @@ function createSandboxProviders({ config, fetchImpl = globalThis.fetch, now = Da
                     ttlMinutes: Math.ceil(seconds / 60), autoStopInterval: Math.ceil(seconds / 60), autoDeleteInterval: 0, cpu: q.cpu, memory: q.ram_mb / 1024, disk: q.disk_gb || 5 };
                 if (name === 'e2b') {
                     const template = await call('GET', '/' + encodeURIComponent(image), undefined, 'templates');
-                    if (template.cpuCount !== q.cpu || template.memoryMB !== q.ram_mb) throw new Error('template resources differ from the quoted shape');
+                    if (template.cpuCount !== q.cpu || template.memoryMB !== q.ram_mb)
+                        throw new Error(`e2b template is ${template.cpuCount} CPU / ${template.memoryMB} MB, quoted shape is ${q.cpu} CPU / ${q.ram_mb} MB`);
                 }
                 if (name === 'e2b') body = { templateID: image, timeout: seconds, cpuCount: q.cpu, autoPause: false, metadata: { name: label } };
                 if (name === 'fly') body = { name: label, region: q.region, config: { image, auto_destroy: true,

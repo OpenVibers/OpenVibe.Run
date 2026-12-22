@@ -37,9 +37,24 @@ function sections(base) {
     };
 }
 
+function commandLine(base) {
+    return `## Command line
+
+Public Run JSON and Markdown with curl and jq:
+
+\`\`\`sh
+curl -fsS "${base}/openapi.json" | jq '.paths | keys | length'
+curl -fsS "${base}/.well-known/agent.json" | jq '{name, api, openapi}'
+curl -fsS "${base}/index.md" | head -20
+\`\`\``;
+}
+
 function llmsTxt(config) {
     const { main, optional } = sections(config.baseUrl);
-    return seo.llmsTxt({ name: home.SITE_NAME, summary: home.DESCRIPTION, markdown: true, base: config.baseUrl, sections: main, optional });
+    const llms = seo.llmsTxt({ name: home.SITE_NAME, summary: home.DESCRIPTION, markdown: true, base: config.baseUrl, sections: main, optional });
+    return llms.includes('\n## Optional\n')
+        ? llms.replace('\n## Optional\n', `\n${commandLine(config.baseUrl)}\n## Optional\n`)
+        : `${llms}\n${commandLine(config.baseUrl)}`;
 }
 
 function llmsFull(config) {
@@ -68,4 +83,4 @@ function notify(indexnow, config) {
     }
 }
 
-module.exports = { llmsTxt, llmsFull, notify, sections, MAX_BYTES, PAGES };
+module.exports = { llmsTxt, llmsFull, notify, sections, commandLine, MAX_BYTES, PAGES };
