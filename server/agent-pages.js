@@ -5,11 +5,11 @@
 // render signed out, so they are not twinned.
 const home = require('./web/home');
 
-function createAgentPages({ config }) {
+function createAgentPages({ config, dispatch = null }) {
     async function renderPublicPage(path) {
         if (path === '/') return { html: home.renderHome({ config }) };
         if (path === '/updates') return { html: home.renderUpdates({ config }) };
-        if (path === '/workflows') return { html: require('./web/workflows').renderWorkflows({ config }) };
+        if (path === '/workflows') return { html: require('./web/workflows').renderWorkflows({ config, dispatch }) };
         return null;
     }
 

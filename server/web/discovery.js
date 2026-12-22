@@ -19,7 +19,7 @@ function sections(base) {
         main: [
             { title: 'Pages', links: [
                 { title: 'OpenVibe.Run', url: `${base}/`, note: 'what a job is, how it runs, and the API in brief' },
-                { title: 'Workflows', url: `${base}/workflows`, note: 'the agent workflows Run runs, their price, the call that starts each and its play document' },
+                { title: 'Workflows', url: `${base}/workflows`, note: 'the agent workflows Run lists, whether each runs here now and what it needs, how it is billed, the call that starts it and its play document' },
             ] },
             { title: 'For AI agents', links: [
                 { title: 'Run API reference', url: descriptor.docs, html: true },
