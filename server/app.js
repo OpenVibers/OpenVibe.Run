@@ -197,6 +197,7 @@ function createApp(opts = {}) {
     const agentLinks = (path) => require('openvibe-shared/agent-layer').linkHeaderTags(`${config.baseUrl}${path}`, `${config.baseUrl}/llms.txt`).header;
     const wantsTwin = (req) => req.query.format === 'markdown' || req.accepts(['html', 'text/markdown']) === 'text/markdown';
     app.get('/', (req, res, next) => {
+        res.vary('Accept');
         if (wantsTwin(req)) return next();
         res.setHeader('Content-Security-Policy', home.HOME_CSP);
         res.setHeader('Cache-Control', 'public, max-age=300');
@@ -205,6 +206,7 @@ function createApp(opts = {}) {
     });
     // What shipped on this site: the shared update log, as on every OpenVibe site.
     app.get('/updates', (req, res, next) => {
+        res.vary('Accept');
         if (wantsTwin(req)) return next();
         res.setHeader('Content-Security-Policy', home.HOME_CSP);
         res.setHeader('Cache-Control', 'public, max-age=300');
