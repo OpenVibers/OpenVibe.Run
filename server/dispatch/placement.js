@@ -153,10 +153,14 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
     async function offers(kind = 'node', { maxAgeMs = offersTtlMs } = {}) {
         const cache = caches.get(kind) || { at: 0, offers: [], fetched: 0 };
         if (cache.at && now() - cache.at < maxAgeMs) return cache.offers;
-        const href = offersUrlOf(kind);
+        const href = registryTokens
+            ? `${config.network.internalUrl}/internal/resources?kind=${kind}`
+            : offersUrlOf(kind);
+        const headers = { Accept: 'application/json' };
+        if (registryTokens) Object.assign(headers, await registryTokens.authHeaders());
         let res;
         try {
-            res = await fetchImpl(href, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(timeoutMs) });
+            res = await fetchImpl(href, { headers, signal: AbortSignal.timeout(timeoutMs) });
         } catch (e) {
             const why = e && (e.name === 'TimeoutError' || e.name === 'AbortError') ? `no answer within ${timeoutMs} ms` : 'unreachable';
             throw new PlacementError('run.dispatch.no_offers', `Network did not answer for the resource offers (${why})`);
@@ -278,6 +282,22 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
                 || (pc.promotion_expires && !(Date.parse(pc.promotion_expires) > now()))) return [];
             return [{ ...o, trust: 'partner', owner: undefined }];
         });
+        // A machine's offer carries the worker slots it has (capacity.workers from the internal list); subtract
+        // the placed/running jobs Run already has on that machine and class, so plan()'s free-slot check holds
+        // the rest queued instead of sending more than the worker can take.
+        if (db && candidates.some((o) => o.kind === 'node' && o.capacity && o.capacity.workers)) {
+            const rows = await db.many(`SELECT node_id, class, COUNT(*)::int AS n FROM run_jobs WHERE state IN ('placed', 'running') AND node_id IS NOT NULL GROUP BY node_id, class`);
+            const activeCount = new Map(rows.map((r) => [`${r.node_id}\0${r.class}`, Number(r.n) || 0]));
+            candidates = candidates.map((o) => {
+                if (o.kind !== 'node' || !o.capacity || !o.capacity.workers) return o;
+                const slots = o.capacity.workers[row.class];
+                if (!Number.isInteger(slots)) return o;
+                const used = activeCount.get(`${o.node_id}\0${row.class}`) || 0;
+                const free = Math.max(0, slots - used);
+                if (free === slots) return o;
+                return { ...o, capacity: { ...o.capacity, workers: { ...o.capacity.workers, [row.class]: free } } };
+            });
+        }
         const poolId = config.compute && config.compute.job_pool;
         const pool = poolId && config.compute.pools[poolId];
         if (pool) {

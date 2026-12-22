@@ -810,6 +810,22 @@ async function main() {
             row.project_id = project;
         });
 
+        await check('a full worker slot holds later jobs queued until a slot frees', async () => {
+            await t.db.exec("UPDATE run_jobs SET state = 'succeeded' WHERE state IN ('placed', 'running')");
+            t.setOffers([offer({ capacity: { workers: { function: 1 } } })]);
+            const project = PROJECT();
+            const firstJob = await submit({}, { project });
+            const secondJob = await submit({}, { project });
+            const one = (await t.dispatch.poll()).find((a) => a.job_id === firstJob.id);
+            assert.strictEqual(one.state, 'placed');
+            const held = (await t.dispatch.poll()).find((a) => a.job_id === secondJob.id);
+            assert.strictEqual(held.state, 'queued');
+            await t.db.exec(`UPDATE run_jobs SET state = 'succeeded' WHERE id = '${firstJob.id}'`);
+            const later = (await t.dispatch.poll()).find((a) => a.job_id === secondJob.id);
+            assert.strictEqual(later.state, 'placed');
+            assert.strictEqual(later.node_id, DEVICE);
+        });
+
         await check('no secret and no job output is ever logged by the bridge', async () => {
             const secret = t.config.oauth.clientSecret;
             assert.ok(secret);
