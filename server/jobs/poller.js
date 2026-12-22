@@ -284,6 +284,13 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         const worker = toProvider ? (provider || disabled) : bot;
         const name = toProvider ? 'the browser provider' : 'Bot';
         if (!worker.enabled) return note(row.id, 'queued', { reason: 'dispatch.disabled' });
+        // The send fence: the row names its worker before the frame leaves, and a job that left queued meanwhile (a
+        // cancel, the ttl) is not sent at all. An end that lands after this keeps the job's long args until that worker
+        // answers for it (releaseHeld): Run cannot know yet whether the frame is on it.
+        if (!await store.markSending(db, row.id, toProvider ? BROWSER_PROVIDER : 'bot')) {
+            const fresh = await store.get(db, row.id);
+            return note(row.id, fresh ? fresh.state : 'queued', { raced: true, sent: false });
+        }
         // Run's own clock at the send: where a provider job's observed duration starts.
         const sentAt = toProvider ? now() : at;
         let sent;
@@ -531,6 +538,30 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         return note(row.id, updated.state, { moved });
     }
 
+    /**
+     * An ended job whose frame may be on a worker that never answered for it (sent, then cancelled, failed or expired
+     * before a placement was recorded) keeps its long args (job.args_held, migrations/0025_job_args_end.sql) until that
+     * worker says the job ended or that it never had it. Asked only once a send still in flight would have finished (twice
+     * the worker's timeout after the end), so a frame landing late is never missed. Anything else (a job still live there,
+     * a worker that does not answer) keeps them, and the next tick asks again.
+     */
+    async function releaseHeld(at) {
+        const graceMs = 2 * Math.max(Number(config.dispatch.timeoutMs) || 0, Number(config.browserProvider && config.browserProvider.timeoutMs) || 0);
+        const out = [];
+        for (const row of await store.held(db, at - graceMs, config.dispatch.maxPerTick)) {
+            const worker = obj(row.job).sent_to === BROWSER_PROVIDER ? (provider || disabled) : bot;
+            if (!worker.enabled) continue;
+            let answer;
+            try { answer = await worker.state(row.id); }
+            catch (e) { stat.last_error = e.message; continue; }
+            const theirs = answer && (worker === bot ? botRowOf(row, answer.job) : answer);
+            const state = theirs && (worker === bot ? theirs.state : RUN_STATE_OF[theirs.state]);
+            if (answer && !END_STATES.has(state)) continue;   // still live there (or an answer Run cannot read): kept
+            if (await store.releaseArgs(db, row.id)) out.push(note(row.id, row.state, { args_released: true }));
+        }
+        return out;
+    }
+
     /** The cancel route's own call (POST /jobs/:id/cancel): the same once-per-job job_cancel the tick sends. */
     async function cancelNow(row) {
         const worker = row ? workerOf(row) : bot;
@@ -603,6 +634,7 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
                 if (fresh && fresh.node_id) continue;
                 try { await (provider || disabled).cancel(id); } catch (e) { log.warn(`[Run] job ${id}: the browser provider could not be asked to stop it (${e.code || e.message})`); }
             }
+            answers.push(...await releaseHeld(at));
             for (const id of [...cancelSent]) if (!stillCancelling.has(id)) cancelSent.delete(id);
             for (const key of [...unknown.keys()]) if (!live.has(key)) unknown.delete(key);
             for (const key of [...cursors.keys()]) if (!live.has(key)) cursors.delete(key);

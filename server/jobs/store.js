@@ -14,14 +14,16 @@
  * ttl_ms, limits, net, inputs) plus the fields platform.job@1 has no place for and 0001_jobs.sql has no
  * column for — `requirements` (platform.workload-requirements@1, required by run.job-read-result@1 and by
  * placement), `placed_at` (timings.placed_at) and `cancel_requested` (a cancel of a placed or running job,
- * which the dispatcher bridge turns into a job_cancel in plan T14 step 6). server/dispatch/index.js
- * assembles the frame from the platform.job@1 keys alone and validates it before anything is sent.
+ * which the dispatcher bridge turns into a job_cancel in plan T14 step 6), `sent_to` (the worker a frame was sent
+ * to, written before the send: see markSending) and, once a job has ended, `args_ended` / `args_held` (its long
+ * text arguments: migrations/0025_job_args_end.sql). server/dispatch/index.js assembles the frame from the
+ * platform.job@1 keys alone and validates it before anything is sent.
  *
  * The store is row access only: every state change happens inside the caller's transaction, so the
  * run.job.* event (server/jobs/events.js) exists if and only if the change committed.
  */
 const contracts = require('openvibe-contracts');
-const { endedArgs } = require('./ended-args');
+const { argsOf } = require('./ended-args');
 const { fail, iso, readCursor, cursorOf, requirementsDefault, newJobId } = require('../util');
 
 // Run's own error code per platform.job-frame@1 job_exit reason (run.job-read-result@1 $defs.error).
@@ -58,10 +60,13 @@ function canonical(v) {
 /** The comparable part of a request / a stored row: an idempotent repeat is judged on exactly this. */
 function recordOf(row) {
     const job = obj(row.job);
+    // An ended job keeps only a long text's hash (job.args_ended): compared beside args, never as one of its values.
+    const { args, ended } = argsOf(job);
     return {
         class: row.class,
         artifact: job.artifact ?? null,
-        args: endedArgs(job.args ?? {}),   // an ended job keeps only a long text's hash
+        args,
+        args_ended: ended,
         inputs: job.inputs ?? [],
         limits: job.limits,
         ttl_ms: Number(row.ttl_ms),
@@ -204,6 +209,25 @@ const active = (db, limit) => db.many(`SELECT * FROM run_jobs WHERE state IN ('p
 
 /** Jobs whose lifetime ran out (created_at + ttl_ms <= at) and that have not ended, oldest first: the sweeper. */
 const dueTtl = (db, at, limit = 500) => db.many(`SELECT * FROM run_jobs WHERE state IN ('queued', 'placed', 'running') AND created_at + ttl_ms <= $1 ORDER BY created_at, id LIMIT $2`, [at, limit]);
+
+/**
+ * The send fence (placement): before a frame leaves Run, the queued row names the worker it goes to (job.sent_to), and a
+ * row that is no longer queued is not sent. So a job that ends with no node recorded either never left Run (its long
+ * args go at once) or names the worker that may hold it (they stay, job.args_held, until that worker answers for the
+ * job: migrations/0025_job_args_end.sql, server/jobs/poller.js releaseHeld). → the row, or null (not queued any more).
+ */
+const markSending = (db, id, worker) => db.maybe(
+    `UPDATE run_jobs SET job = jsonb_set(job, '{sent_to}', to_jsonb($2::text)) WHERE id = $1 AND state = 'queued' RETURNING *`,
+    [id, worker]);
+
+/** Ended jobs still holding their long args, last changed at or before `before`, oldest first. */
+const held = (db, before, limit) => db.many(
+    `SELECT * FROM run_jobs WHERE job ? 'args_held' AND updated_at <= $1 ORDER BY updated_at, id LIMIT $2`, [before, limit]);
+
+/** The worker answered for an ended job: its long args leave the row now (the migration's own function). → the row, or null. */
+const releaseArgs = (db, id) => db.maybe(
+    `UPDATE run_jobs SET job = run_job_args_end(job)
+     WHERE id = $1 AND job ? 'args_held' AND state IN ('succeeded', 'failed', 'cancelled', 'expired') RETURNING *`, [id]);
 
 /** Every project's jobs: GET /api/v1/admin/jobs (run.job.admin); project_id narrows it. */
 function adminList(db, { project_id: projectId = null, state = null, limit = 50, cursor = null } = {}) {
@@ -358,4 +382,6 @@ module.exports = {
     put, mint, get, getMany, getOwn, list, adminList, cancel, mirror, settle, toJob, readResult, frameOf,
     // The poller's reads (waiting → placed → active → ended).
     waiting, active, dueTtl,
+    // The send fence and the ended jobs whose long args wait for their worker's word.
+    markSending, held, releaseArgs,
 };

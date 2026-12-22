@@ -641,6 +641,83 @@ async function main() {
             assert.strictEqual((await t.outboxRows('run.job.started', job.id)).length, 0);
         });
 
+        await check('a job cancelled while its frame is on Bot keeps its long args until Bot says the job ended (review 2)', async () => {
+            t.setOffers([offer()]);
+            const project = PROJECT();
+            const sound = 'UklGR' + 'z'.repeat(6000);
+            const stored = async (id) => (await t.db.one('SELECT job FROM run_jobs WHERE id = $1', [id])).job;
+            const job = await submit({ args: { audio_b64: sound, lang: 'en' } }, { project });
+            bot.mode.exitOnCancel = false;                                          // Bot takes the cancel; its node has not stopped yet
+            try {
+                bot.mode.onDispatch = async (doc) => {
+                    if (doc.job.id !== job.id) return;
+                    bot.mode.onDispatch = null;
+                    const asked = await t.call('POST', `/api/v1/jobs/${job.id}/cancel`, { cap: ['run.job.cancel'], project, sub: 'svc:builder' });
+                    assert.strictEqual(asked.json.state, 'cancelled', asked.text);
+                };
+                const raced = (await t.dispatch.poll()).find((a) => a.job_id === job.id);
+                bot.mode.onDispatch = null;
+                assert.deepStrictEqual([raced.raced, raced.stopped], [true, true]);
+                const held = await stored(job.id);
+                assert.strictEqual(held.sent_to, 'bot');
+                assert.deepStrictEqual([held.args.audio_b64 === sound, held.args_held, held.args_ended], [true, true, undefined], 'cancelled by Run, not yet ended on Bot');
+                // Bot holds the frame and was asked to stop it, but has not said it stopped: kept, also once the grace is over.
+                await t.db.exec('UPDATE run_jobs SET updated_at = updated_at - 60000 WHERE id = $1', [job.id]);
+                const gets = bot.callsOf('GET', `/api/v1/jobs/${job.id}`).length;
+                await t.dispatch.poll();
+                assert.strictEqual(bot.callsOf('GET', `/api/v1/jobs/${job.id}`).length, gets + 1, 'Bot is asked');
+                assert.strictEqual((await stored(job.id)).args.audio_b64, sound, 'Bot still holds it: the text stays');
+                bot.exit(job.id, { reason: 'cancelled', code: null });
+                const released = (await t.dispatch.poll()).find((a) => a.job_id === job.id);
+                assert.strictEqual(released.args_released, true);
+                const gone = await stored(job.id);
+                assert.deepStrictEqual(gone.args, { lang: 'en' });
+                assert.deepStrictEqual(gone.args_ended, { audio_b64: { sha256: crypto.createHash('sha256').update(sound).digest('hex'), bytes: sound.length } });
+                assert.strictEqual(gone.args_held, undefined);
+                await t.dispatch.poll();
+                assert.strictEqual(bot.callsOf('GET', `/api/v1/jobs/${job.id}`).length, gets + 2, 'never asked again');
+                assert.strictEqual((await read(job.id, project)).json.state, 'cancelled');
+            } finally { bot.mode.exitOnCancel = true; }
+        });
+
+        await check('a send interrupted after the fence: the cancelled job keeps its long args until Bot says it never had it (review 2)', async () => {
+            t.setOffers([offer()]);
+            const project = PROJECT();
+            const sound = 'UklGR' + 'w'.repeat(6000);
+            const stored = async (id) => (await t.db.one('SELECT job FROM run_jobs WHERE id = $1', [id])).job;
+            const job = await submit({ args: { audio_b64: sound } }, { project });
+            // A Run process fenced the job for Bot and stopped before it knew whether the frame left (a crash mid-send).
+            await t.db.exec(`UPDATE run_jobs SET job = jsonb_set(job, '{sent_to}', '"bot"') WHERE id = $1`, [job.id]);
+            const asked = await t.call('POST', `/api/v1/jobs/${job.id}/cancel`, { cap: ['run.job.cancel'], project, sub: 'svc:builder' });
+            assert.strictEqual(asked.json.state, 'cancelled', asked.text);
+            assert.deepStrictEqual([(await stored(job.id)).args.audio_b64 === sound, (await stored(job.id)).args_held], [true, true]);
+            // A send still in flight would land within the worker's timeout: Bot is not asked before then.
+            const gets = bot.callsOf('GET', `/api/v1/jobs/${job.id}`).length;
+            await t.dispatch.poll();
+            assert.strictEqual(bot.callsOf('GET', `/api/v1/jobs/${job.id}`).length, gets);
+            assert.strictEqual((await stored(job.id)).args.audio_b64, sound);
+            await t.db.exec('UPDATE run_jobs SET updated_at = updated_at - 60000 WHERE id = $1', [job.id]);
+            const released = (await t.dispatch.poll()).find((a) => a.job_id === job.id);
+            assert.strictEqual(released.args_released, true);                       // Bot: 404, it never had the job
+            const gone = await stored(job.id);
+            assert.deepStrictEqual([gone.args, Object.keys(gone.args_ended), gone.args_held], [{}, ['audio_b64'], undefined]);
+            assert.strictEqual(bot.jobs.has(job.id), false);
+        });
+
+        await check('a job cancelled before any send loses its long args at once, and is never sent', async () => {
+            t.setOffers([offer()]);
+            const project = PROJECT();
+            const sound = 'UklGR' + 'v'.repeat(6000);
+            const job = await submit({ args: { audio_b64: sound } }, { project });
+            const asked = await t.call('POST', `/api/v1/jobs/${job.id}/cancel`, { cap: ['run.job.cancel'], project, sub: 'svc:builder' });
+            assert.strictEqual(asked.json.state, 'cancelled', asked.text);
+            const kept = (await t.db.one('SELECT job FROM run_jobs WHERE id = $1', [job.id])).job;
+            assert.deepStrictEqual([kept.args, Object.keys(kept.args_ended), kept.args_held, kept.sent_to], [{}, ['audio_b64'], undefined, undefined]);
+            await t.dispatch.poll();
+            assert.strictEqual(bot.jobs.has(job.id), false);
+            assert.strictEqual(bot.callsOf('GET', `/api/v1/jobs/${job.id}`).length, 0);
+        });
+
         await check('Bot losing a job it was sent: the job fails after a bounded number of polls', async () => {
             t.setOffers([offer()]);
             const project = PROJECT();

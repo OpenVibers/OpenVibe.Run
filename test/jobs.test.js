@@ -83,28 +83,98 @@ async function checks(t) {
         assert.match(r.headers.get('content-type') || '', PROBLEM);
     });
 
-    await check('an ended job keeps a long argument as its hash, and a repeat of the request is still the first job', async () => {
+    const sha256 = (text) => require('crypto').createHash('sha256').update(text, 'utf8').digest('hex');
+    const storedJob = async (id) => (await t.db.one('SELECT job FROM run_jobs WHERE id = $1', [id])).job;
+
+    await check('an ended job keeps a long argument as its hash beside args, and a repeat of the request is still the first job', async () => {
         const store = require('../server/jobs/store');
         const sound = 'UklGR' + 'é'.repeat(3000), ask = { ...cap(['run.job.submit'], projectA, 'svc:builder') };
-        const stored = async (id) => (await t.db.one('SELECT job FROM run_jobs WHERE id = $1', [id])).job.args;
         for (const [end, move] of Object.entries({
             settle: (id) => store.settle(t.db, id, { state: 'expired', at: Date.now() }),
             mirror: (id) => store.mirror(t.db, id, { state: 'succeeded', node_id: contracts.ids.newId('device'), started_ms: Date.now(), finished_at: Date.now(), exit_reason: 'exited', exit_code: 0, result: { ok: true } }, Date.now()),
-            cancel: (id) => store.cancel(t.db, id, projectA, Date.now()),
+            cancel: (id) => store.cancel(t.db, id, projectA, Date.now()),   // queued and never sent: nothing can hold it
         })) {
             const body = t.request({ args: { audio_b64: sound, threads: 4, lang: 'en', deep: { a: ['x'] } } }), key = `ended:${end}`;
             const first = await t.call('POST', '/api/v1/jobs', { body, ...ask, key });
             assert.strictEqual(first.status, 201, first.text);
             const id = first.json.job.id;
-            assert.deepStrictEqual(await stored(id), body.args, 'whole while the job can still run');
+            assert.deepStrictEqual((await storedJob(id)).args, body.args, 'whole while the job can still run');
             await move(id);
-            const sha256 = require('crypto').createHash('sha256').update(sound).digest('hex');
-            assert.deepStrictEqual(await stored(id), { ...body.args, audio_b64: { ended: { sha256, bytes: Buffer.byteLength(sound) } } }, `${end}: the sound is gone, the rest stays`);
+            const kept = await storedJob(id);
+            const { audio_b64: _gone, ...rest } = body.args;
+            assert.deepStrictEqual(kept.args, rest, `${end}: the sound is gone, the rest stays`);
+            assert.deepStrictEqual(kept.args_ended, { audio_b64: { sha256: sha256(sound), bytes: Buffer.byteLength(sound) } }, `${end}: its hash and size, beside args`);
+            assert.strictEqual(kept.args_held, undefined);
             const again = await t.call('POST', '/api/v1/jobs', { body, ...ask, key });
             assert.deepStrictEqual([again.status, again.json.job.id], [200, id], again.text);
             const other = await t.call('POST', '/api/v1/jobs', { body: { ...body, args: { ...body.args, audio_b64: `${sound}x` } }, ...ask, key });
             assert.deepStrictEqual([other.status, other.json.code], [409, 'run.idempotency.conflict'], 'another sound is another request');
         }
+    });
+
+    await check('an argument shaped like the kept hash is never the text it hashes: a repeat keeps its type (review 1)', async () => {
+        const store = require('../server/jobs/store');
+        const sound = 'UklGR' + 'x'.repeat(5000), ask = { ...cap(['run.job.submit'], projectA, 'svc:builder') };
+        const lookalike = { ended: { sha256: sha256(sound), bytes: Buffer.byteLength(sound) } };
+        const lookalikeBeside = { sha256: sha256(sound), bytes: Buffer.byteLength(sound) };
+        // The text first, ended: a repeat that sends an object shaped like what the row kept is another request.
+        const text = t.request({ args: { audio_b64: sound } });
+        const first = await t.call('POST', '/api/v1/jobs', { body: text, ...ask, key: 'typed:text' });
+        assert.strictEqual(first.status, 201, first.text);
+        await store.settle(t.db, first.json.job.id, { state: 'expired', at: Date.now() });
+        for (const shape of [lookalike, lookalikeBeside]) {
+            const forged = await t.call('POST', '/api/v1/jobs', { body: { ...text, args: { audio_b64: shape } }, ...ask, key: 'typed:text' });
+            assert.deepStrictEqual([forged.status, forged.json.code], [409, 'run.idempotency.conflict'], forged.text);
+        }
+        const again = await t.call('POST', '/api/v1/jobs', { body: text, ...ask, key: 'typed:text' });
+        assert.deepStrictEqual([again.status, again.json.job.id], [200, first.json.job.id], again.text);
+        // The object first, still queued: the text it looks like is another request, and so is a second argument naming its hash.
+        const object = t.request({ args: { audio_b64: lookalike } });
+        const made = await t.call('POST', '/api/v1/jobs', { body: object, ...ask, key: 'typed:object' });
+        assert.strictEqual(made.status, 201, made.text);
+        const byText = await t.call('POST', '/api/v1/jobs', { body: { ...object, args: { audio_b64: sound } }, ...ask, key: 'typed:object' });
+        assert.deepStrictEqual([byText.status, byText.json.code], [409, 'run.idempotency.conflict'], byText.text);
+        await store.settle(t.db, made.json.job.id, { state: 'expired', at: Date.now() });
+        assert.deepStrictEqual((await storedJob(made.json.job.id)).args, { audio_b64: lookalike }, 'a caller\'s object is the caller\'s, kept as sent');
+        const byTextEnded = await t.call('POST', '/api/v1/jobs', { body: { ...object, args: { audio_b64: sound } }, ...ask, key: 'typed:object' });
+        assert.deepStrictEqual([byTextEnded.status, byTextEnded.json.code], [409, 'run.idempotency.conflict'], byTextEnded.text);
+        const same = await t.call('POST', '/api/v1/jobs', { body: object, ...ask, key: 'typed:object' });
+        assert.deepStrictEqual([same.status, same.json.job.id], [200, made.json.job.id], same.text);
+    });
+
+    await check('a job ended while a frame Run sent may be on a worker keeps its long args until released (review 2)', async () => {
+        const store = require('../server/jobs/store');
+        const sound = 'UklGR' + 'y'.repeat(5000), ask = { ...cap(['run.job.submit'], projectA, 'svc:builder') };
+        for (const [end, move] of Object.entries({
+            cancel: (id) => store.cancel(t.db, id, projectA, Date.now()),
+            settle: (id) => store.settle(t.db, id, { state: 'failed', errorCode: 'run.job.worker_failed', at: Date.now() }),
+        })) {
+            const body = t.request({ args: { audio_b64: sound, lang: 'en' } });
+            const made = await t.call('POST', '/api/v1/jobs', { body, ...ask, key: `held:${end}` });
+            assert.strictEqual(made.status, 201, made.text);
+            const id = made.json.job.id;
+            assert.ok(await store.markSending(t.db, id, 'bot'), 'the fence takes a queued job');
+            await move(id);
+            const kept = await storedJob(id);
+            assert.deepStrictEqual(kept.args, body.args, `${end}: no worker has answered for the frame, so the text stays`);
+            assert.strictEqual(kept.args_held, true);
+            assert.strictEqual(kept.args_ended, undefined);
+            assert.deepStrictEqual((await store.held(t.db, Date.now(), 500)).map((r) => r.id).filter((x) => x === id), [id]);
+            const again = await t.call('POST', '/api/v1/jobs', { body, ...ask, key: `held:${end}` });
+            assert.deepStrictEqual([again.status, again.json.job.id], [200, id], again.text);
+            assert.ok(await store.releaseArgs(t.db, id));
+            const gone = await storedJob(id);
+            assert.deepStrictEqual(gone.args, { lang: 'en' });
+            assert.deepStrictEqual(gone.args_ended, { audio_b64: { sha256: sha256(sound), bytes: Buffer.byteLength(sound) } });
+            assert.strictEqual(gone.args_held, undefined);
+            assert.strictEqual(await store.releaseArgs(t.db, id), null, 'released once');
+            const after = await t.call('POST', '/api/v1/jobs', { body, ...ask, key: `held:${end}` });
+            assert.deepStrictEqual([after.status, after.json.job.id], [200, id], after.text);
+        }
+        // The fence refuses a job that already left queued: such a frame is never sent.
+        const gone = await t.call('POST', '/api/v1/jobs', { body: t.request(), ...ask, key: 'held:late' });
+        await store.cancel(t.db, gone.json.job.id, projectA, Date.now());
+        assert.strictEqual(await store.markSending(t.db, gone.json.job.id, 'bot'), null);
     });
 
     await check('the idempotency key is scoped per project: another project may reuse it', async () => {
