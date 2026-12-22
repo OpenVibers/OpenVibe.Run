@@ -8,6 +8,8 @@
  *   node test/contributor-choices.test.js
  */
 const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
 const { ids } = require('openvibe-contracts');
 const { boot, check, done } = require('./helpers/app');
 const { createContributorChoices, normalize } = require('../server/contributor-choices');
@@ -121,6 +123,41 @@ const { createContributorChoices, normalize } = require('../server/contributor-c
                 }
                 const after = (await t.call('GET', '/api/v1/me/contributor', as(ada))).json;
                 assert.deepStrictEqual(after, before, 'a refused document writes nothing');
+            });
+
+            await check('returned envelopes round-trip; closed defaults reset and a disabled group may be unnamed', async () => {
+                const carol = ids.newId('user');
+                const closed = (await t.call('GET', '/api/v1/me/contributor', as(carol))).json;
+                assert.deepStrictEqual([closed.enabled, closed.audience, closed.group], [false, 'group', null]);
+                // Sending the GET envelope back unchanged ignores its read-only fields and resets to closed defaults.
+                const reset = await t.call('PUT', '/api/v1/me/contributor', { ...as(carol), body: closed });
+                assert.strictEqual(reset.status, 200, reset.text);
+                const resetBody = noExplain(reset.json);
+                assert.deepStrictEqual(resetBody, { ...noExplain(closed), updated_at: resetBody.updated_at });
+                assert.ok(Number.isFinite(resetBody.updated_at) && resetBody.updated_at > 0);
+
+                // A named group is required while enabled, but disabling may leave the group unnamed and keep choices.
+                const grouped = await t.call('PUT', '/api/v1/me/contributor', { ...as(carol), body: { ...base, audience: 'group', group: 'family' } });
+                assert.strictEqual(grouped.status, 200, grouped.text);
+                const unnamed = { ...base, enabled: false, audience: 'group', group: null };
+                const disabled = await t.call('PUT', '/api/v1/me/contributor', { ...as(carol), body: unnamed });
+                assert.strictEqual(disabled.status, 200, disabled.text);
+                assert.deepStrictEqual([disabled.json.enabled, disabled.json.audience, disabled.json.group, disabled.json.machines.length],
+                    [false, 'group', null, 2]);
+                // Putting the returned saved envelope back keeps the same terms (updated_at and explain are read-only).
+                const again = await t.call('PUT', '/api/v1/me/contributor', { ...as(carol), body: disabled.json });
+                assert.strictEqual(again.status, 200, again.text);
+                assert.deepStrictEqual([again.json.enabled, again.json.machines, again.json.audience, again.json.group], [false, disabled.json.machines, 'group', null]);
+                // And the closed GET envelope resets saved terms completely.
+                const closedAgain = await t.call('PUT', '/api/v1/me/contributor', { ...as(carol), body: closed });
+                assert.strictEqual(closedAgain.status, 200, closedAgain.text);
+                assert.deepStrictEqual([closedAgain.json.enabled, closedAgain.json.machines, closedAgain.json.audience, closedAgain.json.group],
+                    [false, [], 'group', null]);
+                const doc = fs.readFileSync(path.join(__dirname, '..', 'docs', 'contributor-terms.md'), 'utf8');
+                assert.match(doc, /read-only response fields/);
+                assert.match(doc, /`updated_at`/);
+                assert.match(doc, /`explain`/);
+                assert.match(doc, /enabled.*true.*group|group.*required.*enabled/i);
             });
 
             await check('a fresh instance reads the same stored terms and invalid subjects stay closed', async () => {

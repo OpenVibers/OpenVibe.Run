@@ -27,6 +27,7 @@ const GROUP = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$/;
 const AUDIENCES = new Set(['everyone', 'followers', 'group']);
 const PRICE_PER = new Set(['hour', 'million_tokens']);
 const FIELDS = new Set(['enabled', 'machines', 'kinds', 'models', 'hours', 'concurrency', 'price', 'audience', 'group', 'verification']);
+const READ_ONLY = new Set(['updated_at', 'explain']);
 const EXPLAIN = 'Offering your machine to other people\'s work is off by default and starts only after you save '
     + 'explicit terms: host scope, kinds, models, UTC hours, concurrency, price, audience and opt-in safe '
     + 'verification. Saving these chooses terms only; it does not publish an offer, place requests or move credits.';
@@ -75,6 +76,7 @@ function int(value, label, min, max) {
 
 function normalize(body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw invalid('the body must be a JSON object');
+    body = Object.fromEntries(Object.entries(body).filter(([key]) => !READ_ONLY.has(key)));
     const extra = Object.keys(body).filter((k) => !FIELDS.has(k));
     if (extra.length) throw invalid(`unknown field${extra.length === 1 ? '' : 's'}: ${extra.join(', ')}`);
     if (typeof body.enabled !== 'boolean') throw invalid('enabled must be true or false');
@@ -115,8 +117,14 @@ function normalize(body) {
     if (!AUDIENCES.has(body.audience)) throw invalid('audience must be everyone, followers or group');
     let group = body.group == null ? null : body.group;
     if (body.audience === 'group') {
-        if (typeof group !== 'string' || !GROUP.test(group.trim())) throw invalid('audience group needs a group name');
-        group = group.trim();
+        if (group != null && typeof group !== 'string') throw invalid('audience group needs a group name');
+        if (typeof group === 'string') group = group.trim();
+        if (!group) {
+            if (body.enabled) throw invalid('enabled audience group needs a group name');
+            group = null;
+        } else if (!GROUP.test(group)) {
+            throw invalid('audience group needs a group name');
+        }
     } else if (group != null && group !== '') {
         throw invalid('group is only used when audience is group');
     } else {

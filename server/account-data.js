@@ -24,6 +24,8 @@ const TABLES = [
     { table: 'run_session_control_guests', subject: 'subject', file: 'shared-session-controls.json', order: 'created_at', columns: ['session_id', 'created_at'] },
     // Whose machines run their work (12-13): official only, or community machines too. Exported, and erased with the account.
     { table: 'run_placement_choices', subject: 'subject', file: 'machine-choice.json', columns: ['community', 'updated_at'], erase: 'delete' },
+    // Contributor terms (plan new 339): the person's explicit machine scope, hours, price, audience and verification flags.
+    { table: 'run_contributor_choices', subject: 'subject', file: 'contributor-terms.json', order: 'updated_at', columns: ['enabled', 'terms', 'updated_at'], erase: 'delete' },
     // Placement A1's learned counts: plain weights per option key and step kind, never text. Exported and erased with
     // the person.
     { table: 'placement_outcomes', subject: 'person_id', file: 'placement-outcomes.json', order: 'updated_at' },
