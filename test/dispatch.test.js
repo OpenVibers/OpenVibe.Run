@@ -320,6 +320,32 @@ async function main() {
             assert.ok(contracts.validate('run.job.failed@1', rows[0].payload).valid);
         });
 
+        await check('Bot not_ready/shutting_down refusals before start requeue the job for honest retry', async () => {
+            for (const fault of ['not_ready', 'shutting_down']) {
+                const project = PROJECT();
+                const job = await submit({}, { project });
+                await t.dispatch.poll();
+                const sent = bot.callsOf('POST', '/api/v1/jobs').length;
+                const raw = bot.jobs.get(job.id);
+                raw.state = 'failed'; raw.fault_code = fault; raw.fault_detail = 'worker busy'; raw.started_ms = null;
+                raw.exit_reason = null; raw.finished_at = Date.now(); raw.updated_at = Date.now();
+                const answer = (await t.dispatch.poll()).find((a) => a.job_id === job.id);
+                assert.strictEqual(answer.state, 'queued', fault);
+                const readNow = await read(job.id, project);
+                assert.strictEqual(readNow.json.state, 'queued', fault);
+                assert.strictEqual(readNow.json.placement, null, fault);
+                assert.strictEqual((await t.outboxRows('run.job.failed', job.id)).length, 0, fault);
+                bot.jobs.delete(job.id);
+                await t.dispatch.poll();
+                assert.ok(bot.callsOf('POST', '/api/v1/jobs').length > sent, fault + ': resent');
+                const row = await t.db.maybe('SELECT state, node_id FROM run_jobs WHERE id = $1', [job.id]);
+                assert.strictEqual(row.state, 'placed', fault);
+                assert.strictEqual(row.node_id, DEVICE, fault);
+                bot.exit(job.id, { reason: 'exited', code: 0, wallMs: 10 });
+                await t.dispatch.poll();
+            }
+        });
+
         await check('the job\'s stdout reaches the SSE stream in order, with monotonic seq', async () => {
             const project = PROJECT();
             const job = await submit({}, { project });

@@ -242,6 +242,17 @@ async function cancel(db, id, projectId, at) {
  * metered wall clock. Run keeps its own job record otherwise untouched; the first placement stamps
  * placed_at, which run.job-read-result@1 requires from `placed` on. → the row, or null.
  */
+async function requeue(db, id, at) {
+    return db.maybe(
+        `UPDATE run_jobs SET state = 'queued', node_id = NULL, provider = NULL, region = NULL,
+                started_ms = NULL, finished_ms = NULL, exit_reason = NULL, exit_code = NULL, result = NULL,
+                wall_ms = 0, usage_read = 0, error_code = NULL, error_detail = NULL,
+                placement_line = NULL, placement_option_key = NULL, placement_step_kind = NULL, placement_explain = NULL,
+                job = job - 'placed_at', updated_at = $2
+         WHERE id = $1 AND state IN ('placed', 'running') RETURNING *`,
+        [id, at]);
+}
+
 async function mirror(db, id, bot = {}, at) {
     const placed = bot.node_id ? at : null;
     // Bot's answer moves the row only into a state the row can back: an end state never changes (the answer
@@ -355,7 +366,7 @@ function readResult(row) {
 
 module.exports = {
     // The store surface the API and the dispatcher bridge (plan T14 step 6) use.
-    put, mint, get, getMany, getOwn, list, adminList, cancel, mirror, settle, toJob, readResult, frameOf,
+    put, mint, get, getMany, getOwn, list, adminList, cancel, requeue, mirror, settle, toJob, readResult, frameOf,
     // The poller's reads (waiting → placed → active → ended).
     waiting, active, dueTtl,
 };

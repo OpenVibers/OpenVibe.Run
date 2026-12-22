@@ -79,7 +79,7 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
     const disabled = { enabled: false, state: absent, cancel: absent };
     const workerOf = (row) => (external(row) ? provider || disabled : bot);
     const nameOf = (row) => (external(row) ? 'the browser provider' : 'Bot');
-    const stat = { ticks: 0, swept: 0, placed: 0, sent: 0, mirrored: 0, cancels_sent: 0, failed: 0, expired: 0, errors: 0, metered: 0, clamped: 0, last_tick_at: null, last_error: null };
+    const stat = { ticks: 0, swept: 0, placed: 0, sent: 0, mirrored: 0, requeued: 0, cancels_sent: 0, failed: 0, expired: 0, errors: 0, metered: 0, clamped: 0, last_tick_at: null, last_error: null };
     let timer = null;
     let busy = false;
     let inflight = null;   // the tick in progress, so a caller can wait for it instead of skipping
@@ -386,6 +386,16 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         // A state Bot reports behind the one Run holds is not a change (Bot's row is behind, e.g. Run placed
         // the job before the device acked it): the meter is mirrored, the state is not.
         const moved = RANK[b.state] > RANK[row.state] ? b.state : null;
+
+        if (moved === 'failed' && !b.started_ms && b.exit_reason !== 'cancelled' && !cancelling(row)
+            && (b.fault_code === 'not_ready' || b.fault_code === 'shutting_down')) {
+            const back = await db.tx((t) => store.requeue(t, row.id, at));
+            if (back) {
+                stat.requeued++;
+                stream.state(row.id, 'queued', at);
+                return note(row.id, 'queued', { requeued: true, fault: b.fault_code });
+            }
+        }
 
         if (moved && END_STATES.has(moved)) {
             // The last output is streamed before the job's end: `end` closes the ring, so anything after it
