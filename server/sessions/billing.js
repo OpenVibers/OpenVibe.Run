@@ -7,40 +7,61 @@
  * charged here, and the free allowance, cheaper offers and ranking are other decisions, not this one.
  *
  * Off unless RUN_DESKTOP_BILLING=1. On without RUN_BILLING_URL or OV_OAUTH_CLIENT_SECRET, no desktop starts on
- * OpenVibe's machines (it waits placing): nothing runs unpaid because a setting is missing.
+ * OpenVibe's machines (it waits placing): nothing runs unpaid because a setting is missing. The switch governs new
+ * holds only: a hold already taken is kept alive, settled or released with the switch off too.
  *
- *   createDesktopBilling({ config, db, fetchImpl, now, log }) → { on, enabled, note, charged(row, host), hold(row),
- *       renew(row), settle(row), settleDue() }
+ *   createDesktopBilling({ config, db, fetchImpl, now, log }) → { on, enabled, reachable, note, charged(row, host),
+ *       hold(row), keepDue(lapse), settle(row), settleDue() }
  *
+ * CONSENT. The person approves the most an hour they pay when they ask for the desktop (POST /sessions
+ * ?approved_hour_nano=, their own token; kept in billing_max_hour_nano). Without it no desktop is placed on a machine
+ * that charges; a price above it ends the session with the new price and nothing held.
  * PRICE. Billing's computer.hour for the person (GET /internal/credits/prices/<usr_…>: the lower of today's and the one
- * in force on their lock day), integer nano-USD an hour, kept with the session. A price of 0 is free: no hold.
- * HOLD. ceil(ttl_s × hour / 3600), the most the session can run; personal, service run, key run-desktop:<session>.
- * Billing's 402 ends the session with a plain reason. billing.not_enabled (paying is not open to this person yet): no
- * hold, free, as Pricing says today. Anything else: the session waits placing and asks again on the next tick.
- * RENEW. A hold lives for Billing's lease: while the desk runs, an extension of 0 keeps it when under 30 s remain.
+ * in force on their lock day), integer nano-USD an hour. A price of 0 is free: no hold.
+ * QUOTE, then HOLD. The price and the hold, ceil(ttl_s × hour / 3600), are written down (billing_state quoted) before
+ * Billing is asked, and every ask sends that same request (key run-desktop:<session>, the same fingerprint): a reply
+ * lost on the way, or a local write that failed after Billing answered, is asked again and Billing replays the one hold.
+ * Only a receipt that is billing.credit-hold-create-result@1 and holds exactly the quoted amount lets the desk be
+ * leased. Billing's 402 ends the session with a plain reason; billing.not_enabled (paying is not open to this person
+ * yet): free, as Pricing says today; anything else: the session waits placing.
+ * KEEP. A hold lives for Billing's lease. Its own lane (keepDue, apart from placement) extends every open session's hold
+ * by 0 when under a minute remains. A hold Billing has closed, or one that cannot be extended with under 15 s left,
+ * stops a starting or running desk (lapse) before it runs unpaid. A desk that fell back to a machine that does not
+ * charge gives its hold back at once.
  * SETTLE. The metered desk time (the same seconds as its usage readings) in milliseconds at the held price,
- * ceil(ms × hour / 3 600 000), never more than the hold. Sent the way OpenVibe.AI sends gpu-second@1: usage.input_tokens
- * carries the milliseconds, the per-request part the last nano. A session that never started on OpenVibe's machines is
- * released. A settle Billing cannot take now is tried again each tick (replay-safe key run-desktop-settle:<session>);
- * a hold Billing has already closed (409) is marked done with nothing charged.
+ * ceil(ms × hour / 3 600 000), never more than the hold, sent the way OpenVibe.AI sends gpu-second@1. What is kept is
+ * Billing's receipt (billing.credit-hold-settle-result@1): its charge, its shortfall, its journal id. A receipt that is
+ * not one, or charges more than was asked, and a hold Billing had already closed, are kept as unresolved with Billing's
+ * answer; never as "nothing charged". A session that never ran on OpenVibe's machines is released.
+ * RETRY. A settle or release Billing cannot take now waits its turn (billing_retry_at, doubling from 5 s to 15 min):
+ * one that keeps failing goes behind the newer ones instead of blocking them.
  */
 const crypto = require('crypto');
+const contracts = require('openvibe-contracts');
 const { createServiceTokenClient } = require('openvibe-sdk/auth');
 const store = require('./store');
 
 const CAPABILITIES = ['billing.credit.hold.create', 'billing.credit.hold.extend', 'billing.credit.hold.settle', 'billing.credit.hold.release'];
 const RATE_VERSION = 'computer-second@1';
 const ITEM = 'computer.hour';
-const RENEW_MS = 30_000;
+const RENEW_MS = 60_000;
+const GUARD_MS = 15_000;
 const HOUR_MS = 3_600_000n;
 const DUE_PER_TICK = 20;
+const RETRY_MIN_MS = 5_000;
+const RETRY_MAX_MS = 15 * 60_000;
+const HOLD_ID = /^hld_[0-9A-HJKMNP-TV-Z]{26}$/;
+const NANO = /^[0-9]{1,18}$/;
 
 const ceilDiv = (a, b) => (a + b - 1n) / b;
 const big = (v) => BigInt(String(v));
+const bare = (owner) => String(owner).replace(/^user:/, '');
 /** The hold for a session's whole ttl at an hour's price. */
 const holdNano = (ttlS, hour) => ceilDiv(BigInt(ttlS) * hour, 3600n);
 /** "$0.10": an amount for people, rounded up to the cent. */
 const usd = (nano) => `$${(Number(ceilDiv(nano, 10_000_000n)) / 100).toFixed(2)}`;
+/** A price a person may approve: integer nano-USD an hour. */
+const validHour = (v) => typeof v === 'string' && NANO.test(v);
 
 /** billing.credit-hold-settle-request@1 for `ms` of desk time at `hour`, never above `cap`. */
 function settleBody(sessionId, ms, hour, cap) {
@@ -61,14 +82,24 @@ function settleBody(sessionId, ms, hour, cap) {
     };
 }
 
+/** billing.credit-hold-create-request@1 for the quote written down on the row: the same request every time it is sent. */
+function holdBody(row) {
+    const subject = bare(row.owner);
+    const hour = big(row.billing_hour_nano);
+    const max = big(row.billing_hold_nano);
+    const fingerprint = crypto.createHash('sha256').update([row.id, subject, hour, max, RATE_VERSION].join(':')).digest('hex');
+    return { idempotency_key: `run-desktop:${row.id}`, subject: { type: 'user', id: subject }, max_nano_usd: String(max), rate_version: RATE_VERSION, request_fingerprint: fingerprint, service: 'run' };
+}
+
 function createDesktopBilling({ config, db, fetchImpl = globalThis.fetch, now = () => Date.now(), log = console }) {
     const { url, audience, timeoutMs, desktops: on } = config.billing;
     const { clientId, clientSecret } = config.oauth;
-    const enabled = Boolean(on && url && clientSecret);
+    const reachable = Boolean(url && clientSecret);
+    const enabled = Boolean(on && reachable);
     const note = enabled ? `desktops on OpenVibe's machines are held and settled at Billing (${url})`
-        : !on ? 'desktop billing is off (RUN_DESKTOP_BILLING)'
+        : !on ? `desktop billing is off (RUN_DESKTOP_BILLING)${reachable ? '; holds already taken are still kept and settled' : ''}`
             : 'desktop billing is on, but RUN_BILLING_URL or OV_OAUTH_CLIENT_SECRET is unset: no desktop starts on OpenVibe\'s machines';
-    const tokens = enabled ? createServiceTokenClient({ tokenUrl: `${config.network.internalUrl}/oauth/token`, clientId, clientSecret, audience, scope: { [audience]: CAPABILITIES }, fetch: fetchImpl, now }) : null;
+    const tokens = reachable ? createServiceTokenClient({ tokenUrl: `${config.network.internalUrl}/oauth/token`, clientId, clientSecret, audience, scope: { [audience]: CAPABILITIES }, fetch: fetchImpl, now }) : null;
     let lastWarning = null;
     const warn = (m) => { if (m !== lastWarning) log.warn(`[Run] desktop billing: ${m}`); lastWarning = m; };
 
@@ -77,89 +108,187 @@ function createDesktopBilling({ config, db, fetchImpl = globalThis.fetch, now = 
         try {
             res = await fetchImpl(`${url}${path}`, { method, headers: { ...(await tokens.authHeaders({ audience })), Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
                 ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(timeoutMs) });
-        } catch (e) { const err = new Error('Billing could not be reached'); err.status = 503; err.code = 'billing.unreachable'; throw err; }
+        } catch { const err = new Error('Billing could not be reached'); err.status = 503; err.code = 'billing.unreachable'; throw err; }
         const data = await res.json().catch(() => null);
         if (res.status === 401) tokens.invalidate({ audience });
-        if (!res.ok) { const err = new Error(`Billing answered ${res.status}`); err.status = res.status; err.code = (data && data.code) || 'billing.error'; throw err; }
-        return data || {};
+        if (!res.ok) { const err = new Error(`Billing answered ${res.status}`); err.status = res.status; err.code = (data && typeof data.code === 'string' ? data.code.slice(0, 80) : 'billing.error'); throw err; }
+        return data;
     }
-    const mark = (id, fields) => {
+    /** Move a row's money on from one billing state to the next; false when another pass already moved it. */
+    async function advance(id, from, fields, extra = '') {
         const cols = Object.keys(fields);
-        return db.exec(`UPDATE run_sessions SET ${cols.map((c, i) => `${c} = $${i + 2}`).join(', ')} WHERE id = $1`, [id, ...cols.map((c) => fields[c])]);
-    };
-    const leaseOf = (h) => { const t = Date.parse(h && h.lease_expires_at); return Number.isFinite(t) ? t : now(); };
+        const args = [id, ...cols.map((c) => fields[c])];
+        let cond;
+        if (from === null) cond = 'billing_state IS NULL';
+        else { args.push(Array.isArray(from) ? from : [from]); cond = `billing_state = ANY($${args.length}::text[])`; }
+        return Boolean(await db.maybe(`UPDATE run_sessions SET ${cols.map((c, i) => `${c} = $${i + 2}`).join(', ')} WHERE id = $1 AND ${cond}${extra} RETURNING id`, args));
+    }
+    const receipt = (doc) => JSON.stringify(doc == null ? null : doc);
+    const leaseOf = (h) => { const t = Date.parse(h && h.lease_expires_at); return Number.isFinite(t) ? t : null; };
     const holdPath = (row, op) => `/internal/credits/holds/${encodeURIComponent(row.billing_hold_id)}/${op}`;
+    const terminal = (e) => e.status === 404 || e.status === 409;
+    async function retryLater(row, code) {
+        const wait = Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** Math.min(20, Number(row.billing_attempts || 0)));
+        await advance(row.id, ['quoted', 'held'], { billing_retry_at: now() + wait, billing_attempts: Number(row.billing_attempts || 0) + 1 });
+        warn(`session ${row.id}: Billing did not take it (${code}); tried again in ${Math.round(wait / 1000)} s`);
+    }
+    async function unresolved(row, why) {
+        await advance(row.id, ['quoted', 'held'], { billing_state: 'unresolved', billing_settled_at: now(), billing_receipt: receipt(why) });
+        log.warn(`[Run] desktop billing: session ${row.id} is unresolved at Billing (${why.code || why.reason}); kept for a person to look at`);
+    }
 
-    /** Before a desk on OpenVibe's machines is leased → { ok } | { wait } (ask again next tick) | { end: reason }. */
-    async function hold(row) {
-        if (row.billing_hold_id) return { ok: true };
-        if (!enabled) { warn(note); return { wait: true }; }
-        const subject = String(row.owner).replace(/^user:/, '');
-        let max = null;
-        try {
-            const book = await call('GET', `/internal/credits/prices/${encodeURIComponent(subject)}`);
-            const price = (book.prices || []).find((p) => p && p.item === ITEM && p.kind === 'unit_price_nano' && p.unit === 'hour');
-            if (!price || !/^[0-9]{1,18}$/.test(String(price.value))) { warn(`Billing's price book has no ${ITEM}`); return { wait: true }; }
-            const hour = big(price.value);
-            if (hour === 0n) return { ok: true };
-            max = holdNano(row.ttl_s, hour);
-            const fingerprint = crypto.createHash('sha256').update([row.id, subject, hour, max, RATE_VERSION].join(':')).digest('hex');
-            const h = await call('POST', '/internal/credits/holds', { idempotency_key: `run-desktop:${row.id}`, subject: { type: 'user', id: subject },
-                max_nano_usd: String(max), rate_version: RATE_VERSION, request_fingerprint: fingerprint, service: 'run' });
-            if (!h.hold_id) { warn('Billing answered a hold without an id'); return { wait: true }; }
-            await mark(row.id, { billing_hold_id: String(h.hold_id), billing_hour_nano: String(hour), billing_hold_nano: String(max), billing_lease_until: leaseOf(h) });
-            return { ok: true };
-        } catch (e) {
-            if (e.code === 'billing.not_enabled') return { ok: true };
-            if (e.status === 402) return { end: max == null ? 'Not enough Vibes for a desktop on OpenVibe\'s machines.' : `Not enough Vibes for a desktop on OpenVibe's machines: it holds up to ${usd(max)} for ${Math.ceil(row.ttl_s / 60)} minutes, and you pay only the minutes used.` };
+    /**
+     * Ask Billing for the hold the row's quote describes. → { held } | { refused } | { free } | { mismatch, recorded }
+     * | { failed: code }. A receipt that is not a full hold for the quote never lets the desk be leased; if it names a
+     * hold, that hold is written down so it is given back.
+     */
+    async function createHold(row) {
+        let h;
+        try { h = await call('POST', '/internal/credits/holds', holdBody(row)); }
+        catch (e) {
+            if (e.status === 402) { await advance(row.id, 'quoted', { billing_state: 'refused', billing_settled_at: now(), billing_charged_nano: '0', billing_receipt: receipt({ code: e.code }) }); return { refused: true }; }
+            if (e.code === 'billing.not_enabled') { await advance(row.id, 'quoted', { billing_state: 'free', billing_settled_at: now(), billing_charged_nano: '0', billing_receipt: receipt({ code: e.code }) }); return { free: true }; }
             warn(`the hold was not taken (${e.code}); the desktop waits`);
+            return { failed: e.code };
+        }
+        const until = leaseOf(h);
+        if (!contracts.validate('billing.credit-hold-create-result@1', h).valid || h.held_nano_usd !== String(row.billing_hold_nano) || until == null) {
+            const recorded = Boolean(h && typeof h.hold_id === 'string' && HOLD_ID.test(h.hold_id))
+                && await advance(row.id, 'quoted', { billing_state: 'held', billing_hold_id: h.hold_id, billing_lease_until: 0, billing_receipt: receipt(h) });
+            warn(`session ${row.id}: Billing's hold did not match the quote; the desktop does not start`);
+            return { mismatch: true, recorded, answer: h };
+        }
+        await advance(row.id, 'quoted', { billing_state: 'held', billing_hold_id: h.hold_id, billing_lease_until: until, billing_receipt: receipt(h) });
+        return { held: true };
+    }
+
+    /** Extend a hold's lease by 0. → { ok } | { terminal } | { failed }. */
+    async function extend(row) {
+        try {
+            const until = leaseOf(await call('POST', holdPath(row, 'extend'), { add_nano_usd: '0' }));
+            if (until == null) return { failed: 'billing.lease_missing' };
+            await db.maybe("UPDATE run_sessions SET billing_lease_until = $2 WHERE id = $1 AND billing_state = 'held' AND billing_hold_id = $3 RETURNING id", [row.id, until, row.billing_hold_id]);
+            return { ok: true };
+        } catch (e) { return terminal(e) ? { terminal: true, code: e.code } : { failed: e.code || 'billing.error' }; }
+    }
+
+    /** Give a hold back. → 0n, or null when it will be tried again. */
+    async function release(row) {
+        let answer;
+        try { answer = await call('POST', holdPath(row, 'release'), {}); }
+        catch (e) {
+            if (!terminal(e)) { await retryLater(row, e.code); return null; }
+            answer = { code: e.code };   // Billing has already closed it: nothing of it is charged
+        }
+        await advance(row.id, 'held', { billing_state: 'released', billing_settled_at: now(), billing_charged_nano: '0', billing_receipt: receipt(answer) });
+        return 0n;
+    }
+
+    /** Before a desk on OpenVibe's machines is leased → { ok } | { wait } | { skip } (not approved) | { end: reason }. */
+    async function hold(row) {
+        if (!enabled) { warn(note); return { wait: true }; }
+        let cur = await store.get(db, row.id);
+        if (!cur || cur.state !== 'placing') return { wait: true };
+        if (cur.billing_state === 'free') return { ok: true };
+        if (cur.billing_state === 'held') {
+            if (Number(cur.billing_lease_until || 0) - now() > RENEW_MS) return { ok: true };
+            const k = await extend(cur);
+            if (k.ok) return { ok: true };
+            if (k.terminal) return { end: 'Its Billing hold closed before the desktop started; nothing was charged.' };
             return { wait: true };
         }
-    }
-
-    /** While the desk runs: keep the hold's lease alive. */
-    async function renew(row) {
-        if (!enabled || !row.billing_hold_id || Number(row.billing_lease_until || 0) - now() > RENEW_MS) return;
-        try { await mark(row.id, { billing_lease_until: leaseOf(await call('POST', holdPath(row, 'extend'), { add_nano_usd: '0' })) }); }
-        catch (e) { warn(`a hold was not renewed (${e.code})`); }
-    }
-
-    /** After the session ended: charge the metered minutes, or give the hold back. → the nano-USD asked, or null. */
-    async function settle(row) {
-        if (!row || !row.billing_hold_id || row.billing_settled_at != null || row.state !== 'ended' || !enabled) return null;
-        const ran = row.started_at != null && row.trust === 'first-party';
-        try {
-            if (!ran) {
-                await call('POST', holdPath(row, 'release'), {});
-                await mark(row.id, { billing_settled_at: now(), billing_charged_nano: '0' });
-                return 0n;
-            }
-            const ms = Math.round(store.deskSeconds(row, row.ended_at) * 1000);
-            const { charge, body } = settleBody(row.id, ms, big(row.billing_hour_nano), big(row.billing_hold_nano));
-            await call('POST', holdPath(row, 'settle'), body);
-            await mark(row.id, { billing_settled_at: now(), billing_charged_nano: String(charge) });
-            return charge;
-        } catch (e) {
-            if (e.status === 409 && e.code === 'billing.hold_terminal') {
-                warn(`session ${row.id}: its hold had already closed, nothing was charged`);
-                await mark(row.id, { billing_settled_at: now() });
-                return null;
-            }
-            warn(`a settle will be tried again (${e.code})`);
-            return null;
+        if (cur.billing_state == null) {
+            if (cur.billing_max_hour_nano == null) return { skip: true };
+            const approved = big(cur.billing_max_hour_nano);
+            let book;
+            try { book = await call('GET', `/internal/credits/prices/${encodeURIComponent(bare(cur.owner))}`); }
+            catch (e) { if (e.code === 'billing.not_enabled') return { ok: true }; warn(`the price was not read (${e.code}); the desktop waits`); return { wait: true }; }
+            const price = ((book && Array.isArray(book.prices)) ? book.prices : []).find((p) => p && p.item === ITEM && p.kind === 'unit_price_nano' && p.unit === 'hour');
+            if (!price || !NANO.test(String(price.value))) { warn(`Billing's price book has no ${ITEM}`); return { wait: true }; }
+            const hour = big(price.value);
+            if (hour === 0n) return { ok: true };
+            if (hour > approved) return { end: `A desktop on OpenVibe's machines now costs ${usd(hour)} an hour, more than the ${usd(approved)} you approved. Nothing was held or charged; approve the new price to start one.` };
+            const max = holdNano(cur.ttl_s, hour);
+            if (!await advance(cur.id, null, { billing_state: 'quoted', billing_hour_nano: String(hour), billing_hold_nano: String(max) }, " AND state = 'placing'")) return { wait: true };
+            cur = await store.get(db, cur.id);
         }
+        if (cur.billing_state !== 'quoted') return { wait: true };
+        const r = await createHold(cur);
+        if (r.held || r.free) return { ok: true };
+        if (r.refused) return { end: `Not enough Vibes for a desktop on OpenVibe's machines: it holds up to ${usd(big(cur.billing_hold_nano))} for ${Math.ceil(cur.ttl_s / 60)} minutes, and you pay only the minutes used.` };
+        if (r.mismatch) return { end: 'Billing did not hold the amount quoted for this desktop, so it did not start; anything held is given back.' };
+        return { wait: true };
     }
 
-    /** Settles Billing could not take before: a bounded page each tick. */
-    async function settleDue() {
-        if (!enabled) return 0;
-        const rows = await db.many(`SELECT id FROM run_sessions WHERE state = 'ended' AND billing_hold_id IS NOT NULL AND billing_settled_at IS NULL
-            ORDER BY ended_at, id LIMIT ${DUE_PER_TICK}`);
-        for (const { id } of rows) await settle(await store.get(db, id));
+    /**
+     * Its own lane: keep every open session's hold alive, give back the hold of a desk that runs on a machine that does
+     * not charge, and stop (lapse(row, reason)) a starting or running desk whose hold is gone or about to go.
+     */
+    async function keepDue(lapse) {
+        if (!reachable) return 0;
+        const rows = await db.many(`SELECT id FROM run_sessions WHERE billing_state = 'held' AND state <> 'ended'
+            AND (billing_lease_until <= $1 OR (state = 'running' AND trust IS DISTINCT FROM 'first-party'))
+            ORDER BY billing_lease_until, id LIMIT ${DUE_PER_TICK}`, [now() + RENEW_MS]);
+        for (const { id } of rows) {
+            try {
+                const row = await store.get(db, id);
+                if (!row || row.state === 'ended' || row.billing_state !== 'held') continue;
+                if (row.state === 'running' && row.trust !== 'first-party') { await release(row); continue; }
+                const k = await extend(row);
+                if (k.ok) continue;
+                const left = Number(row.billing_lease_until || 0) - now();
+                warn(`session ${id}: its hold was not extended (${k.code})`);
+                if (row.state !== 'placing' && (k.terminal || left <= GUARD_MS)) {
+                    await lapse(row, 'Its Billing hold could not be kept, so the desktop stopped before running unpaid. You pay only the minutes it ran.');
+                }
+            } catch (e) { warn(`session ${id}: ${e.code || e.message}`); }
+        }
         return rows.length;
     }
 
-    return { on: Boolean(on), enabled, note, charged: (row, host) => Boolean(on) && row.kind === 'desktop' && host.trust === 'first-party', hold, renew, settle, settleDue };
+    /** After the session ended: settle the metered minutes, or give the hold back. → Billing's charge, or null. */
+    async function settle(row) {
+        if (!reachable || !row || row.state !== 'ended' || !['quoted', 'held'].includes(row.billing_state)) return null;
+        let cur = row;
+        if (cur.billing_state === 'quoted') {
+            // Billing may hold this quote already (its reply was lost): ask once more with the same request, then give it back.
+            const r = await createHold(cur);
+            if (r.refused || r.free) return 0n;
+            if (r.mismatch && !r.recorded) { await unresolved(cur, { reason: 'billing.hold_mismatch', answer: r.answer }); return null; }
+            if (r.failed) { await retryLater(cur, r.failed); return null; }
+            cur = await store.get(db, cur.id);
+            if (!cur || cur.billing_state !== 'held') return null;
+        }
+        const ran = cur.started_at != null && cur.trust === 'first-party';
+        if (!ran) return release(cur);
+        const ms = Math.round(store.deskSeconds(cur, cur.ended_at) * 1000);
+        const { charge, body } = settleBody(cur.id, ms, big(cur.billing_hour_nano), big(cur.billing_hold_nano));
+        let answer;
+        try { answer = await call('POST', holdPath(cur, 'settle'), body); }
+        catch (e) {
+            if (terminal(e)) { await unresolved(cur, { code: e.code, asked_nano_usd: String(charge), ms }); return null; }
+            await retryLater(cur, e.code);
+            return null;
+        }
+        const valid = contracts.validate('billing.credit-hold-settle-result@1', answer).valid;
+        if (!valid || big(answer.charge_nano_usd) > charge) { await unresolved(cur, { reason: 'billing.receipt_invalid', asked_nano_usd: String(charge), ms, answer }); return null; }
+        await advance(cur.id, 'held', { billing_state: 'settled', billing_settled_at: now(), billing_charged_nano: answer.charge_nano_usd,
+            billing_shortfall_nano: answer.shortfall_nano_usd || '0', billing_receipt: receipt(answer) });
+        return big(answer.charge_nano_usd);
+    }
+
+    /** Its own lane: the settles and releases whose turn it is, newest failures behind fresh ones. */
+    async function settleDue() {
+        if (!reachable) return 0;
+        const rows = await db.many(`SELECT id FROM run_sessions WHERE state = 'ended' AND billing_state IN ('quoted', 'held') AND billing_retry_at <= $1
+            ORDER BY billing_retry_at, ended_at, id LIMIT ${DUE_PER_TICK}`, [now()]);
+        for (const { id } of rows) {
+            try { await settle(await store.get(db, id)); } catch (e) { warn(`session ${id}: the settle will be tried again (${e.code || e.message})`); }
+        }
+        return rows.length;
+    }
+
+    return { on: Boolean(on), enabled, reachable, note, charged: (row, host) => Boolean(on) && row.kind === 'desktop' && host.trust === 'first-party', hold, keepDue, settle, settleDue };
 }
 
-module.exports = { createDesktopBilling, settleBody, holdNano, RATE_VERSION, CAPABILITIES };
+module.exports = { createDesktopBilling, settleBody, holdBody, holdNano, validHour, RATE_VERSION, CAPABILITIES };

@@ -4,7 +4,9 @@
  * Run sessions' API (contracts 0.223.0, the Desks plan's D6), under /api/v1 behind api/auth.js:
  *
  *   POST /api/v1/sessions                    run.session.create   run.session-create-request@1 → 201 run.session@1 (200 for
- *                                                                 an idempotent repeat)
+ *                                                                 an idempotent repeat); ?approved_hour_nano= the most an
+ *                                                                 hour a desktop on OpenVibe's machines may cost (the
+ *                                                                 person's own token only, server/sessions/billing.js)
  *   GET  /api/v1/sessions                    run.session.read     ?state=running|ended|all&limit=&cursor= → run.session-list-result@1
  *   GET  /api/v1/sessions/:id                run.session.read     → run.session@1
  *   POST /api/v1/sessions/:id/commands       run.session.control  run.session-control-request@1 → run.session-control-result@1
@@ -80,7 +82,12 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
     r.post('/sessions', wrap(async (req, res) => {
         const w = who(req, res, 'run.session.create');
         if (!w) return;
-        const { row, created } = await sessions.create(w.owner, w.via, req.body && typeof req.body === 'object' ? req.body : {}, { pool: req.query.pool, strategy: req.query.strategy, template: req.query.template, actor: req.query.actor });
+        // A desktop on OpenVibe's machines spends the person's own Vibes: only the person approves its price, with
+        // their own token. A service acting for them (an AI among them) never says yes to spending for them.
+        const approvedHour = req.query.approved_hour_nano;
+        if (approvedHour !== undefined && w.actor.kind !== 'person') return problem(res, req, 403, 'run.session.consent_person_only', 'only the person approves what a desktop costs them, with their own sign-in');
+        if (approvedHour !== undefined && typeof approvedHour !== 'string') return problem(res, req, 422, 'run.session.invalid', 'approved_hour_nano is one whole number of nano-USD an hour');
+        const { row, created } = await sessions.create(w.owner, w.via, req.body && typeof req.body === 'object' ? req.body : {}, { pool: req.query.pool, strategy: req.query.strategy, template: req.query.template, actor: req.query.actor, approvedHour });
         res.status(created ? 201 : 200).json(sessions.present(row));
     }));
     r.get('/actor-profiles/:actor/sites', wrap(async (req, res) => {

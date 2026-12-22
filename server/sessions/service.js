@@ -65,6 +65,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     let running = null;
     let expiring = null;
     let renewing = null;
+    let charging = null;
     let stopping = false;
     let sweep = null;  // the cutoff and last key only; never retain a session row across ticks
     let again = null;
@@ -133,7 +134,11 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const kind = body.kind === 'desktop' ? 'desktop' : 'browser';
         if (kind === 'desktop' && template !== 'browser') throw new SessionError(422, 'run.session.template', 'a desktop keeps no browser profile: leave out the template and the Actor');
         if (kind === 'desktop' && taskOrigins !== null) throw new SessionError(422, 'run.session.invalid', 'a desktop cannot hold a browser origin list');
-        const digest = store.digestOf({ ...body, compute_pool: pool, compute_strategy: strategy, template, actor_id: actorId });
+        // The most an hour the person approved for a desktop on OpenVibe's machines (server/sessions/billing.js); without
+        // it no desktop is placed on a machine that charges.
+        const approvedHour = compute.approvedHour == null ? null : String(compute.approvedHour);
+        if (approvedHour !== null && (kind !== 'desktop' || !require('./billing').validHour(approvedHour))) throw new SessionError(422, 'run.session.invalid', 'approved_hour_nano is the most an hour you pay for a desktop, in whole nano-USD');
+        const digest = store.digestOf({ ...body, compute_pool: pool, compute_strategy: strategy, template, actor_id: actorId, ...(approvedHour !== null ? { approved_hour_nano: approvedHour } : {}) });
         if (body.idempotency_key) {
             const earlier = await db.maybe('SELECT * FROM run_sessions WHERE owner = $1 AND idempotency_key = $2 AND created_at > $3', [owner, body.idempotency_key, now() - 86_400_000]);
             if (earlier) {
@@ -148,7 +153,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             id, owner, via: via || null, kind, state: 'placing',
             width: body.width || 1280, height: body.height || 800, ttl_s: body.ttl_s || 3600, idle_s: body.idle_s || 900,
             compute_pool: pool, compute_strategy: strategy, compute_decision: null, template, actor_id: actorId, machine_asked: body.machine || null, requirements: body.requirements || null, idempotency_key: body.idempotency_key || null,
-            request_digest: digest, reasons: [], task_id: body.task_id || null, curtain: false, task_origins: taskOrigins,
+            request_digest: digest, reasons: [], task_id: body.task_id || null, curtain: false, task_origins: taskOrigins, billing_max_hour_nano: approvedHour,
             control_lease: { thing: `run.session:${id}`, holder: { kind: 'person', subject: bare(owner) }, since_ms: at, expires_ms: at + 60_000, watchers: [], seq: 1 },
             created_at: at, updated_at: at,
         };
@@ -196,7 +201,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         // attempting cleanup: a later successful Bot reply will then clean up its own lease.
         if (release && !running && stopped?.state === 'ended' && stopped.machine && stopped.desk && desks.enabled) await releaseDesk(stopped);
         // A desktop on OpenVibe's machines: charge the minutes just metered, or give the hold back (server/sessions/billing.js).
-        if (stopped?.state === 'ended' && stopped.billing_hold_id) await money.settle(stopped).catch((e) => log.warn(`[Run] session ${row.id}: the desktop settle will be tried again (${e.code || e.message})`));
+        if (stopped?.state === 'ended' && (stopped.billing_state === 'quoted' || stopped.billing_state === 'held')) await money.settle(stopped).catch((e) => log.warn(`[Run] session ${row.id}: the desktop settle will be tried again (${e.code || e.message})`));
         return stopped;
     }
 
@@ -660,12 +665,15 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             return row;
         }
         const desk = store.deskOf(row.id);
+        let unapproved = 0;
         for (const h of list) {
-            // A desktop on OpenVibe's machines is held at the person's own price before its desk is leased.
+            // A desktop on OpenVibe's machines is held at the person's own approved price before its desk is leased;
+            // one whose price they did not approve never goes there.
             if (money.charged(row, h)) {
                 const paid = await money.hold(row);
                 if (paid.end) return finish(row, 'failed', paid.end, { release: false });
-                if (!paid.ok) return row;
+                if (paid.skip) { unapproved++; continue; }
+                if (!paid.ok) return store.get(db, row.id);
             }
             const starting = await store.update(db, row.id, { state: 'starting', machine: h.machine_id, desk, trust: h.trust, offer_id: h.shared ? `desk:${h.machine_id}` : null, reasons: [...reasonsOf(row, h), ...(decision ? [...decision.reasons, `estimated ${decision.hourly} ${decision.currency}/hour`] : [])], compute_decision: decision, updated_at: now() }, row);
             if (!starting) return store.get(db, row.id);
@@ -691,6 +699,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             if (!lease) { await store.update(db, row.id, { state: 'placing', machine: null, desk: null, trust: null, offer_id: null, reasons: [], updated_at: now() }, starting); continue; }
             return startLeasedDesk(starting);
         }
+        if (unapproved && unapproved === list.length) return finish(row, 'failed', 'A desktop on OpenVibe\'s machines is paid by the minute: approve its price to start one. Nothing was held or charged.', { release: false });
         return store.get(db, row.id);
     }
 
@@ -771,12 +780,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
                     const metered = await meter(t, fresh);
                     if (metered !== fresh.metered_minutes) await store.update(t, row.id, { metered_minutes: metered });
                 });
-                await money.renew(row);
             } catch (e) {
                 log.warn(`[Run] session ${row.id}: ${e.code || e.message}`);
             }
         }
-        await money.settleDue().catch((e) => log.warn(`[Run] desktop billing: ${e.code || e.message}`));
         // Bounded, non-blocking cleanup of stopped allocations; a failed lookup/release retains
         // the tuple and next check even across a Run restart. Do not delay other session work.
         if (desks.enabled) for (const row of await store.dueDeskCleanup(db, now())) {
@@ -788,6 +795,15 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             })().catch((e) => log.warn(`[Run] session ${row.id}: desk cleanup will retry (${e.code || e.message})`));
         }
     }
+    /** Desktop money in its own single flight (server/sessions/billing.js): holds kept alive and settles retried in
+     *  their own turn, never behind placement or the sweep's page, and never holding them up. */
+    function tickMoney() {
+        if (!charging) charging = money.keepDue((row, reason) => finish(row, 'failed', reason))
+            .then(() => money.settleDue())
+            .catch((e) => log.warn(`[Run] desktop billing: ${e.code || e.message}`))
+            .finally(() => { charging = null; });
+        return charging;
+    }
     /** One pass at a time. A pass asked for while one runs gets one more pass after it: the running pass may have
      *  listed the open sessions before the caller's change (a session created a moment ago would wait a whole interval,
      *  and a test that ticks right after creating one would see it unplaced). Every caller during a pass shares that
@@ -795,12 +811,13 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     function tick() {
         if (stopping) return Promise.resolve();
         const due = tickDue();
+        const paid = tickMoney();
         if (!running) {
             running = due.then(count => tickOnce(SESSIONS_PER_TICK - count)).finally(() => { running = null; });
-            return running;
+            return Promise.all([running, paid]).then(() => undefined);
         }
         if (!again) again = running.catch(() => {}).then(() => { again = null; return tick(); });
-        return again;
+        return Promise.all([again, paid]).then(() => undefined);
     }
 
     return {
@@ -819,7 +836,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             stopping = true;
             if (timer) clearInterval(timer);
             timer = null;
-            await Promise.allSettled([running, again, expiring, renewing]);
+            await Promise.allSettled([running, again, expiring, renewing, charging]);
         },
         status: () => ({ enabled: desks.enabled, note: desks.note, tick_ms: tickMs, max_open: maxOpen, desktop_billing: { enabled: money.enabled, note: money.note } }),
     };
