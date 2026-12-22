@@ -160,6 +160,11 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
 - **Metering.** One `platform.usage-sample@1` per minute of desk time (`run:<session>:<minute>`, operation
   `browser.desk`, the last one the remainder) in `run_usage_outbox`, posted to Billing by the usage relay.
   Usage stops at the TTL or idle deadline even if cleanup runs late; the end timestamp records when Run finished ending the session.
+- **Desktops on OpenVibe's machines** (`RUN_DESKTOP_BILLING`, off). Before the desk is leased, Billing holds the
+  person's own `computer.hour` price for the whole `ttl_s`; when the session ends, the metered desk time is settled
+  (`computer-second@1`, never more than the hold) and the rest goes back. Not enough Vibes ends it `failed` with the
+  reason; Billing unreachable keeps it `placing`; paying not open to the person yet runs it free. Your own machine and
+  community hosts are not charged here. [server/sessions/billing.js](server/sessions/billing.js).
 - **Events.** `run.session.started` and `run.session.ended`, in the transaction that records each.
 
 ## Jobs

@@ -52,8 +52,9 @@ class SessionError extends Error {
     constructor(status, code, detail) { super(detail || code); this.status = status; this.code = code; this.detail = detail; }
 }
 
-function createSessions({ config, db, desks, outbox, now = () => Date.now(), log = console, broker = null, notifyFill = async () => {}, choices = null }) {
+function createSessions({ config, db, desks, outbox, now = () => Date.now(), log = console, broker = null, notifyFill = async () => {}, choices = null, billing = null }) {
     const placementChoices = choices || require('../placement-choices').createPlacementChoices({ db, now });
+    const money = billing || require('./billing').createDesktopBilling({ config, db, now, log });
     const profiles = require('./profiles').createProfiles({ config, db, now, log });
     const cfg = config.sessions || {};
     const tickMs = cfg.tickMs || 2000;
@@ -193,6 +194,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         // A placement may acquire its machine after Stop reads the row. Mark it terminal before
         // attempting cleanup: a later successful Bot reply will then clean up its own lease.
         if (release && !running && stopped?.state === 'ended' && stopped.machine && stopped.desk && desks.enabled) await releaseDesk(stopped);
+        // A desktop on OpenVibe's machines: charge the minutes just metered, or give the hold back (server/sessions/billing.js).
+        if (stopped?.state === 'ended' && stopped.billing_hold_id) await money.settle(stopped).catch((e) => log.warn(`[Run] session ${row.id}: the desktop settle will be tried again (${e.code || e.message})`));
         return stopped;
     }
 
@@ -643,6 +646,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         }
         const desk = store.deskOf(row.id);
         for (const h of list) {
+            // A desktop on OpenVibe's machines is held at the person's own price before its desk is leased.
+            if (money.charged(row, h)) {
+                const paid = await money.hold(row);
+                if (paid.end) return finish(row, 'failed', paid.end, { release: false });
+                if (!paid.ok) return row;
+            }
             const starting = await store.update(db, row.id, { state: 'starting', machine: h.machine_id, desk, trust: h.trust, offer_id: h.shared ? `desk:${h.machine_id}` : null, reasons: [...reasonsOf(row, h), ...(decision ? [...decision.reasons, `estimated ${decision.hourly} ${decision.currency}/hour`] : [])], compute_decision: decision, updated_at: now() }, row);
             if (!starting) return store.get(db, row.id);
             let lease;
@@ -747,10 +756,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
                     const metered = await meter(t, fresh);
                     if (metered !== fresh.metered_minutes) await store.update(t, row.id, { metered_minutes: metered });
                 });
+                await money.renew(row);
             } catch (e) {
                 log.warn(`[Run] session ${row.id}: ${e.code || e.message}`);
             }
         }
+        await money.settleDue().catch((e) => log.warn(`[Run] desktop billing: ${e.code || e.message}`));
         // Bounded, non-blocking cleanup of stopped allocations; a failed lookup/release retains
         // the tuple and next check even across a Run restart. Do not delay other session work.
         if (desks.enabled) for (const row of await store.dueDeskCleanup(db, now())) {
@@ -795,7 +806,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             timer = null;
             await Promise.allSettled([running, again, expiring, renewing]);
         },
-        status: () => ({ enabled: desks.enabled, note: desks.note, tick_ms: tickMs, max_open: maxOpen }),
+        status: () => ({ enabled: desks.enabled, note: desks.note, tick_ms: tickMs, max_open: maxOpen, desktop_billing: { enabled: money.enabled, note: money.note } }),
     };
 }
 
