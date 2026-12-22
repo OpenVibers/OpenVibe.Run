@@ -166,12 +166,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         try { await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id }); }
         catch (e) { log.warn(`[Run] session ${row.id}: the desk did not end cleanly (${e.code || e.message})`); }
     }
-    async function finishLocked(row, reason, detail = null, { release = true, expectedLease = null, expectedPlacement = null } = {}) {
+    async function finishLocked(row, reason, detail = null, { release = true, save = true, expectedLease = null, expectedPlacement = null } = {}) {
         if (!row || row.state === 'ended') return row;
         if (expectedPlacement && (!samePlacement(row, expectedPlacement) || row.state !== expectedPlacement.state)) return row;
         const running = row.state === 'running';
         if (release && running && row.machine && row.desk && desks.enabled) {
-            if (row.actor_id) {
+            if (row.actor_id && save) {
                 try { await saveProfile(row, true); } catch { detail = 'The last sign-in changes could not be saved; the earlier saved copy is kept.'; }
             }
             await releaseDesk(row);
@@ -388,6 +388,17 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             if (row) { await profileCommand(row, 'profile_sign_out', { site }); await saveProfile(row, true); }
             await profiles.forget(owner, actorId, site);
             return { sites: await profiles.sites(owner, actorId) };
+        });
+    }
+
+    // Scoped deletion (server/sessions/deletion.js): under the lock a session of this agent takes to save or sign out,
+    // its open session stops without saving, then its saved sign-ins go. → { stopped, erased }
+    async function dropProfile(owner, actorId) {
+        return profiles.lock(owner, actorId, async (t) => {
+            const open = await t.maybe("SELECT id FROM run_sessions WHERE owner=$1 AND actor_id=$2 AND state<>'ended'", [owner, actorId]);
+            const ended = open ? await finishLocked(await store.get(db, open.id), 'ended', 'deleted by its person', { save: false }) : null;
+            const gone = await t.many('DELETE FROM run_actor_profiles WHERE owner=$1 AND actor_id=$2 RETURNING sealed', [owner, actorId]);
+            return { stopped: ended && ended.state === 'ended' ? 1 : 0, erased: gone.filter((r) => r.sealed).length };
         });
     }
 
@@ -793,7 +804,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     }
 
     return {
-        create, act, finish, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, tick, SessionError,
+        create, act, finish, dropProfile, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, tick, SessionError,
         createFillRequest, approveFill, decideFill, listFillRequests, getFillRequest,
         get: (id) => store.get(db, id),
         list: (owner, opts) => store.listOf(db, owner, opts),

@@ -119,6 +119,8 @@ function loadConfig(env = process.env) {
         // most maxOpen at once; a running one's lease is checked on Bot every leaseCheckMs.
         sessions: {
             originsEnabled: env.RUN_SESSION_ORIGINS_ENABLED === '1',
+            // Scoped deletion (plan new 53, server/sessions/deletion.js): POST /api/v1/deletions. Off unless 1.
+            deletionEnabled: env.RUN_SCOPED_DELETION === '1',
             tickMs: Math.max(200, int(env.RUN_SESSION_TICK_MS, 2000)),
             maxOpen: Math.max(1, int(env.RUN_SESSIONS_PER_PERSON, 3)),
             leaseCheckMs: Math.max(1000, int(env.RUN_SESSION_LEASE_CHECK_MS, 30000)),

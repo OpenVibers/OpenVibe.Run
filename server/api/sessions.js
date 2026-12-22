@@ -12,6 +12,9 @@
  *   GET  /api/v1/sessions/:id/still          run.session.read     the newest frame (JPEG, at most 640 px, at most 1/s);
  *                                                                 the curtain picture while "Curtain now" is up
  *   POST /api/v1/sessions/:id/curtain        run.session.control  { up } → run.session@1
+ *   POST /api/v1/deletions                   run.session.control  { scope, … } → the completion record (server/sessions/
+ *                                                                 deletion.js); only with RUN_SCOPED_DELETION=1, and
+ *                                                                 `all` only from the person's own sign-in
  *
  * The still is the one exception to this API's "401 for a signed-out caller": anyone who is not the session's person,
  * or a first-party service holding run.session.read and naming them, gets the same 404 as a session that does not
@@ -27,7 +30,7 @@ const { capabilities, http, ids } = require('openvibe-contracts');
 const USER_SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SESSION_RE = /^ses_[0-9A-HJKMNP-TV-Z]{26}$/;
 
-function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
+function sessionsRouter({ sessions, deletion = null, verifyFillToken = async () => null }) {
     const r = express.Router();
     const problem = (res, req, status, code, detail) => http.sendProblem(res, status, code, { detail, ctx: req.ov });
 
@@ -195,6 +198,12 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
         if (up === null) return problem(res, req, 422, 'run.session.invalid', 'up is true (raise the curtain) or false (lift it)');
         const saved = await sessions.setCurtain(row, up);
         res.json(sessions.present(saved));
+    }));
+    if (deletion) r.post('/deletions', wrap(async (req, res) => {
+        const w = who(req, res, 'run.session.control');
+        if (!w) return;
+        if (req.body && req.body.scope === 'all' && w.via) return problem(res, req, 403, 'run.deletion.person_only', 'Only you can delete everything, from your own sign-in.');
+        res.json(await deletion.run(w.owner, req.body));
     }));
     return r;
 }

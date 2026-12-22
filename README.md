@@ -149,6 +149,7 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
 | `GET /api/v1/sessions/:id`              | `run.session.read`    | → `run.session@1` |
 | `POST /api/v1/sessions/:id/commands`    | `run.session.control` | `run.session-control-request@1` (screen, input, browser) → `run.session-control-result@1` |
 | `POST /api/v1/sessions/:id/end`         | `run.session.control` | → `run.session@1`, ended |
+| `POST /api/v1/deletions`                | `run.session.control` | `{ scope, … }` → a completion record; off unless `RUN_SCOPED_DELETION=1` |
 
 - **Placement.** The request's own `machine`, or nowhere. Otherwise the hosts Bot lists for the person: online with
   room, in the trust classes the requirements allow (first-party, then community, by default; user-owned only when
@@ -161,6 +162,11 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   `browser.desk`, the last one the remainder) in `run_usage_outbox`, posted to Billing by the usage relay.
   Usage stops at the TTL or idle deadline even if cleanup runs late; the end timestamp records when Run finished ending the session.
 - **Events.** `run.session.started` and `run.session.ended`, in the transaction that records each.
+- **Scoped deletion** (`server/sessions/deletion.js`, off unless `RUN_SCOPED_DELETION=1`). The person picks one
+  scope: `view` (one person's share of one session), `session`, `task`, `workspace` (one agent's saved sign-ins),
+  `agent` (its saved sign-ins and every session it ran) or `all` (only from their own sign-in). Run removes shares
+  and stops desks before it erases, and answers what it revoked, erased and still `held` (a desk Bot is still
+  cleaning up; send the same request again later).
 
 ## Jobs
 

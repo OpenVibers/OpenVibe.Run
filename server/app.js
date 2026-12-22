@@ -174,7 +174,7 @@ function createApp(opts = {}) {
         apiAuth.middleware,
         require('./compute/routes').computeRouter({ broker, config }),
         require('./api/placement').placementRouter({ choices: placementChoices }),
-        sessionsRouter({ sessions }),
+        sessionsRouter({ sessions, deletion: config.sessions.deletionEnabled ? require('./sessions/deletion').createDeletion({ db, sessions, accountData: opts.accountData || null, now }) : null }),
         require('./api/races').racesRouter({ races, apiAuth }),
         v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, now, log }));
 
