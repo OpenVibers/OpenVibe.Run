@@ -823,12 +823,17 @@ async function main() {
             assert.ok(t.network.internalReads.n > reads, 'placement reads the authorized internal offer list');
             assert.ok(t.network.tokenRequests.scopes.includes('network.registry.read'), 'the internal read is scoped');
             assert.strictEqual(bot.callsOf('POST', '/api/v1/jobs').length, posted + 1, 'only the admitted job reaches Bot');
-            assert.strictEqual((await t.dispatch.poll()).find((a) => a.job_id === secondJob.id).state, 'queued');
-            await t.db.exec(`UPDATE run_jobs SET state = 'running' WHERE id = '${firstJob.id}'`);
-            assert.strictEqual((await t.dispatch.poll()).find((a) => a.job_id === secondJob.id).state, 'queued', 'a running job still holds its slot');
+            // Bot is the independent admission/outcome authority: start and finish through its job routes.
+            bot.start(firstJob.id, Date.now());
+            const running = await t.dispatch.poll();
+            assert.strictEqual(running.find((a) => a.job_id === firstJob.id).state, 'running');
+            assert.strictEqual(running.find((a) => a.job_id === secondJob.id).state, 'queued', 'a running job still holds its slot');
             assert.strictEqual(bot.callsOf('POST', '/api/v1/jobs').length, posted + 1, 'the held job is never sent to Bot');
-            await t.db.exec(`UPDATE run_jobs SET state = 'succeeded' WHERE id = '${firstJob.id}'`);
-            const later = (await t.dispatch.poll()).find((a) => a.job_id === secondJob.id);
+            bot.exit(firstJob.id, { reason: 'exited', code: 0, wallMs: 1000 });
+            const finished = await t.dispatch.poll();
+            assert.strictEqual(finished.find((a) => a.job_id === firstJob.id).state, 'succeeded');
+            const nextTick = await t.dispatch.poll();
+            const later = nextTick.find((a) => a.job_id === secondJob.id);
             assert.strictEqual(later.state, 'placed');
             assert.strictEqual(later.node_id, DEVICE);
             assert.strictEqual(bot.callsOf('POST', '/api/v1/jobs').length, posted + 2, 'the held job is sent once a slot frees');
