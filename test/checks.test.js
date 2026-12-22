@@ -9,6 +9,9 @@
  */
 const assert = require('assert');
 const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const jwt = require('jsonwebtoken');
 const { ids } = require('openvibe-contracts');
 const { boot, check, done } = require('./helpers/app');
@@ -633,6 +636,48 @@ async function main() {
             const checkRun = gh.checkRuns.get(Number(job.check_run_id));
             assert.equal(checkRun.status, 'completed');
             assert.equal(checkRun.conclusion, 'failure');
+        } finally { await t.close(); }
+    });
+
+    await check('while Run drains for an update the checks mint no Run job, a lost-node retry included; after it they are queued', async () => {
+        const gh = startGitHubStub();
+        gh.setFile('.github/workflows/ci.yml', 'name: CI\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    name: Build\n');
+        const flag = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'run-checks-drain-')), 'drain');
+        fs.writeFileSync(flag, '');
+        const t = await bootChecks(gh, { RUN_DRAIN_FILE: flag });
+        const health = async () => (await fetch(`${t.base}/api/health`)).json();
+        try {
+            await seedApp(t, gh);
+            assert.equal((await postWebhook(t, 'push', pushPayload(), { delivery: crypto.randomUUID() })).status, 204);
+            assert.equal(await t.db.value('SELECT COUNT(*) FROM run_checks_plans'), 1, 'the push is planned');
+            assert.equal(await t.db.value('SELECT COUNT(*) FROM run_jobs'), 0, 'but no Run job is admitted while draining');
+            await t.checks.tick();
+            assert.equal(await t.db.value('SELECT COUNT(*) FROM run_jobs'), 0, 'nor by the tick');
+            let job = await t.db.maybe('SELECT * FROM run_checks_jobs');
+            assert.deepEqual([job.state, job.run_job_id, Number(job.attempts)], ['waiting', null, 0], 'the check job waits, unclaimed and unspent');
+            const h = await health();
+            assert.deepEqual([h.draining, h.drained, h.admissions_pending], [true, true, 0]);
+
+            fs.unlinkSync(flag);
+            await t.checks.tick();
+            const first = await t.db.maybe('SELECT * FROM run_jobs');
+            assert.ok(first, 'the first tick after the drain queues it');
+            job = await t.db.maybe('SELECT * FROM run_checks_jobs');
+            assert.deepEqual([job.state, job.run_job_id, Number(job.attempts)], ['queued', first.id, 1]);
+
+            // The node goes away during the next drain: the retry is new work, so it waits too.
+            fs.writeFileSync(flag, '');
+            await t.db.maybe("UPDATE run_jobs SET state = 'failed', finished_ms = $2, exit_reason = 'failed' WHERE id = $1", [first.id, Date.now()]);
+            await t.checks.tick();
+            assert.equal(await t.db.value('SELECT COUNT(*) FROM run_jobs'), 1, 'no retry job while draining');
+            job = await t.db.maybe('SELECT * FROM run_checks_jobs');
+            assert.deepEqual([job.state, job.run_job_id, Number(job.attempts)], ['waiting', null, 1], 'its one retry is kept for later');
+
+            fs.unlinkSync(flag);
+            await t.checks.tick();
+            assert.equal(await t.db.value('SELECT COUNT(*) FROM run_jobs'), 2, 'the retry is queued after the drain');
+            job = await t.db.maybe('SELECT * FROM run_checks_jobs');
+            assert.deepEqual([job.state, Number(job.attempts)], ['queued', 2]);
         } finally { await t.close(); }
     });
 

@@ -51,6 +51,12 @@ function internalCaller(req) {
     return !req.headers['x-forwarded-for'] && !req.headers['x-real-ip'] && !req.headers['cf-connecting-ip'] && !req.headers.forwarded;
 }
 
+/**
+ * What /api/health says about a drain: `draining` while the flag file is there, `drained` once no admission is
+ * still settling as well (the moment an update may start), and how many are.
+ */
+const drainHealth = (d) => ({ draining: d.draining, drained: d.drained, admissions_pending: d.pending });
+
 function createApp(opts = {}) {
     const config = opts.config || loadConfig();
     const db = opts.db || openDb(config);
@@ -75,21 +81,24 @@ function createApp(opts = {}) {
     const membership = opts.membership || createProjectMembership(config, { fetchImpl, now });
     const fillNotifier = opts.fillNotifier || createFillNotifier(config, { fetchImpl, now });
     const apiAuth = createApiAuth({ config, keys, userAuth, membership, log });
+    // Drain before an update (server/drain.js): one gate for every producer of new work (the job, session and race
+    // routes and the checks tick), so an update starts only once nothing new is being written.
+    const drain = opts.drain || createDrain({ file: config.drain && config.drain.file });
     // The Arena's race (compare-arena-ecosystem.md §3): one parent, one child job per side, the names after
     // a Bench judgement. A test injects its own bench recorder; production talks to OpenVibe.Bench.
     const bench = opts.bench || require('./races/bench').createBenchRecorder({ config, fetchImpl, now, log });
     const races = opts.races || require('./races/service').createRaces({
-        config, db, jobs: require('./jobs/store'), events, stream, bench, now, log,
+        config, db, jobs: require('./jobs/store'), events, stream, bench, now, log, drain,
     });
     // The checks scheduler (server/checks/): the GitHub App's owner page, the webhook and the agreement
     // query. It owns no module-level state and starts nothing here; server/index.js starts its tick with
     // the other background jobs. Without RUN_SECRETS_KEY the page says so and the webhook answers 503.
-    const checks = opts.checks || createChecks({ config, db, jobsStore: require('./jobs/store'), events, now, fetchImpl, log, userAuth, sso: opts.checksSso || null });
+    const checks = opts.checks || createChecks({ config, db, jobsStore: require('./jobs/store'), events, now, fetchImpl, log, userAuth, drain, sso: opts.checksSso || null });
     // Run sessions (contracts 0.223.0): browser desks Bot leases per session; the tick starts in server/index.js.
     const desks = opts.desks || createDeskClient({ config, fetchImpl, now });
     const broker = opts.broker || require('./compute/broker').createBroker({ config, db, desks, now, fetchImpl, log, ...(opts.computeAdapters ? { adapters: opts.computeAdapters } : {}),
         nodeOffers: opts.nodeOffers || (typeof dispatch.nodeOffers === 'function' ? () => dispatch.nodeOffers() : null) });
-    const sessions = opts.sessions || createSessions({ config, db, desks, outbox, now, log, broker, notifyFill: fillNotifier.notify, choices: placementChoices });
+    const sessions = opts.sessions || createSessions({ config, db, desks, outbox, now, log, broker, notifyFill: fillNotifier.notify, choices: placementChoices, drain });
     broker.attachSessions(async (id) => { const row = await sessions.get(id); if (row) await sessions.finish(row, 'ttl', 'compute rental budget exhausted'); });
     broker.attachJobs(async (machine) => {
         const jobs = require('./jobs/store');
@@ -98,7 +107,6 @@ function createApp(opts = {}) {
             if (result.row) await dispatch.cancel(result.row);
         }
     });
-    const drain = createDrain({ file: config.drain && config.drain.file });
     const release = require('openvibe-shared/release').createRelease({ service: 'run', root: path.join(__dirname, '..') });
 
     const app = express();
@@ -152,7 +160,7 @@ function createApp(opts = {}) {
     // Liveness: the process answers. What it can and cannot do is /api/ready's job, and the counts are
     // /metrics' and /api/ready's — this route says nothing it cannot back with a value it just read.
     app.get('/api/health', (req, res, next) => outbox.status().then((queuedEvents) => res.json({
-        ok: true, service: 'run', version: VERSION, draining: drain.active(), streams: stream.status().streams, events: queuedEvents, dispatcher: dispatch.status(),
+        ok: true, service: 'run', version: VERSION, ...drainHealth(drain.status()), streams: stream.status().streams, events: queuedEvents, dispatcher: dispatch.status(),
     }), next));
     const readiness = createRunReadiness({ db, valkey, keys, config, outbox, stream, dispatch, release: release.release, fetchImpl });
     app.get('/api/ready', readiness.handler);
@@ -174,13 +182,11 @@ function createApp(opts = {}) {
         (req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); },
         fillApprovalRouter({ sessions, verifyFillToken: fillAuth.verify }),
         apiAuth.middleware,
-        // While draining for an update, new sessions/jobs/races wait; everything already admitted carries on.
-        drain.middleware,
         require('./compute/routes').computeRouter({ broker, config }),
         require('./api/placement').placementRouter({ choices: placementChoices }),
         sessionsRouter({ sessions }),
         require('./api/races').racesRouter({ races, apiAuth }),
-        v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, now, log }));
+        v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, now, log, drain }));
 
     // ── The public site (openvibe.run): the front page, the legal pages and the Frame's shared assets. ──
     const home = require('./web/home');
@@ -275,7 +281,10 @@ function createApp(opts = {}) {
         if (err && err.type === 'entity.too.large') return http.sendProblem(res, 413, 'request.too_large', { ctx: req.ov });
         const refused = inputError(err);
         if (refused && !res.headersSent && req.path.startsWith('/api/')) return http.sendProblem(res, 422, refused.code, { detail: refused.detail, ctx: req.ov });
-        if (err && err.status && err.code && !res.headersSent && req.path.startsWith('/api/')) return http.sendProblem(res, err.status, err.code, { detail: err.detail, ctx: req.ov, extra: err.extra });
+        if (err && err.status && err.code && !res.headersSent && req.path.startsWith('/api/')) {
+            if (err.retryAfterS) res.setHeader('Retry-After', String(err.retryAfterS));
+            return http.sendProblem(res, err.status, err.code, { detail: err.detail, ctx: req.ov, extra: err.extra });
+        }
         log.error('[Run] unhandled error:', err);
         if (res.headersSent) return undefined;
         if (req.path.startsWith('/api/')) return http.sendProblem(res, 500, 'run.internal', { ctx: req.ov });

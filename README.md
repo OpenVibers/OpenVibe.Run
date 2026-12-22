@@ -288,10 +288,13 @@ until Run has a product surface; the vhost below is installed then.
 - `/api/health` and `/api/ready` are for the loopback caller; `/metrics` refuses anything that arrived through a
   proxy.
 - **Drain before an update** (off unless `RUN_DRAIN_FILE` is set, e.g. `/var/lib/openvibe/run/drain`): while that
-  file exists, `POST /api/v1/sessions`, `/jobs` and `/races` answer 503 `run.draining` with `Retry-After: 60`, and
-  `/api/health` says `draining: true`. Open sessions and placed jobs carry on (commands, saving sign-ins, end, cancel),
-  so a person's desk and saved state are untouched. `touch` the file, wait for the open work to finish, update,
-  then `rm` it; no restart is needed for either.
+  file exists, `POST /api/v1/sessions`, `/jobs` and `/races` answer 503 `run.draining` with `Retry-After: 60` and the
+  checks tick queues no Run job (its check jobs wait and are queued after the drain). A repeat of a job or session
+  already admitted, with the same idempotency key and body, still answers it (200), so a client that lost the first
+  answer finds its work. Open sessions and placed jobs carry on (commands, saving sign-ins, end, cancel), so a
+  person's desk and saved state are untouched. `/api/health` says `draining: true` at once and `drained: true` only
+  when no admission is still settling (`admissions_pending`). `touch` the file, wait for `drained: true` and for the
+  open work to finish, update, then `rm` it; no restart is needed for either.
 
 ## Deploy files
 

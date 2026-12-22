@@ -25,6 +25,7 @@
  */
 const contracts = require('openvibe-contracts');
 const store = require('./store');
+const { createDrain } = require('../drain');
 const { parseOrigins } = require('./origins');
 const curtain = require('./curtain');
 const usage = require('../jobs/usage');
@@ -53,7 +54,7 @@ class SessionError extends Error {
     constructor(status, code, detail) { super(detail || code); this.status = status; this.code = code; this.detail = detail; }
 }
 
-function createSessions({ config, db, desks, outbox, now = () => Date.now(), log = console, broker = null, notifyFill = async () => {}, choices = null }) {
+function createSessions({ config, db, desks, outbox, now = () => Date.now(), log = console, broker = null, notifyFill = async () => {}, choices = null, drain = createDrain() }) {
     const placementChoices = choices || require('../placement-choices').createPlacementChoices({ db, now });
     const profiles = require('./profiles').createProfiles({ config, db, now, log });
     const cfg = config.sessions || {};
@@ -107,7 +108,11 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     }
 
     // ── create, act, finish ───────────────────────────────────────────────────────────────────────────────────
-    async function create(owner, via, body, compute = {}) {
+    /** A new session is an admission: pending in the drain (server/drain.js) until its row is written or refused. */
+    function create(owner, via, body, compute = {}) {
+        return drain.admit(() => createAdmitted(owner, via, body, compute));
+    }
+    async function createAdmitted(owner, via, body, compute) {
         if (compute.pool && (typeof compute.pool !== 'string' || !/^[a-z0-9-]{1,40}$/.test(compute.pool))) throw new SessionError(422, 'run.compute.pool', 'invalid compute pool');
         const pool = compute.pool || null;
         const strategy = compute.strategy || null;
@@ -140,6 +145,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
                 return { row: await store.get(db, earlier.id), created: false };
             }
         }
+        // Past the idempotent repeat above (an admitted session is still answered), a new one waits while Run drains.
+        drain.refuseNew();
         if ((await store.openCount(db, owner)) >= maxOpen) throw new SessionError(429, 'run.session.limit', `at most ${maxOpen} sessions at once: end one first`);
         const at = now();
         const id = store.newSessionId();

@@ -1,7 +1,9 @@
 'use strict';
 /**
  * Drain before an update (server/drain.js; Agent Systems plan II.21 "Update and rollback"): while the operator's flag
- * file exists, Run admits no new session, job or race, and everything already admitted carries on. Off by default.
+ * file exists, Run admits no new session, job or race (the checks tick's own jobs are in checks.test.js), a repeat of
+ * work already admitted still answers it, and /api/health says drained only once no admission is still settling.
+ * Off by default.
  *
  *   node test/drain.test.js
  */
@@ -15,27 +17,52 @@ const { loadConfig } = require('../server/config');
 
 async function main() {
     const flag = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'run-drain-')), 'drain');
-    const t = await boot({ env: { RUN_DRAIN_FILE: flag } });
+    // OV_OAUTH_CLIENT_SECRET lets Run ask Network about the race starter's project membership (as in races.test.js).
+    const t = await boot({ env: { RUN_DRAIN_FILE: flag, OV_OAUTH_CLIENT_SECRET: 'run-test-secret' } });
     const project = contracts.ids.newId('project');
-    const submit = () => t.call('POST', '/api/v1/jobs', { body: t.request(), cap: ['run.job.submit'], project, sub: 'svc:builder' });
-    const asPerson = { token: t.network.signUser() };
+    const builder = { cap: ['run.job.submit'], project, sub: 'svc:builder' };
+    const submit = (over = {}, key) => t.call('POST', '/api/v1/jobs', { body: t.request(over), ...builder, key });
+    const jobCount = async () => Number(await t.db.value('SELECT COUNT(*) FROM run_jobs WHERE project_id = $1', [project]));
+    const person = contracts.ids.newId('user');
+    const asPerson = { token: t.network.signUser({ subject: person }) };
+    const sessionCount = async () => Number(await t.db.value('SELECT COUNT(*) FROM run_sessions WHERE owner = $1', [`user:${person}`]));
+    // A race is started by a first-party service for a person who is admin of the project.
+    t.network.members.set(`${project} ${person}`, { role: 'admin' });
+    const asRacer = {
+        token: t.network.signService({ sub: 'svc:compare', cap: ['run.job.submit', 'run.job.read'] }),
+        headers: { 'X-OV-Subject': person, 'X-OV-Project': project },
+    };
+    const raceBody = { prompt: 'Explain in two sentences why the sky is blue.', kind: 'chat', entrants: ['model:gpt-5-mini', 'model:glm-5.3'], budget: { usd: 0.2, wall_ms: 60_000, cpu_ms: 60_000, mem_bytes: 268_435_456 } };
+    const outboxCount = async () => Number(await t.db.value('SELECT COUNT(*) FROM run_events_outbox'));
+    const health = async () => {
+        const r = await t.call('GET', '/api/health', { token: null });
+        assert.strictEqual(r.status, 200, r.text);
+        return r.json;
+    };
     try {
         await check('off by default: no RUN_DRAIN_FILE means no drain path at all', async () => {
             assert.strictEqual(loadConfig({ NODE_ENV: 'test' }).drain.file, null);
-            const health = await t.call('GET', '/api/health', { token: null });
-            assert.strictEqual(health.json.draining, false);
+            const h = await health();
+            assert.deepStrictEqual([h.draining, h.drained, h.admissions_pending], [false, false, 0]);
         });
 
-        let held;
-        await check('no flag file: a job is admitted as usual', async () => {
+        let held, keyed, session;
+        await check('no flag file: jobs and sessions are admitted as usual', async () => {
             const r = await submit();
             assert.strictEqual(r.status, 201, r.text);
             held = r.json.job.id;
+            const k = await submit({}, 'retry-me');
+            assert.strictEqual(k.status, 201, k.text);
+            keyed = k.json.job.id;
+            const s = await t.call('POST', '/api/v1/sessions', { ...asPerson, body: { kind: 'browser', idempotency_key: 'desk-1' } });
+            assert.strictEqual(s.status, 201, s.text);
+            session = s.json.id;
         });
 
-        await check('flag file present: new jobs, sessions and races answer 503 run.draining with Retry-After', async () => {
+        await check('flag file present: new jobs, sessions and races answer 503 run.draining with Retry-After and write nothing', async () => {
             fs.writeFileSync(flag, '');
-            const job = await submit();
+            const [jobsBefore, sessionsBefore, outboxBefore] = [await jobCount(), await sessionCount(), await outboxCount()];
+            const job = await submit({}, 'new-while-draining');
             assert.strictEqual(job.status, 503, job.text);
             assert.strictEqual(job.json.code, 'run.draining');
             assert.strictEqual(job.headers.get('retry-after'), '60');
@@ -43,10 +70,28 @@ async function main() {
             const session = await t.call('POST', '/api/v1/sessions', { ...asPerson, body: { kind: 'browser' } });
             assert.strictEqual(session.status, 503, session.text);
             assert.strictEqual(session.json.code, 'run.draining');
-            const race = await t.call('POST', '/api/v1/races', { body: {}, cap: ['run.job.submit'], project, sub: 'svc:builder' });
+            assert.strictEqual(session.headers.get('retry-after'), '60');
+            const race = await t.call('POST', '/api/v1/races', { ...asRacer, body: raceBody });
             assert.strictEqual(race.status, 503, race.text);
-            const health = await t.call('GET', '/api/health', { token: null });
-            assert.strictEqual(health.json.draining, true);
+            assert.strictEqual(race.json.code, 'run.draining');
+            assert.strictEqual(race.headers.get('retry-after'), '60');
+            assert.strictEqual(await jobCount(), jobsBefore, 'no job row (nor a race child) was left behind');
+            assert.strictEqual(await sessionCount(), sessionsBefore, 'no session row was left behind');
+            assert.strictEqual(await outboxCount(), outboxBefore, 'no queued event either');
+            const h = await health();
+            assert.deepStrictEqual([h.draining, h.drained, h.admissions_pending], [true, true, 0]);
+        });
+
+        await check('while draining, a repeat of admitted work still answers it; the same key with other work is still 409', async () => {
+            const again = await submit({}, 'retry-me');
+            assert.strictEqual(again.status, 200, again.text);
+            assert.deepStrictEqual([again.json.created, again.json.job.id], [false, keyed]);
+            const other = await submit({ args: { width: 640 } }, 'retry-me');
+            assert.strictEqual(other.status, 409, other.text);
+            assert.strictEqual(other.json.code, 'run.idempotency.conflict');
+            const s = await t.call('POST', '/api/v1/sessions', { ...asPerson, body: { kind: 'browser', idempotency_key: 'desk-1' } });
+            assert.strictEqual(s.status, 200, s.text);
+            assert.strictEqual(s.json.id, session);
         });
 
         await check('while draining, admitted work carries on: it is read, listed and cancelled as before', async () => {
@@ -54,17 +99,75 @@ async function main() {
             assert.strictEqual(read.status, 200, read.text);
             const sessions = await t.call('GET', '/api/v1/sessions', asPerson);
             assert.strictEqual(sessions.status, 200, sessions.text);
+            assert.ok(sessions.json.sessions.some((s) => s.id === session));
             const cancel = await t.call('POST', `/api/v1/jobs/${held}/cancel`, { cap: ['run.job.cancel'], project, sub: 'svc:builder' });
             assert.strictEqual(cancel.status, 200, cancel.text);
             assert.strictEqual(cancel.json.state, 'cancelled');
+        });
+
+        /** Hold `obj[name]` at its next call until release() (then call `then`, the original by default). */
+        const holdAt = (obj, name, then = null) => {
+            const original = obj[name];
+            let entered, release;
+            const inside = new Promise((r) => { entered = r; });
+            const gate = new Promise((r) => { release = r; });
+            obj[name] = async (...a) => { entered(); await gate; return (then || original).apply(obj, a); };
+            return { inside, release: () => { obj[name] = original; release(); } };
+        };
+
+        await check('/api/health says drained only once an admission already past the door has settled', async () => {
+            fs.unlinkSync(flag);
+            // A session admission held where it reads its compute pool (before its row is written; the pool is taken
+            // as known), then the drain starts.
+            const hold = holdAt(t.app.locals.broker, 'poolConfig', async () => ({}));
+            const before = await sessionCount();
+            let pending;
+            try {
+                pending = t.call('POST', '/api/v1/sessions?pool=gpu', { ...asPerson, body: { kind: 'browser' } });
+                await hold.inside;
+                fs.writeFileSync(flag, '');
+                const during = await health();
+                assert.deepStrictEqual([during.draining, during.drained, during.admissions_pending], [true, false, 1], 'not drained while an admission is open');
+            } finally { hold.release(); }
+            const r = await pending;
+            assert.strictEqual(r.status, 503, r.text);
+            assert.strictEqual(r.json.code, 'run.draining');
+            assert.strictEqual(await sessionCount(), before, 'the admission that met the drain wrote no session');
+            const after = await health();
+            assert.deepStrictEqual([after.draining, after.drained, after.admissions_pending], [true, true, 0]);
+        });
+
+        await check('a job admission inside its transaction when the drain starts is pending, then rolled back', async () => {
+            fs.unlinkSync(flag);
+            // Held at its queued event, inside the transaction that wrote the row. (The test database has one
+            // connection, so /api/health cannot answer while the transaction is open: the drain is read directly.)
+            const hold = holdAt(t.app.locals.events, 'queued');
+            const before = await jobCount();
+            let pending;
+            try {
+                pending = submit({}, 'in-flight');
+                await hold.inside;
+                fs.writeFileSync(flag, '');
+                const during = t.app.locals.drain.status();
+                assert.deepStrictEqual([during.draining, during.drained, during.pending], [true, false, 1]);
+            } finally { hold.release(); }
+            const r = await pending;
+            assert.strictEqual(r.status, 503, r.text);
+            assert.strictEqual(r.json.code, 'run.draining');
+            assert.strictEqual(await jobCount(), before, 'the job row was rolled back');
+            assert.deepStrictEqual(t.app.locals.drain.status(), { configured: true, draining: true, drained: true, pending: 0 });
         });
 
         await check('flag file removed: work is admitted again, with no restart', async () => {
             fs.unlinkSync(flag);
             const r = await submit();
             assert.strictEqual(r.status, 201, r.text);
-            const health = await t.call('GET', '/api/health', { token: null });
-            assert.strictEqual(health.json.draining, false);
+            const s = await t.call('POST', '/api/v1/sessions', { ...asPerson, body: { kind: 'browser' } });
+            assert.strictEqual(s.status, 201, s.text);
+            const race = await t.call('POST', '/api/v1/races', { ...asRacer, body: raceBody });
+            assert.strictEqual(race.status, 201, race.text);
+            const h = await health();
+            assert.deepStrictEqual([h.draining, h.drained, h.admissions_pending], [false, false, 0]);
         });
     } finally {
         await t.close();
