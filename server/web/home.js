@@ -85,7 +85,7 @@ function renderHome({ config }) {
     };
     return shell.page({
         name: SITE_NAME, service: 'run', lang: 'en',
-        title: `${SITE_NAME}: run jobs on your own machine`,
+        title: `Run jobs on your own machine · ${SITE_NAME}`,
         jsonLd: [seo.jsonLd.website({ name: SITE_NAME, url: `${config.baseUrl}/`, description: DESCRIPTION }), seo.jsonLd.organization(), ...(FAQ.length ? [{ '@context': 'https://schema.org', '@type': 'FAQPage', mainEntity: FAQ.map((f) => ({ '@type': 'Question', name: f.q, acceptedAnswer: { '@type': 'Answer', text: f.a } })) }] : [])],
         siteName: SITE_NAME, description: DESCRIPTION, summary: DESCRIPTION,
         canonical: `${config.baseUrl}/`, robots: 'index, follow',
