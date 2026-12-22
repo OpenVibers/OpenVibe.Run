@@ -83,6 +83,30 @@ async function checks(t) {
         assert.match(r.headers.get('content-type') || '', PROBLEM);
     });
 
+    await check('an ended job keeps a long argument as its hash, and a repeat of the request is still the first job', async () => {
+        const store = require('../server/jobs/store');
+        const sound = 'UklGR' + 'é'.repeat(3000), ask = { ...cap(['run.job.submit'], projectA, 'svc:builder') };
+        const stored = async (id) => (await t.db.one('SELECT job FROM run_jobs WHERE id = $1', [id])).job.args;
+        for (const [end, move] of Object.entries({
+            settle: (id) => store.settle(t.db, id, { state: 'expired', at: Date.now() }),
+            mirror: (id) => store.mirror(t.db, id, { state: 'succeeded', node_id: contracts.ids.newId('device'), started_ms: Date.now(), finished_at: Date.now(), exit_reason: 'exited', exit_code: 0, result: { ok: true } }, Date.now()),
+            cancel: (id) => store.cancel(t.db, id, projectA, Date.now()),
+        })) {
+            const body = t.request({ args: { audio_b64: sound, threads: 4, lang: 'en', deep: { a: ['x'] } } }), key = `ended:${end}`;
+            const first = await t.call('POST', '/api/v1/jobs', { body, ...ask, key });
+            assert.strictEqual(first.status, 201, first.text);
+            const id = first.json.job.id;
+            assert.deepStrictEqual(await stored(id), body.args, 'whole while the job can still run');
+            await move(id);
+            const sha256 = require('crypto').createHash('sha256').update(sound).digest('hex');
+            assert.deepStrictEqual(await stored(id), { ...body.args, audio_b64: { ended: { sha256, bytes: Buffer.byteLength(sound) } } }, `${end}: the sound is gone, the rest stays`);
+            const again = await t.call('POST', '/api/v1/jobs', { body, ...ask, key });
+            assert.deepStrictEqual([again.status, again.json.job.id], [200, id], again.text);
+            const other = await t.call('POST', '/api/v1/jobs', { body: { ...body, args: { ...body.args, audio_b64: `${sound}x` } }, ...ask, key });
+            assert.deepStrictEqual([other.status, other.json.code], [409, 'run.idempotency.conflict'], 'another sound is another request');
+        }
+    });
+
     await check('the idempotency key is scoped per project: another project may reuse it', async () => {
         const body = t.request();
         const mine = await t.call('POST', '/api/v1/jobs', { body, ...cap(['run.job.submit'], projectA, 'svc:builder'), key: 'shared:key' });

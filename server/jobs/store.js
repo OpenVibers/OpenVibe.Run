@@ -21,6 +21,7 @@
  * run.job.* event (server/jobs/events.js) exists if and only if the change committed.
  */
 const contracts = require('openvibe-contracts');
+const { endedArgs } = require('./ended-args');
 const { fail, iso, readCursor, cursorOf, requirementsDefault, newJobId } = require('../util');
 
 // Run's own error code per platform.job-frame@1 job_exit reason (run.job-read-result@1 $defs.error).
@@ -60,7 +61,7 @@ function recordOf(row) {
     return {
         class: row.class,
         artifact: job.artifact ?? null,
-        args: job.args ?? {},
+        args: endedArgs(job.args ?? {}),   // an ended job keeps only a long text's hash
         inputs: job.inputs ?? [],
         limits: job.limits,
         ttl_ms: Number(row.ttl_ms),
