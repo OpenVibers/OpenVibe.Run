@@ -681,6 +681,57 @@ async function main() {
         } finally { await t.close(); }
     });
 
+    await check('claim-and-release: while a check job\'s claim, or the giving back of a claim, is in flight Run is not drained', async () => {
+        const gh = startGitHubStub();
+        gh.setFile('.github/workflows/ci.yml', 'name: CI\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    name: Build\n');
+        const flag = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'run-checks-claim-')), 'drain');
+        fs.writeFileSync(flag, '');
+        const t = await bootChecks(gh, { RUN_DRAIN_FILE: flag });
+        const checksStore = require('../server/checks/store');
+        const jobsStore = require('../server/jobs/store');
+        const drain = t.app.locals.drain;
+        /** Hold `obj[name]` at its next call until release(); `seen` is the drain's status while it is held. */
+        const holdAt = (obj, name) => {
+            const original = obj[name];
+            let entered, release;
+            const inside = new Promise((r) => { entered = r; });
+            const gate = new Promise((r) => { release = r; });
+            obj[name] = async (...a) => { entered(); await gate; return original.apply(obj, a); };
+            return { inside, release: () => { obj[name] = original; release(); } };
+        };
+        const heldStatus = async (obj, name, setup = null) => {
+            const hold = holdAt(obj, name);
+            const tick = t.checks.tick();
+            let seen;
+            try { await hold.inside; seen = drain.status(); } finally { hold.release(); }
+            await tick;
+            if (setup) await setup();
+            return seen;
+        };
+        try {
+            await seedApp(t, gh);
+            assert.equal((await postWebhook(t, 'push', pushPayload(), { delivery: crypto.randomUUID() })).status, 204);
+            assert.deepEqual(drain.status(), { configured: true, draining: true, drained: true, pending: 0 });
+
+            const atClaim = await heldStatus(checksStore, 'claimQueue');
+            assert.deepEqual([atClaim.drained, atClaim.pending], [false, 1], 'the claim is part of the admission');
+            const atRelease = await heldStatus(checksStore, 'releaseClaim');
+            assert.deepEqual([atRelease.drained, atRelease.pending], [false, 1], 'so is giving back a claim the drain refused');
+
+            // A mint that fails for another reason gives its claim back by the rollback path: pending until that settles too.
+            const mint = jobsStore.mint;
+            jobsStore.mint = async () => { throw Object.assign(new Error('mint failed'), { code: 'test.mint' }); };
+            let atRollback;
+            try { atRollback = await heldStatus(checksStore, 'resetJobToWaiting'); } finally { jobsStore.mint = mint; }
+            assert.deepEqual([atRollback.drained, atRollback.pending], [false, 1], 'and the rollback of a failed claim');
+
+            assert.deepEqual(drain.status(), { configured: true, draining: true, drained: true, pending: 0 });
+            assert.equal(await t.db.value('SELECT COUNT(*) FROM run_jobs'), 0);
+            const job = await t.db.maybe('SELECT * FROM run_checks_jobs');
+            assert.deepEqual([job.state, job.run_job_id, Number(job.attempts)], ['waiting', null, 0], 'the check job still waits, unspent');
+        } finally { await t.close(); }
+    });
+
     done();
 }
 

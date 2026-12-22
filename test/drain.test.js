@@ -158,6 +158,102 @@ async function main() {
             assert.deepStrictEqual(t.app.locals.drain.status(), { configured: true, draining: true, drained: true, pending: 0 });
         });
 
+        const sessionStore = require('../server/sessions/store');
+        const ownersSessions = async (owner) => Number(await t.db.value('SELECT COUNT(*) FROM run_sessions WHERE owner = $1', [`user:${owner}`]));
+
+        await check('session-fence: a session whose insert was still awaiting when the drain started is rolled back, not admitted', async () => {
+            fs.unlinkSync(flag);
+            const someone = contracts.ids.newId('user');
+            const as = { token: t.network.signUser({ subject: someone }) };
+            const original = sessionStore.insert;
+            // The insert itself settles, then the drain starts before the admission does.
+            sessionStore.insert = async (...a) => { const made = await original(...a); fs.writeFileSync(flag, ''); return made; };
+            let r;
+            try { r = await t.call('POST', '/api/v1/sessions', { ...as, body: { kind: 'browser', idempotency_key: 'fenced' } }); }
+            finally { sessionStore.insert = original; }
+            assert.strictEqual(r.status, 503, r.text);
+            assert.strictEqual(r.json.code, 'run.draining');
+            assert.strictEqual(r.headers.get('retry-after'), '60');
+            assert.strictEqual(await ownersSessions(someone), 0, 'the session row was rolled back');
+            const h = await health();
+            assert.deepStrictEqual([h.draining, h.drained, h.admissions_pending], [true, true, 0]);
+            // Its key was never taken: after the drain the same request is admitted as new.
+            fs.unlinkSync(flag);
+            const again = await t.call('POST', '/api/v1/sessions', { ...as, body: { kind: 'browser', idempotency_key: 'fenced' } });
+            assert.strictEqual(again.status, 201, again.text);
+        });
+
+        await check('keyed-both-orders: a key another request takes while this one is past its lookup answers that session or 409, drain or not', async () => {
+            if (fs.existsSync(flag)) fs.unlinkSync(flag);
+            const db = t.app.locals.db;
+            const original = db.maybe;
+            /**
+             * Request B misses at its idempotency lookup; then request A with the same key is admitted and, when `drainAfter`
+             * is set, the drain starts, all before B writes. B's answer is the outcome.
+             */
+            const race = async ({ bodyA, bodyB, drainAfter, query = '' }) => {
+                const someone = contracts.ids.newId('user');
+                const as = { token: t.network.signUser({ subject: someone }) };
+                let first = null;
+                db.maybe = async function (sql, ...rest) {
+                    const out = await original.call(this, sql, ...rest);
+                    if (!first && /FROM run_sessions WHERE owner = \$1 AND idempotency_key = \$2/.test(sql)) {
+                        db.maybe = original;
+                        first = await t.call('POST', `/api/v1/sessions${query}`, { ...as, body: bodyA });
+                        assert.strictEqual(first.status, 201, first.text);
+                        if (drainAfter) fs.writeFileSync(flag, '');
+                    }
+                    return out;
+                };
+                let second;
+                try { second = await t.call('POST', `/api/v1/sessions${query}`, { ...as, body: bodyB }); }
+                finally { db.maybe = original; }
+                const count = await ownersSessions(someone);
+                if (fs.existsSync(flag)) fs.unlinkSync(flag);
+                return { first, second, count };
+            };
+            const same = { kind: 'browser', idempotency_key: 'both' };
+            const other = { kind: 'browser', width: 1024, idempotency_key: 'both' };
+            for (const drainAfter of [false, true]) {
+                const matching = await race({ bodyA: same, bodyB: same, drainAfter });
+                assert.strictEqual(matching.second.status, 200, `matching, drain ${drainAfter}: ${matching.second.text}`);
+                assert.strictEqual(matching.second.json.id, matching.first.json.id);
+                assert.strictEqual(matching.count, 1);
+                const conflict = await race({ bodyA: same, bodyB: other, drainAfter });
+                assert.strictEqual(conflict.second.status, 409, `other work, drain ${drainAfter}: ${conflict.second.text}`);
+                assert.strictEqual(conflict.second.json.code, 'run.idempotency.conflict');
+                assert.strictEqual(conflict.count, 1);
+            }
+        });
+
+        await check('keyed-both-orders: a matching pooled retry is answered while its pool cannot be read now, and during a drain', async () => {
+            if (fs.existsSync(flag)) fs.unlinkSync(flag);
+            const someone = contracts.ids.newId('user');
+            const as = { token: t.network.signUser({ subject: someone }) };
+            const broker = t.app.locals.broker;
+            const original = broker.poolConfig;
+            const body = { kind: 'browser', idempotency_key: 'pooled' };
+            let made;
+            broker.poolConfig = async () => ({});
+            try { made = await t.call('POST', '/api/v1/sessions?pool=gpu', { ...as, body }); }
+            finally { broker.poolConfig = original; }
+            assert.strictEqual(made.status, 201, made.text);
+            broker.poolConfig = async () => { throw Object.assign(new Error('pool settings unavailable'), { status: 503, code: 'run.compute.unavailable' }); };
+            try {
+                const retry = await t.call('POST', '/api/v1/sessions?pool=gpu', { ...as, body });
+                assert.strictEqual(retry.status, 200, retry.text);
+                assert.strictEqual(retry.json.id, made.json.id);
+                fs.writeFileSync(flag, '');
+                const draining = await t.call('POST', '/api/v1/sessions?pool=gpu', { ...as, body });
+                assert.strictEqual(draining.status, 200, draining.text);
+                assert.strictEqual(draining.json.id, made.json.id);
+                const conflict = await t.call('POST', '/api/v1/sessions?pool=gpu', { ...as, body: { ...body, width: 1024 } });
+                assert.strictEqual(conflict.status, 409, conflict.text);
+                assert.strictEqual(conflict.json.code, 'run.idempotency.conflict');
+            } finally { broker.poolConfig = original; }
+            assert.strictEqual(await ownersSessions(someone), 1);
+        });
+
         await check('flag file removed: work is admitted again, with no restart', async () => {
             fs.unlinkSync(flag);
             const r = await submit();
