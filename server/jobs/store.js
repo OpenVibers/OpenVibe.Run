@@ -14,9 +14,9 @@
  * ttl_ms, limits, net, inputs) plus the fields platform.job@1 has no place for and 0001_jobs.sql has no
  * column for — `requirements` (platform.workload-requirements@1, required by run.job-read-result@1 and by
  * placement), `placed_at` (timings.placed_at) and `cancel_requested` (a cancel of a placed or running job,
- * which the dispatcher bridge turns into a job_cancel in plan T14 step 6), `sent_to` (the worker a frame was sent
- * to, written before the send: see markSending) and, once a job has ended, `args_ended` / `args_held` (its long
- * text arguments: migrations/0025_job_args_end.sql). server/dispatch/index.js assembles the frame from the
+ * which the dispatcher bridge turns into a job_cancel in plan T14 step 6), `sent_to` (the workers a frame was sent
+ * to, written before each send and empty from the start: see markSending) and, once a job has ended, `args_ended` /
+ * `args_held` / `args_turn` (its long text arguments: migrations/0025_job_args_end.sql). server/dispatch/index.js assembles the frame from the
  * platform.job@1 keys alone and validates it before anything is sent.
  *
  * The store is row access only: every state change happens inside the caller's transaction, so the
@@ -96,6 +96,9 @@ function normalize(body, { projectId, requester, via = null, idempotencyKey, now
         requirements: body.requirements || requirementsDefault(body.class),
         // The machine the caller pinned (Codes C9c): kept on the job record, never in the platform.job@1 frame.
         ...(body.node ? { node: body.node } : {}),
+        // No frame has left Run yet (markSending adds each worker before its send). A row without this list was stored
+        // by an earlier release that sent without writing it, so its end waits for every worker (0025 run_job_sent_to).
+        sent_to: [],
     };
     // The platform.job@1 body the node will be sent (frameOf drops requirements — platform.job@1 has no
     // field for it), validated here once so a node can never be handed something off-contract.
@@ -219,23 +222,26 @@ const dueTtl = (db, at, limit = 500) => db.many(`SELECT * FROM run_jobs WHERE st
  */
 const markSending = (db, id, worker) => db.maybe(
     `UPDATE run_jobs SET job = jsonb_set(job, '{sent_to}', CASE
-         WHEN jsonb_typeof(job->'sent_to') <> 'array' OR job->'sent_to' IS NULL THEN jsonb_build_array($2::text)
-         WHEN job->'sent_to' ? $2::text THEN job->'sent_to'
-         ELSE job->'sent_to' || to_jsonb($2::text) END)
+         WHEN run_job_sent_to(job) ? $2::text THEN run_job_sent_to(job)
+         ELSE run_job_sent_to(job) || to_jsonb($2::text) END)
      WHERE id = $1 AND state = 'queued' RETURNING *`,
     [id, worker]);
 
 /**
- * Ended jobs still holding their long args, last changed at or before `before`, in (updated_at, id) order after `after`
- * (the poller's own cursor, { at, id }; null starts from the oldest). Walking on past the rows a worker keeps answering
- * "still running" for means those can never fill every page and leave the rest unasked.
+ * Ended jobs still holding their long args that ended at or before `before`, the next `limit` in their turn: a row not
+ * asked about yet by its end (updated_at), one already asked by job.args_turn, which the poller sets when it asks (heldTurn)
+ * to the `before` of that tick. So a row just asked goes behind every row that tick could already see and ahead of every
+ * row that becomes askable later: rows that keep arriving can never keep an older one from its next turn, and each row
+ * is asked again within (rows askable then) / limit ticks.
  */
-function held(db, before, limit, after = null) {
-    const params = [before, limit];
-    let page = '';
-    if (after) { params.push(after.at, after.id); page = ' AND (updated_at, id) > ($3::bigint, $4::text)'; }
-    return db.many(`SELECT * FROM run_jobs WHERE job ? 'args_held' AND updated_at <= $1${page} ORDER BY updated_at, id LIMIT $2`, params);
-}
+const held = (db, before, limit) => db.many(
+    `SELECT * FROM run_jobs WHERE job ? 'args_held' AND updated_at <= $1
+     ORDER BY COALESCE((job->>'args_turn')::bigint, updated_at), id LIMIT $2`, [before, limit]);
+
+/** The poller asked about a held row at the tick whose horizon was `turn` (held): it waits behind what that tick saw. */
+const heldTurn = (db, id, turn) => db.maybe(
+    `UPDATE run_jobs SET job = jsonb_set(job, '{args_turn}', to_jsonb($2::bigint)) WHERE id = $1 AND job ? 'args_held' RETURNING id`,
+    [id, turn]);
 
 /**
  * `worker` answered for an ended job (it ended there, or it never had it): it leaves job.args_held, and once no worker is
@@ -282,8 +288,9 @@ async function cancel(db, id, projectId, at) {
 /**
  * Copy what Bot answers for a job (plan T14 step 6, R1c): state, placement, timings, exit, result and the
  * metered wall clock. Run keeps its own job record otherwise untouched; the first placement stamps
- * placed_at, which run.job-read-result@1 requires from `placed` on. An end state copied here is the placed
- * worker's own word (job.worker_ended: migrations/0025_job_args_end.sql). → the row, or null.
+ * placed_at, which run.job-read-result@1 requires from `placed` on. An end state copied here with its job_exit
+ * (exit_reason or finished_at) is the placed worker's terminal word (job.worker_ended: migrations/0025_job_args_end.sql);
+ * one without (Bot's cancel of a job its node has not started) is not. → the row, or null.
  */
 async function mirror(db, id, bot = {}, at) {
     const placed = bot.node_id ? at : null;
@@ -311,7 +318,8 @@ async function mirror(db, id, bot = {}, at) {
              usage_read = GREATEST(usage_read, COALESCE($12, 0)),
              job = CASE WHEN $13::bigint IS NULL OR job ? 'placed_at' THEN job
                         ELSE jsonb_set(job, '{placed_at}', to_jsonb($13::bigint)) END
-                   || CASE WHEN $2::text IN ('succeeded', 'failed', 'cancelled', 'expired') THEN '{"worker_ended": true}'::jsonb ELSE '{}'::jsonb END,
+                   || CASE WHEN $2::text IN ('succeeded', 'failed', 'cancelled', 'expired') AND ($7::bigint IS NOT NULL OR $8::text IS NOT NULL)
+                           THEN '{"worker_ended": true}'::jsonb ELSE '{}'::jsonb END,
              placement_line = COALESCE($15, placement_line),
              placement_option_key = COALESCE($16, placement_option_key),
              placement_step_kind = COALESCE($17, placement_step_kind),
@@ -331,9 +339,9 @@ async function mirror(db, id, bot = {}, at) {
  * The first settlement wins; a second is a no-op (changed:false), so the run.job.* event of a state is
  * enqueued once. `exit` is the platform.job-frame@1 job_exit reason, `code` its exit status; the error
  * code is derived from the reason unless the caller names one (run.job.unplaceable, run.job.ttl).
- * `workerEnded` is true only when the worker the job is placed on reported this end (the poller's mirror): any
- * other end (a ttl, a failure Run gave up on) leaves the job's long args held until that worker answers
- * (migrations/0025_job_args_end.sql). → { row, changed }
+ * `workerEnded` is true only when the worker the job is placed on proved this end for good (the poller's mirror,
+ * botEnded/providerEnded): any other end (a ttl, a failure Run gave up on, a worker's provisional cancel) leaves the
+ * job's long args held until that worker answers (migrations/0025_job_args_end.sql). → { row, changed }
  */
 async function settle(db, id, { state, exit = null, code = null, result = null, wallMs = null, errorCode = null, errorDetail = null, at, workerEnded = false }) {
     if (!isEndState(state)) fail(422, 'run.invalid_input', `settle: ${state} is not an end state`);
@@ -406,5 +414,5 @@ module.exports = {
     // The poller's reads (waiting → placed → active → ended).
     waiting, active, dueTtl,
     // The send fence and the ended jobs whose long args wait for their workers' word.
-    markSending, held, releaseArgs,
+    markSending, held, heldTurn, releaseArgs,
 };

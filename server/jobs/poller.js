@@ -54,6 +54,16 @@ const cancelling = (row) => obj(row.job).cancel_requested === true;
 const RUN_STATE_OF = { queued: 'placed', running: 'running', succeeded: 'succeeded', failed: 'failed', cancelled: 'cancelled', expired: 'expired' };
 
 /**
+ * Whether Bot's record proves the job ended for good on its side (migrations/0025_job_args_end.sql: only then may its
+ * long args leave Run's row): an end state its node's job_exit settled (exit_reason, finished_at), or one whose frame
+ * never left Bot (sent_at null: Bot sends only a queued row). Bot cancels a job its node has not started at once, and
+ * "job_exit still settles it": the node may hold the frame and start it anyway, so that `cancelled` proves nothing.
+ */
+const botEnded = (b) => Boolean(b && END_STATES.has(b.state) && (b.exit_reason != null || b.finished_at != null || b.sent_at == null));
+/** The same for the provider's browser-provider.job-state@1: an end state with the finish it says it reached. */
+const providerEnded = (p) => Boolean(p && END_STATES.has(RUN_STATE_OF[p.state]) && (p.exit_reason != null || p.finished_ms != null));
+
+/**
  * createPoller({ config, db, store, events, stream, bot, provider, usageRelay, placement, now, log }) → { tick,
  * sweep, placeOne, cancelNow, start, stop, status }. `provider` is the managed-browser adapter (absent: no job
  * is ever routed to it); `usageRelay` is kicked after readings commit. Every dependency is injected; nothing here
@@ -72,8 +82,6 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
     // without being placed, the provider is asked to stop it (process memory, like the sets above).
     const unconfirmed = new Set();
     let offersWarnedAt = 0;
-    // Where the walk over the ended jobs still holding their long args goes on from (releaseHeld): { at, id } or null.
-    let heldAfter = null;
     /** Where a job's calls go: the provider Run stored on its row decides, never an answer. */
     const external = (row) => row.provider === BROWSER_PROVIDER;
     const anyEnabled = () => Boolean(bot.enabled || (provider && provider.enabled));
@@ -407,11 +415,12 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
                     state: null, node_id: row.node_id, provider: null, region: null,
                     started_ms: b.started_ms ?? null, wall_ms: b.wall_ms ?? null, usage_read: b.usage_read ?? null,
                 }, at);
-                // Bot's own end for the job: its word for the worker the job is placed on (workerEnded).
+                // Bot's own end for the job answers for the worker it is placed on only when it is terminal: a cancel
+                // Bot made before the node started the job is not (botEnded), so its long args wait for releaseHeld.
                 const s = await store.settle(t, row.id, {
                     state: moved, exit: b.exit_reason ?? null, code: b.exit_code ?? null,
                     result: b.result ?? null, wallMs: b.wall_ms ?? null,
-                    errorDetail: detailOf(b), at, workerEnded: true,
+                    errorDetail: detailOf(b), at, workerEnded: botEnded(b),
                 });
                 if (s.changed) await events.ofState(t, s.row);
                 return s;
@@ -496,7 +505,7 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
                     state: moved, exit: p.exit_reason ?? null, code: p.exit_code ?? null,
                     result: moved === 'succeeded' ? p.result ?? null : null, wallMs: m.wallMs,
                     errorDetail: m.clamped ? `browser-provider claimed ${m.claimedMs} ms; billed ${m.wallMs} ms (observed + ${METER_SLACK_MS} ms)` : null, at,
-                    workerEnded: true,
+                    workerEnded: providerEnded(p),
                 });
                 if (s.changed) {
                     await events.ofState(t, s.row);
@@ -543,25 +552,26 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
     }
 
     /**
-     * An ended job whose frame may still be on a worker that has not said the job ended there keeps its long args
+     * An ended job whose frame may still be on a worker that has not proven the job ended there keeps its long args
      * (job.args_held, the workers still to answer: migrations/0025_job_args_end.sql): a job Run cancelled or expired
-     * while a node may still run it, one sent and then ended before a placement was recorded, one sent to a worker before
-     * a retry placed it on another. Each such worker is asked; one that says the job ended, or that it never had it,
+     * while a node may still run it, one a worker cancelled only provisionally, one sent and then ended before a placement
+     * was recorded, one sent to a worker before a retry placed it on another, one stored before that list existed. Each
+     * such worker is asked; one whose answer proves the end (botEnded, providerEnded) or that never had the job (404)
      * leaves the list, and the text leaves the row with the last one. Asked only once a send still in flight would have
      * finished (twice the worker's timeout after the end), so a frame landing late is never missed. Anything else (a job
-     * still live there, an answer Run cannot read, a worker that does not answer) keeps them, and a later tick asks again.
+     * still live there, a provisional end, an answer Run cannot read, a worker that does not answer) keeps them, and a
+     * later turn asks again.
      *
-     * Each tick takes the next page after the last row it asked about (heldAfter) and starts over from the oldest when
-     * the walk runs out, so rows a worker keeps answering "still running" for never fill every page and starve the rest.
+     * Each tick asks the next maxPerTick rows in turn (store.held) and moves each behind what this tick could see
+     * (store.heldTurn) before asking, whatever the answer: the work per tick is bounded, and neither rows that keep
+     * arriving nor a worker that never answers can keep any row from its next turn.
      */
     async function releaseHeld(at) {
         const graceMs = 2 * Math.max(Number(config.dispatch.timeoutMs) || 0, Number(config.browserProvider && config.browserProvider.timeoutMs) || 0);
-        const limit = config.dispatch.maxPerTick;
-        const rows = await store.held(db, at - graceMs, limit, heldAfter);
-        const last = rows[rows.length - 1];
-        heldAfter = rows.length < limit || !last ? null : { at: last.updated_at, id: last.id };
+        const before = at - graceMs;
         const out = [];
-        for (const row of rows) {
+        for (const row of await store.held(db, before, config.dispatch.maxPerTick)) {
+            await store.heldTurn(db, row.id, before);
             const waiting = obj(row.job).args_held;
             for (const name of Array.isArray(waiting) ? waiting : []) {
                 const toBot = name !== BROWSER_PROVIDER;
@@ -570,9 +580,8 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
                 let answer;
                 try { answer = await worker.state(row.id); }
                 catch (e) { stat.last_error = e.message; continue; }
-                const theirs = answer && (toBot ? botRowOf(row, answer.job) : answer);
-                const state = theirs && (toBot ? theirs.state : RUN_STATE_OF[theirs.state]);
-                if (answer && !END_STATES.has(state)) continue;   // still live there (or an answer Run cannot read): kept
+                // null: the worker never had the job. Otherwise only a terminal end counts (a refused record proves nothing).
+                if (answer && !(toBot ? botEnded(botRowOf(row, answer.job)) : providerEnded(answer))) continue;
                 const released = await store.releaseArgs(db, row.id, name);
                 if (released && !obj(released.job).args_held) out.push(note(row.id, row.state, { args_released: true }));
             }

@@ -56,7 +56,8 @@ const closer = (server) => () => new Promise((r) => { server.closeAllConnections
 async function startFakeProvider() {
     const jobs = new Map();
     const calls = [];
-    const mode = { fail5xx: new Map(), missing: new Set(), broken: new Map() };   // fail5xx: job id → answers left to fail
+    // fail5xx: job id → answers left to fail; provisionalCancel: job ids whose cancel is taken but not finished yet.
+    const mode = { fail5xx: new Map(), missing: new Set(), broken: new Map(), provisionalCancel: new Set() };
     const stateOf = (row) => ({
         id: row.id, state: row.state, started_ms: row.started_ms, finished_ms: row.finished_ms, wall_ms: row.wall_ms,
         exit_reason: row.exit_reason, exit_code: row.exit_code, result: row.result, stdout: null,
@@ -89,7 +90,9 @@ async function startFakeProvider() {
         if (mode.broken.has(row.id)) return answer(200, mode.broken.get(row.id)(stateOf(row)));
         if (req.method === 'GET' && parts.length === 3) return answer(200, stateOf(row));
         if (req.method === 'POST' && parts[3] === 'cancel') {
-            if (!row.exit_reason) Object.assign(row, { state: 'cancelled', exit_reason: 'cancelled', exit_code: null, finished_ms: Date.now() });
+            if (row.exit_reason) return answer(200, stateOf(row));
+            if (mode.provisionalCancel.has(row.id)) Object.assign(row, { state: 'cancelled' });   // no finish yet
+            else Object.assign(row, { state: 'cancelled', exit_reason: 'cancelled', exit_code: null, finished_ms: Date.now() });
             return answer(200, stateOf(row));
         }
         return answer(404, { code: 'provider.not_found' });
@@ -368,6 +371,54 @@ async function main() {
             const gone = await stored(job.id);
             assert.deepStrictEqual([gone.args, Object.keys(gone.args_ended), gone.args_held], [{ url: 'https://example.com' }, ['page'], undefined]);
             assert.strictEqual((await read(job.id, project)).json.state, 'cancelled');
+        });
+
+        await check('a provider cancel with no finish is provisional: the long args stay until the provider says it finished (review 3: provisional cancel, active)', async () => {
+            const page = 'n'.repeat(6000);
+            const stored = async (id) => (await t.db.one('SELECT job FROM run_jobs WHERE id = $1', [id])).job;
+            const project = PROJECT();
+            const job = await submit({ args: { url: 'https://example.com', page } }, { project });
+            assert.strictEqual((await pollOne(job.id)).state, 'placed');
+            provider.mode.provisionalCancel.add(job.id);
+            try {
+                const asked = await t.call('POST', `/api/v1/jobs/${job.id}/cancel`, { cap: ['run.job.cancel'], project, sub: 'svc:builder' });
+                assert.strictEqual(asked.status, 200, asked.text);
+                assert.strictEqual((await pollOne(job.id)).state, 'cancelled');
+                assert.deepStrictEqual([provider.jobs.get(job.id).state, provider.jobs.get(job.id).finished_ms], ['cancelled', null]);
+                const held = await stored(job.id);
+                assert.deepStrictEqual([held.args.page === page, held.args_held], [true, ['browser-provider']], 'cancelled there, not finished');
+                await t.db.exec('UPDATE run_jobs SET updated_at = updated_at - 60000 WHERE id = $1', [job.id]);
+                await t.dispatch.poll();
+                assert.strictEqual((await stored(job.id)).args.page, page, 'still no finish: the text stays');
+                provider.finish(job.id, { state: 'cancelled', exit: 'cancelled', code: null, wallMs: 0 });
+                assert.strictEqual((await pollOne(job.id)).args_released, true);
+                assert.deepStrictEqual((await stored(job.id)).args, { url: 'https://example.com' });
+            } finally { provider.mode.provisionalCancel.delete(job.id); }
+        });
+
+        await check('a browser job the release before this one sent (no sent_to list) and Run cancelled after the upgrade: hosted, queued there, its long args stay (review 3: pre-upgrade send)', async () => {
+            const page = 'o'.repeat(6000);
+            const stored = async (id) => (await t.db.one('SELECT job FROM run_jobs WHERE id = $1', [id])).job;
+            const job = await submit({ args: { url: 'https://example.com', page } });
+            const project = await projectOf(job.id);
+            // The release before this one stored no sent_to and wrote none before sending: the frame reached the provider,
+            // its answer never reached the row (the process stopped for the upgrade), and the row is still queued.
+            await t.db.exec(`UPDATE run_jobs SET job = job - 'sent_to' WHERE id = $1`, [job.id]);
+            const legacy = await t.db.one('SELECT * FROM run_jobs WHERE id = $1', [job.id]);
+            await adapter.send({ job: require('../server/jobs/store').frameOf(legacy.job) });
+            assert.deepStrictEqual([provider.jobs.get(job.id).state, legacy.state], ['queued', 'queued']);
+            const asked = await t.call('POST', `/api/v1/jobs/${job.id}/cancel`, { cap: ['run.job.cancel'], project, sub: 'svc:builder' });
+            assert.strictEqual(asked.json.state, 'cancelled', asked.text);
+            const held = await stored(job.id);
+            assert.deepStrictEqual([held.args.page === page, held.args_held], [true, ['bot', 'browser-provider']], 'no list: any worker may hold its frame');
+            await t.db.exec('UPDATE run_jobs SET updated_at = updated_at - 60000 WHERE id = $1', [job.id]);
+            await t.dispatch.poll();
+            assert.strictEqual(provider.jobs.get(job.id).state, 'queued');
+            assert.strictEqual((await stored(job.id)).args.page, page, 'queued at the provider: the text stays');
+            provider.finish(job.id, { state: 'cancelled', exit: 'cancelled', code: null, wallMs: 0 });
+            await t.dispatch.poll();
+            const after = await stored(job.id);
+            assert.deepStrictEqual([after.args.page === page, after.args_held], [true, ['bot']], 'the provider proved its end; Bot (unreachable here) has not answered');
         });
 
         await check('the provider\'s key is never in a log, a status or a read result', async () => {

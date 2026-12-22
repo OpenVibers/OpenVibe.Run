@@ -229,24 +229,79 @@ async function checks(t) {
         assert.deepStrictEqual([gone.args, Object.keys(gone.args_ended), gone.args_held], [{}, ['audio_b64'], undefined]);
     });
 
-    await check('the held rows are walked page by page: a worker that never answers cannot hide the rows after it (review point 3)', async () => {
+    await check('the held rows take turns: one just asked waits behind what its tick saw, and rows that end later wait behind it (review 3)', async () => {
         const store = require('../server/jobs/store');
         const sound = 'UklGR' + 's'.repeat(5000), ask = { ...cap(['run.job.submit'], projectA, 'svc:builder') };
+        const heldNow = async (before, limit) => (await store.held(t.db, before, limit)).map((r) => r.id).filter((id) => ids.includes(id));
         const ids = [];
-        for (let i = 0; i < 3; i++) {
-            const made = await t.call('POST', '/api/v1/jobs', { body: t.request({ args: { audio_b64: sound } }), ...ask, key: `walk:${i}` });
+        const end = async (i, at) => {
+            const made = await t.call('POST', '/api/v1/jobs', { body: t.request({ args: { audio_b64: sound } }), ...ask, key: `turn:${i}` });
             ids.push(made.json.job.id);
             await store.markSending(t.db, made.json.job.id, 'bot');
             await store.cancel(t.db, made.json.job.id, projectA, Date.now());
-            await t.db.exec('UPDATE run_jobs SET updated_at = $2 WHERE id = $1', [made.json.job.id, 10 + i]);
-        }
-        const first = await store.held(t.db, 100, 1);
-        assert.deepStrictEqual(first.map((r) => r.id), [ids[0]]);
-        const next = await store.held(t.db, 100, 1, { at: first[0].updated_at, id: first[0].id });
-        assert.deepStrictEqual(next.map((r) => r.id), [ids[1]]);
-        const rest = await store.held(t.db, 100, 5, { at: next[0].updated_at, id: next[0].id });
-        assert.deepStrictEqual(rest.map((r) => r.id), [ids[2]]);
+            await t.db.exec('UPDATE run_jobs SET updated_at = $2 WHERE id = $1', [made.json.job.id, at]);
+        };
+        for (let i = 0; i < 3; i++) await end(i, 10 + i);
+        assert.deepStrictEqual(await heldNow(100, 500), ids, 'not asked yet: in the order they ended');
+        assert.ok(await store.heldTurn(t.db, ids[0], 100));                       // asked at the tick whose horizon was 100
+        assert.strictEqual((await storedJob(ids[0])).args_turn, 100);
+        await end(3, 150);                                                        // ended after that tick's horizon
+        assert.deepStrictEqual(await heldNow(200, 500), [ids[1], ids[2], ids[0], ids[3]], 'behind what its tick saw, ahead of what came later');
         for (const id of ids) assert.ok(await store.releaseArgs(t.db, id, 'bot'));
+        assert.deepStrictEqual([(await storedJob(ids[0])).args_turn, (await storedJob(ids[0])).args_held], [undefined, undefined], 'the turn leaves with the text');
+        assert.strictEqual(await store.heldTurn(t.db, ids[0], 300), null, 'a released row takes no turn');
+    });
+
+    await check('a job stored by the release before this one (no sent_to list) keeps its long args at its end until every worker answers (review 3: pre-upgrade send)', async () => {
+        const fs = require('fs');
+        const os = require('os');
+        const path = require('path');
+        const store = require('../server/jobs/store');
+        const { createDb } = require('openvibe-sdk/db');
+        const { MIGRATIONS } = require('../server/db');
+        const quiet = { log() {}, warn() {}, error: (...a) => console.error(...a) };
+        const sound = 'UklGR' + 'p'.repeat(5000);
+        // A native database at the schema the release before this one ran (0001-0024), its rows stored as that release did.
+        const earlier = fs.mkdtempSync(path.join(os.tmpdir(), 'run-pre-0025-'));
+        for (const f of fs.readdirSync(MIGRATIONS)) if (/^\d{4}_.+\.sql$/.test(f) && f < '0025') fs.copyFileSync(path.join(MIGRATIONS, f), path.join(earlier, f));
+        const db = createDb({ pglite: true, service: 'run-test-upgrade', log: quiet });
+        try {
+            await db.migrate({ dir: earlier, log: quiet, windowDays: 0 });
+            const { newJobId, requirementsDefault } = require('../server/util');
+            const legacy = async (key) => {
+                const body = t.request({ args: { audio_b64: sound, lang: 'en' } }), now = Date.now();
+                // The job record as that release's normalize() wrote it: no sent_to.
+                const job = { id: newJobId(now), class: body.class, args: body.args, ttl_ms: body.limits.wall_ms + 600_000, limits: body.limits,
+                    net: body.egress || 'none', inputs: body.inputs || [], requirements: body.requirements || requirementsDefault(body.class) };
+                const { row } = await store.put(db, { id: job.id, project_id: projectA, requester: 'svc:builder', via: null, idempotency_key: key,
+                    class: job.class, job, ttl_ms: job.ttl_ms, state: 'queued', created_at: now, updated_at: now, wall_ms: 0, usage_read: 0 });
+                return row.id;
+            };
+            const queued = await legacy('pre:queued');                           // sent, answer lost: still queued
+            const running = await legacy('pre:running');                         // placed on a node
+            const resent = await legacy('pre:resent');                           // still queued, sent again after the upgrade
+            await db.exec('UPDATE run_jobs SET state = $2, node_id = $3, started_ms = $4 WHERE id = $1', [running, 'running', contracts.ids.newId('device'), Date.now()]);
+            assert.ok(!(await db.one('SELECT job FROM run_jobs WHERE id = $1', [queued])).job.sent_to);
+            // The upgrade.
+            await db.migrate({ dir: MIGRATIONS, log: quiet, windowDays: 0 });
+            const job = async (id) => (await db.one('SELECT job FROM run_jobs WHERE id = $1', [id])).job;
+            await store.cancel(db, queued, projectA, Date.now());
+            assert.deepStrictEqual([(await job(queued)).args.audio_b64 === sound, (await job(queued)).args_held], [true, ['bot', 'browser-provider']],
+                'Run cannot know where that release sent it: every worker answers first');
+            await store.settle(db, running, { state: 'succeeded', exit: 'exited', code: 0, at: Date.now(), workerEnded: true });
+            assert.deepStrictEqual([(await job(running)).args.audio_b64 === sound, (await job(running)).args_held], [true, ['browser-provider']],
+                'Bot proved its end; a send to the provider before the retry is not ruled out');
+            assert.ok(await store.markSending(db, resent, 'bot'));
+            assert.deepStrictEqual((await job(resent)).sent_to, ['bot', 'browser-provider'], 'a send after the upgrade keeps the unknown');
+            await store.cancel(db, resent, projectA, Date.now());
+            assert.deepStrictEqual((await job(resent)).args_held, ['bot', 'browser-provider']);
+            assert.ok(await store.releaseArgs(db, queued, 'bot'));
+            assert.ok(await store.releaseArgs(db, queued, 'browser-provider'));
+            assert.deepStrictEqual([(await job(queued)).args, Object.keys((await job(queued)).args_ended)], [{ lang: 'en' }, ['audio_b64']]);
+        } finally {
+            await db.close().catch(() => {});
+            fs.rmSync(earlier, { recursive: true, force: true });
+        }
     });
 
     await check('the idempotency key is scoped per project: another project may reuse it', async () => {

@@ -8,17 +8,30 @@
 -- caller sent as an object that happens to look like one can never be taken for the text it hashes: a repeat of the request
 -- is compared on args and args_ended apart (server/jobs/ended-args.js, the same limit).
 --
--- When: only once every worker a frame of the job may sit on has said the job ended there, or that it never had it. Those
--- workers are each one Run sent the frame to (job.sent_to, a list: a retry may send to another worker, and the first one is
--- not forgotten) and the one the job was placed on ('browser-provider' when the row's provider is that adapter, else 'bot'
--- for a node). An end the placed worker reported (the poller's mirror, store.mirror/settle with job.worker_ended, a marker
--- this trigger removes) answers for that worker; an end Run decided itself (a cancel or a ttl while the job may still run, a
--- failure Run gave up on) answers for none. A job with no such worker never left Run, and loses the text at once. Any other
--- row is marked job.args_held = [the workers still to answer]; the poller asks each one and removes the text once the list is
--- empty (server/jobs/poller.js releaseHeld, store.releaseArgs).
+-- When: only once every worker a frame of the job may sit on has proven the job ended there for good, or that it never had
+-- it. Those workers are each one Run sent the frame to (job.sent_to, a list: a retry may send to another worker, and the
+-- first one is not forgotten) and the one the job was placed on ('browser-provider' when the row's provider is that
+-- adapter, else 'bot' for a node). A row with no job.sent_to list at all was stored by a release from before this one, which
+-- sent without writing it: any worker may hold its frame, so it waits for both (run_job_sent_to). Rows Run stores from now
+-- on start with an empty list (server/jobs/store.js normalize).
+--
+-- Proof is the worker's terminal word, never a provisional one: Bot's own cancel of a job its node has not started is
+-- `cancelled` at once while the node may still start it ("job_exit still settles it"), so only an end its node's job_exit
+-- settled (or one whose frame never left Bot) counts; the provider's end counts with its finish. The poller judges that
+-- (server/jobs/poller.js botEnded/providerEnded) and marks it job.worker_ended, a one-shot marker this trigger removes; it
+-- answers for the placed worker only. An end Run decided itself (a cancel or a ttl while the job may still run, a failure Run
+-- gave up on) answers for none. A job no worker may hold loses the text at once. Any other row is marked
+-- job.args_held = [the workers still to answer]; the poller asks each one and removes the text once the list is empty
+-- (releaseHeld, store.releaseArgs). job.args_turn is that walk's own place for the row (store.held): it is not the job's.
+
+-- The workers a job's frame may have been sent to: its own list, or both for a row from before this release.
+CREATE FUNCTION run_job_sent_to(job jsonb) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE WHEN jsonb_typeof(job->'sent_to') = 'array' THEN job->'sent_to' ELSE '["bot", "browser-provider"]'::jsonb END
+$$;
+
 CREATE FUNCTION run_job_args_end(job jsonb) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
-    SELECT CASE WHEN long.ended IS NULL THEN job - 'args_held'
-        ELSE jsonb_set(jsonb_set(job - 'args_held', '{args}', (job->'args') - long.names), '{args_ended}',
+    SELECT CASE WHEN long.ended IS NULL THEN job - 'args_held' - 'args_turn'
+        ELSE jsonb_set(jsonb_set(job - 'args_held' - 'args_turn', '{args}', (job->'args') - long.names), '{args_ended}',
             COALESCE(job->'args_ended', '{}'::jsonb) || long.ended) END
     FROM (SELECT jsonb_object_agg(a.k, jsonb_build_object(
                      'sha256', encode(sha256(convert_to(a.v #>> '{}', 'UTF8')), 'hex'), 'bytes', octet_length(a.v #>> '{}'))) AS ended,
@@ -31,7 +44,7 @@ CREATE FUNCTION run_job_ended() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
     confirmed boolean := COALESCE(NEW.job->>'worker_ended', '') = 'true';
     placed_on text := CASE WHEN NEW.provider = 'browser-provider' THEN 'browser-provider' WHEN NEW.node_id IS NOT NULL THEN 'bot' END;
-    workers jsonb := CASE WHEN jsonb_typeof(NEW.job->'sent_to') = 'array' THEN NEW.job->'sent_to' ELSE '[]'::jsonb END;
+    workers jsonb := run_job_sent_to(NEW.job);
 BEGIN
     NEW.job := NEW.job - 'worker_ended';
     -- A worker's word on a row whose state did not move (it had already ended) changes nothing.
@@ -44,7 +57,7 @@ BEGIN
     IF confirmed AND placed_on IS NOT NULL THEN
         workers := workers - placed_on;
     END IF;
-    IF workers = '[]'::jsonb OR run_job_args_end(NEW.job) IS NOT DISTINCT FROM (NEW.job - 'args_held') THEN
+    IF workers = '[]'::jsonb OR run_job_args_end(NEW.job) IS NOT DISTINCT FROM (NEW.job - 'args_held' - 'args_turn') THEN
         NEW.job := run_job_args_end(NEW.job);
     ELSE
         NEW.job := jsonb_set(NEW.job, '{args_held}', workers);
@@ -57,6 +70,7 @@ CREATE TRIGGER run_job_ended BEFORE UPDATE ON run_jobs FOR EACH ROW
           OR NEW.job ? 'worker_ended')
     EXECUTE FUNCTION run_job_ended();
 
--- The rows still holding their text, in the order the poller walks them (updated_at, id): few, and only until their
--- workers answer.
-CREATE INDEX run_jobs_args_held ON run_jobs (updated_at, id) WHERE job ? 'args_held';
+-- The rows still holding their text, in the order the poller asks about them (store.held): a row not yet asked sits at
+-- the time it ended, one asked sits at the newest end that tick could see, so whatever becomes askable later queues
+-- behind it. Few rows, and only until their workers answer.
+CREATE INDEX run_jobs_args_held ON run_jobs ((COALESCE((job->>'args_turn')::bigint, updated_at)), id) WHERE job ? 'args_held';
