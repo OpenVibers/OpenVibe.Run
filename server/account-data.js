@@ -33,7 +33,7 @@ const TABLES = [
 
 /** The jobs the person submitted: their own work, with its result. */
 async function extraExport(db, subject) {
-    const jobs = await db.many(`SELECT id, project_id, class, state, provider, region, job, result, ttl_ms, created_at, updated_at, started_ms, finished_ms, wall_ms, usage_read, error_code
+    const jobs = await db.many(`SELECT id, project_id, class, state, provider, region, job, args_ended, result, ttl_ms, created_at, updated_at, started_ms, finished_ms, wall_ms, usage_read, error_code
         FROM run_jobs WHERE requester = $1 ORDER BY created_at DESC LIMIT 5000`, [`user:${subject}`]);
     return jobs.length ? [{ name: 'jobs.json', content: jobs }] : [];
 }

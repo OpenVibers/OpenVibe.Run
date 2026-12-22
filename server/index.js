@@ -43,7 +43,9 @@ async function main() {
     keys.start();
     const ticketKey = tickets.start();
 
+    let argsEnd = null;
     if (config.jobs.enabled) {
+        argsEnd = require('./jobs/args-end').start(db);   // ended jobs' long arguments leave their rows
         // The dispatcher's poller owns its own interval (RUN_POLL_MS): one tick sweeps the ttl, places the
         // queued jobs and mirrors every placed or running one (server/jobs/poller.js). Off without Bot
         // credentials: start() then does nothing and every job stays queued.
@@ -92,6 +94,7 @@ async function main() {
             () => keys.stop(),
             () => tickets.stop(),
             () => dispatch.stop(),
+            () => clearInterval(argsEnd),
             () => checks.stop(),
             () => broker.stop(),
             () => sessions.stop(),
