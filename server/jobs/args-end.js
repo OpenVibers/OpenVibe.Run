@@ -12,7 +12,8 @@
  * What stays: args_ended keeps the SHA-256 and size of each text under its name, so a repeat of the request is still the
  * same request (identity below). '{}' means nothing in the row was long; NULL, that it has not been looked at.
  *
- * Rows that ended before SINCE are left alone.
+ * Jobs created before SINCE are left alone, whatever touches their row later. A person's export of their jobs shows the
+ * hashes in args_ended once the texts are gone (server/account-data.js).
  */
 const { createHash } = require('crypto');
 
@@ -42,7 +43,7 @@ const SWEEP = `
     WITH due AS MATERIALIZED (
         SELECT id, job FROM run_jobs
         WHERE args_ended IS NULL AND state IN ('succeeded', 'failed', 'cancelled', 'expired') AND updated_at >= $1 AND updated_at <= $2
-          AND created_at + COALESCE((job->>'ttl_ms')::bigint, 86400000) <= $2
+          AND created_at >= $1 AND created_at + COALESCE((job->>'ttl_ms')::bigint, 86400000) <= $2
         ORDER BY updated_at, id LIMIT $3 FOR UPDATE SKIP LOCKED
     ), cut AS (
         SELECT due.id, array_agg(a.k) FILTER (WHERE a.k IS NOT NULL) AS names,

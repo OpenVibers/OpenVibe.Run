@@ -490,7 +490,7 @@ async function checks(t) {
         const plain = (await submit('sound:5', { ...t.request(), args: { width: 1 } })).json.job.id;
         const created = Number((await row(ended)).created_at);
         for (const id of [ended, old, late, plain]) await t.db.tx((tx) => store.settle(tx, id, { state: 'cancelled', exit: 'cancelled', at: created + 1000 }));
-        await t.db.exec('UPDATE run_jobs SET updated_at = $2 WHERE id = $1', [old, created - 1000]);
+        await t.db.exec('UPDATE run_jobs SET created_at = $2 WHERE id = $1', [old, created - 1000]);   // its row was touched after the start date
         await t.db.exec("UPDATE run_jobs SET job = jsonb_set(job, '{ttl_ms}', '43200000') WHERE id = $1", [late]);
         const since = created;
         await argsEnd.sweep(t.db, { since, now: created + 5 * HOUR });
@@ -502,7 +502,7 @@ async function checks(t) {
         assert.deepStrictEqual(after.args_ended, { audio_b64: { sha256: require('crypto').createHash('sha256').update(sound).digest('hex'), bytes: 6000 } });
         assert.strictEqual(Number(after.updated_at), created + 1000, 'the job itself did not change');
         assert.strictEqual((await row(open)).job.args.audio_b64, sound, 'a job that has not ended keeps it');
-        assert.strictEqual((await row(old)).job.args.audio_b64, sound, 'one that ended before the start date is left alone');
+        assert.strictEqual((await row(old)).job.args.audio_b64, sound, 'one from before the start date is left alone, whatever touched it later');
         assert.strictEqual((await row(late)).job.args.audio_b64, sound, 'one whose ttl still ran keeps it');
         assert.deepStrictEqual((await row(plain)).args_ended, {}, 'nothing long: looked at once');
         assert.strictEqual(await argsEnd.sweep(t.db, { since, now: created + 7 * HOUR }), 0, 'and never twice');
