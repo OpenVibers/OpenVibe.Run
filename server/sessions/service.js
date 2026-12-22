@@ -15,7 +15,8 @@
  * hosts Bot lists for the person that are online with room, in the trust classes the requirements allow (default
  * first-party then community; user-owned only when the requirements name it): user-owned first, then first-party,
  * partner, community, and the most free desks first within a class. A host that turns out to be full is skipped and
- * the next one tried; with none the session waits placing until its ttl_s, then ends unplaceable.
+ * the next one tried; with none the session waits placing until its ttl_s, then ends unplaceable. A host that is not
+ * the person's own counts only when it sandboxes every desk (Bot's shared): never a bare desktop in its place.
  *
  * METERING. One platform.usage-sample@1 per minute of desk time (run:<session>:<minute>, quantity 60; the last one
  * the remainder), service run, operation browser.desk, unit s, written in the transaction that records it, into
@@ -605,6 +606,19 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         return live.filter((h) => allowed.includes(h.trust))
             .sort((a, b) => (TRUST_ORDER.indexOf(a.trust) - TRUST_ORDER.indexOf(b.trust)) || (Number(b.free) - Number(a.free)));
     }
+    // A desk on someone else's machine runs only where Bot says that machine sandboxes every desk (Link
+    // desk_isolation sandbox, Bot's shared). A host that does not say so is never used and never stood in for:
+    // the session waits for a sandboxed one or ends unplaceable. Logged once per host, so an operator sees it.
+    const unsandboxed = new Set();
+    function isolated(row, h) {
+        if (!h || h.trust === 'user-owned' || h.shared === true) return true;
+        const key = `${h.machine_id}:${h.trust}`;
+        if (!unsandboxed.has(key) && unsandboxed.size < 1000) {
+            unsandboxed.add(key);
+            log.warn(`[Run] session ${row.id}: desk host ${String(h.machine_id).slice(0, 40)} (${String(h.trust).slice(0, 20)}) does not sandbox its desks; skipped`);
+        }
+        return false;
+    }
     const reasonsOf = (row, h) => [
         row.machine_asked ? 'your own machine, as asked' : h.trust === 'user-owned' ? 'your own machine, with room'
             : h.trust === 'first-party' ? 'an OpenVibe desk host with room' : 'a community desk host with room',
@@ -646,6 +660,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (now() - row.created_at >= row.ttl_s * 1000) return finish(row, 'unplaceable', 'no machine had room before the session\'s time ran out', { release: false });
         let hosts;
         try { hosts = await hostsFor(bare(row.owner), row.kind); } catch (e) { if (!e.retryable) log.warn(`[Run] session ${row.id}: desk hosts: ${e.code}`); return row; }
+        hosts = hosts.filter((h) => isolated(row, h));
         if (broker) hosts = await broker.available(hosts);
         let list = candidates(row, hosts, await placementChoices.allowsCommunity(bare(row.owner)));
         let decision = null;
