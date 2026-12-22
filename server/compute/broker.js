@@ -133,8 +133,8 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    await journal('provision.accepted',{remote_id:String(remote.id)},r);
    return {rental:r.id};
   } catch (err) {
-   // A coded pre-send refusal (template changed/deleted/malformed: validated before any purchase request)
-   // bought nothing, so its hold is released. Anything else may have bought, so the hold is preserved.
+   // A coded pre-send refusal (template changed/deleted/malformed, or its lookup failed: all before any purchase
+   // request) bought nothing, so its hold is released. Anything else may have bought, so the hold is preserved.
    if (err && err.code === 'template_refusal') {
     await db.query("UPDATE run_compute_rentals SET state='released',last_error=$2 WHERE id=$1",[r.id,String(err.message).slice(0,200)]);
     await journal('provision.template_refused',{provider:q.provider},r);

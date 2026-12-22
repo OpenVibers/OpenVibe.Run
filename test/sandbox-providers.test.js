@@ -45,6 +45,33 @@ const {createSandboxProviders,createPriceReader}=require('../server/compute/sand
   assert.equal(bad[0].checked_at,'2026-12-12T00:00:00Z');
   await assert.rejects(badRun.e2b.provision(bad[0],{label:'ov-test',image:'tpl-small',runtime_ms:60000}),(e)=>{assert.equal(e.code,'template_refusal');assert.match(e.message,/template dimensions unavailable/);return true;});
  }
+ // A failed template lookup (a body that is not JSON, an HTTP 503, a timeout) keeps the dated quote, unavailable and
+ // without the template id, and refuses provision before any purchase request is sent (coded, so the hold is freed).
+ const timeoutError=()=>Object.assign(new Error('The operation was aborted due to timeout'),{name:'TimeoutError'});
+ for(const fail of ['badjson','503','timeout']) {
+  const sent=[];
+  const failRun=createSandboxProviders({config:tplConfig,now:()=>now,prices:tplPrices,fetchImpl:async(url,opts)=>{
+   sent.push({url,method:opts.method});
+   if(!url.includes('/templates/'))return {ok:true,status:200,json:async()=>({sandboxID:'remote'})};
+   if(fail==='timeout')throw timeoutError();
+   if(fail==='503')return {ok:false,status:503,json:async()=>({})};
+   return {ok:true,status:200,json:async()=>{throw new SyntaxError('Unexpected token < in JSON');}};
+  }});
+  const kept=await failRun.e2b.quote();
+  assert.equal(kept.length,1,fail+': the dated quote is kept, not dropped');
+  assert.equal(kept[0].provisionable,false);
+  assert.match(kept[0].reason,/template dimensions unavailable \(template lookup failed\)/);
+  assert.ok(!kept[0].reason.includes('tpl-small'),fail+': the public quote reason never names the configured template');
+  assert.equal(kept[0].checked_at,'2026-12-12T00:00:00Z');
+  assert.equal(kept[0].quoted_at,new Date(now).toISOString());
+  await assert.rejects(failRun.e2b.provision({...kept[0],provisionable:true},{label:'ov-test',image:'tpl-small',runtime_ms:60000}),(e)=>{assert.equal(e.code,'template_refusal',fail);assert.match(e.message,/template lookup failed/);return true;});
+  assert.ok(!sent.some(c=>c.method==='POST'),fail+': no purchase request is sent');
+ }
+ // A failed purchase request itself is ambiguous: not coded as a refusal, so the broker keeps its hold.
+ const postRun=createSandboxProviders({config:tplConfig,now:()=>now,prices:tplPrices,fetchImpl:async(url)=>url.includes('/templates/')?{ok:true,status:200,json:async()=>({cpuCount:2,memoryMB:4096})}:{ok:false,status:503,json:async()=>({})}});
+ const [okQuote]=await postRun.e2b.quote();
+ assert.equal(okQuote.provisionable,true);
+ await assert.rejects(postRun.e2b.provision(okQuote,{label:'ov-test',image:'tpl-small',runtime_ms:60000}),(e)=>{assert.notEqual(e.code,'template_refusal');return true;});
  let attempts=0;
  const read=createPriceReader({now:()=>now,fetchImpl:async()=>{attempts++;throw Error('offline');}});
  assert.deepEqual(await read(),[]);assert.equal(attempts,1);

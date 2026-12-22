@@ -12,11 +12,11 @@ function createSandboxProviders({ config, fetchImpl = globalThis.fetch, now = Da
         const pc = () => config.providers[name] || {};
         const base = () => ({ baseten: 'https://api.baseten.co/v1/sandboxes/instances', daytona: 'https://app.daytona.io/api/sandbox',
             e2b: 'https://api.e2b.app/sandboxes', fly: `https://api.machines.dev/v1/apps/${encodeURIComponent(pc().project)}/machines` })[name];
-        async function call(method, suffix = '', body, resource = 'sandboxes') {
+        async function call(method, suffix = '', body, resource = 'sandboxes', timeoutMs = 30000) {
             if (!pc().key) throw new Error('provider key missing');
             const headers = { 'content-type': 'application/json', ...(name === 'e2b' ? { 'X-API-Key': pc().key } : { authorization: `Bearer ${pc().key}` }) };
             if (name === 'baseten' && pc().project) headers['X-Team-Id'] = pc().project;
-            const response = await fetchImpl((name === 'e2b' && resource === 'templates' ? 'https://api.e2b.app/templates' : base()) + suffix, { method, headers, redirect: 'error', signal: AbortSignal.timeout(30000), ...(body ? { body: JSON.stringify(body) } : {}) });
+            const response = await fetchImpl((name === 'e2b' && resource === 'templates' ? 'https://api.e2b.app/templates' : base()) + suffix, { method, headers, redirect: 'error', signal: AbortSignal.timeout(timeoutMs), ...(body ? { body: JSON.stringify(body) } : {}) });
             if (method === 'GET' && response.status === 404) return { deleted: true };
             if (method === 'DELETE' && response.status === 404) return {};
             if (!response.ok) throw new Error(`provider ${method} failed (${response.status})`);
@@ -38,13 +38,18 @@ function createSandboxProviders({ config, fetchImpl = globalThis.fetch, now = Da
                 const quotes = (await prices()).filter(p => usable(p) && p.id === pc().price_id && p.region === pc().region)
                     .map(p => ({ ...p, tier: 'partner', billing_seconds: 1, provisionable: true, gpu_mb: 0, quoted_at: new Date(now()).toISOString() }));
                 if (name === 'e2b' && pc().key && pc().image) {
-                    const template = await call('GET', '/' + encodeURIComponent(pc().image), undefined, 'templates');
                     // A template shaped differently from the priced row is quoted as unprovisionable, naming both
                     // shapes, never dropped silently or rented at the wrong shape. The rate covers the priced
-                    // shape's resources only, read on the price's checked_at (II.14).
-                    const dims = templateDims(template);
+                    // shape's resources only, read on the price's checked_at (II.14). A lookup that fails (an HTTP
+                    // error, a body that is not JSON, a timeout) keeps the dated quote too, unavailable and saying
+                    // so without the template id. Its 8 s bound, after the 5 s price read, stays inside the broker's 15 s quote race.
+                    let template, failed = false;
+                    try { template = await call('GET', '/' + encodeURIComponent(pc().image), undefined, 'templates', 8000); }
+                    catch { failed = true; }
+                    const dims = failed ? null : templateDims(template);
+                    const why = failed ? 'template lookup failed' : 'deleted or malformed template';
                     return quotes.map(q => !dims ? { ...q, provisionable: false,
-                            reason: `e2b template dimensions unavailable (deleted or malformed template), priced shape is ${q.cpu} CPU / ${q.ram_mb} MB` }
+                            reason: `e2b template dimensions unavailable (${why}), priced shape is ${q.cpu} CPU / ${q.ram_mb} MB` }
                         : dims.cpu === q.cpu && dims.mb === q.ram_mb ? q
                         : { ...q, provisionable: false,
                             reason: `e2b template is ${dims.cpu} CPU / ${dims.mb} MB, priced shape is ${q.cpu} CPU / ${q.ram_mb} MB` });
@@ -62,12 +67,15 @@ function createSandboxProviders({ config, fetchImpl = globalThis.fetch, now = Da
                 if (name === 'daytona') body = { name: label, snapshot: image, target: q.region, public: false,
                     ttlMinutes: Math.ceil(seconds / 60), autoStopInterval: Math.ceil(seconds / 60), autoDeleteInterval: 0, cpu: q.cpu, memory: q.ram_mb / 1024, disk: q.disk_gb || 5 };
                 if (name === 'e2b') {
-                    const template = await call('GET', '/' + encodeURIComponent(image), undefined, 'templates');
-                    const dims = templateDims(template);
                     // Pre-send refusals (nothing bought yet): coded so the broker releases the budget hold
-                    // instead of stranding it as an unknown outcome. The template id stays in this
-                    // operator-facing error only, never in a public quote reason.
+                    // instead of stranding it as an unknown outcome. That covers a failed lookup too (an HTTP
+                    // error, a body that is not JSON, a timeout): the purchase request below is never sent. The
+                    // template id stays in this operator-facing error only, never in a public quote reason.
                     const refuse = (message) => { const e = new Error(message); e.code = 'template_refusal'; return e; };
+                    let template;
+                    try { template = await call('GET', '/' + encodeURIComponent(image), undefined, 'templates'); }
+                    catch (err) { throw refuse(`e2b template lookup failed for ${image} (${String(err && err.message || err).slice(0, 80)}); nothing sent`); }
+                    const dims = templateDims(template);
                     if (!dims) throw refuse(`e2b template dimensions unavailable for ${image} (deleted or malformed template)`);
                     if (dims.cpu !== q.cpu || dims.mb !== q.ram_mb)
                         throw refuse(`e2b template is ${dims.cpu} CPU / ${dims.mb} MB, quoted shape is ${q.cpu} CPU / ${q.ram_mb} MB`);
