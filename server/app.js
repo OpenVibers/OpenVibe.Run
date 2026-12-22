@@ -36,6 +36,7 @@ const { createSessions } = require('./sessions/service');
 const { inputError } = require('./util');
 const { createRunReadiness, registerRunGauges } = require('./observability');
 const { createChecks } = require('./checks');
+const { createDrain } = require('./drain');
 
 const VERSION = require('../package.json').version;
 // A create request may carry 512 KiB of args (run.job-create-request@1) on top of its inputs and limits,
@@ -97,6 +98,7 @@ function createApp(opts = {}) {
             if (result.row) await dispatch.cancel(result.row);
         }
     });
+    const drain = createDrain({ file: config.drain && config.drain.file });
     const release = require('openvibe-shared/release').createRelease({ service: 'run', root: path.join(__dirname, '..') });
 
     const app = express();
@@ -150,7 +152,7 @@ function createApp(opts = {}) {
     // Liveness: the process answers. What it can and cannot do is /api/ready's job, and the counts are
     // /metrics' and /api/ready's — this route says nothing it cannot back with a value it just read.
     app.get('/api/health', (req, res, next) => outbox.status().then((queuedEvents) => res.json({
-        ok: true, service: 'run', version: VERSION, streams: stream.status().streams, events: queuedEvents, dispatcher: dispatch.status(),
+        ok: true, service: 'run', version: VERSION, draining: drain.active(), streams: stream.status().streams, events: queuedEvents, dispatcher: dispatch.status(),
     }), next));
     const readiness = createRunReadiness({ db, valkey, keys, config, outbox, stream, dispatch, release: release.release, fetchImpl });
     app.get('/api/ready', readiness.handler);
@@ -172,6 +174,8 @@ function createApp(opts = {}) {
         (req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); },
         fillApprovalRouter({ sessions, verifyFillToken: fillAuth.verify }),
         apiAuth.middleware,
+        // While draining for an update, new sessions/jobs/races wait; everything already admitted carries on.
+        drain.middleware,
         require('./compute/routes').computeRouter({ broker, config }),
         require('./api/placement').placementRouter({ choices: placementChoices }),
         sessionsRouter({ sessions }),
@@ -278,7 +282,7 @@ function createApp(opts = {}) {
         return res.status(500).type('text/plain').send('Something went wrong\n');
     });
 
-    Object.assign(app.locals, { config, db, indexnow, valkey, keys, outbox, events, stream, tickets, dispatch, apiAuth, metrics, desks, sessions, broker, races, bench, checks });
+    Object.assign(app.locals, { config, db, drain, indexnow, valkey, keys, outbox, events, stream, tickets, dispatch, apiAuth, metrics, desks, sessions, broker, races, bench, checks });
     return app;
 }
 

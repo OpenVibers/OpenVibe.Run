@@ -287,6 +287,11 @@ until Run has a product surface; the vhost below is installed then.
   `EnvironmentFile=/etc/openvibe/run.env`, `PORT=4920`.
 - `/api/health` and `/api/ready` are for the loopback caller; `/metrics` refuses anything that arrived through a
   proxy.
+- **Drain before an update** (off unless `RUN_DRAIN_FILE` is set, e.g. `/var/lib/openvibe/run/drain`): while that
+  file exists, `POST /api/v1/sessions`, `/jobs` and `/races` answer 503 `run.draining` with `Retry-After: 60`, and
+  `/api/health` says `draining: true`. Open sessions and placed jobs carry on (commands, saving sign-ins, end, cancel),
+  so a person's desk and saved state are untouched. `touch` the file, wait for the open work to finish, update,
+  then `rm` it; no restart is needed for either.
 
 ## Deploy files
 
