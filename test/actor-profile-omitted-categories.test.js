@@ -70,10 +70,15 @@ const { createProfiles } = require('../server/sessions/profiles');
             await saved.write(owner, a, { cookies: [cookie('.a.example')], origins: [], session_origins: [store('https://a.example', 'tab fixture')] });
             const row = await open(a);
             assert.deepEqual(imported.at(-1), { cookies: [cookie('.a.example')], origins: [] }, 'only the wire profile was offered');
+            // An export that carries tab data contradicts the wire: it is refused, not saved as if it were complete.
             exportAs = (live) => ({ ...live, session_origins: [store('https://b.example', 'out-of-contract tab fixture')] });
             const r = await save(row);
-            assert.equal(r.status, 200, r.text);
+            assert.equal(r.status, 502, r.text);
             assert.deepEqual((await saved.read(owner, a)).session_origins, [store('https://a.example', 'tab fixture')], 'nothing new was taken from the wire');
+            exportAs = null;
+            const fine = await save(row);
+            assert.equal(fine.status, 200, fine.text);
+            assert.deepEqual((await saved.read(owner, a)).session_origins, [store('https://a.example', 'tab fixture')], 'the earlier tab data is kept');
             await close(row);
         });
 
@@ -153,6 +158,104 @@ const { createProfiles } = require('../server/sessions/profiles');
             assert.equal(out.status, 200, out.text);
             assert.deepEqual(out.json, { sites: ['a.example'] });
             assert.deepEqual((await saved.read(owner, a)).session_origins, []);
+        });
+
+        await check('reading the sites at the cap keeps the saved tab data and says the latest changes are not saved', async () => {
+            const a = actor(6);
+            const before = { cookies: [], origins: [], session_origins: [store('https://c.example', 't'.repeat(25000))] };
+            await saved.write(owner, a, before);
+            const row = await open(a);
+            desksOn.get(row.desk).origins = [store('https://d.example', 'w'.repeat(25000))];
+            const sites = await t.call('GET', '/api/v1/actor-profiles/' + a + '/sites', ownerAuth);
+            assert.equal(sites.status, 200, sites.text);
+            assert.deepEqual(sites.json, {
+                sites: ['c.example'],
+                kept: [{ category: 'tab data', sites: ['c.example'], restored: false }],
+                unsaved: { reason: 'Saving now would drop earlier saved data; it is saved when the computer closes.', would_drop: [{ category: 'tab data', sites: ['c.example'] }] },
+            });
+            assert.deepEqual(await saved.read(owner, a), before, 'a read gives up nothing saved');
+            await close(row);
+        });
+
+        await check('a confirmed sign-out whose refresh fails still removes the site from the saved copy and says so', async () => {
+            const a = actor(7);
+            await saved.write(owner, a, { cookies: [cookie('.a.example'), cookie('b.example')], origins: [store('https://a.example', 'a')], session_origins: [store('https://a.example', 'tab a')] });
+            const row = await open(a);
+            exportAs = () => null; // the computer signs out, then cannot export
+            const out = await t.call('DELETE', '/api/v1/actor-profiles/' + a + '/sites/a.example', ownerAuth);
+            assert.equal(out.status, 200, out.text);
+            assert.deepEqual(out.json, { sites: ['b.example'], unsaved: { reason: 'This computer did not return its sign-ins in full; the earlier saved copy is kept.' } });
+            assert.deepEqual(desksOn.get(row.desk).cookies, [cookie('b.example')], 'the computer signed out');
+            assert.deepEqual(await saved.read(owner, a), { cookies: [cookie('b.example')], origins: [], session_origins: [] }, 'the saved copy no longer holds the site');
+
+            // At the cap the refresh would give up earlier data: the sign-out still happens, nothing else is lost.
+            await saved.write(owner, a, { cookies: [cookie('.a.example'), cookie('b.example')], origins: [], session_origins: [store('https://c.example', 't'.repeat(25000))] });
+            exportAs = null;
+            desksOn.get(row.desk).cookies = [cookie('.a.example'), cookie('b.example')];
+            desksOn.get(row.desk).origins = [store('https://d.example', 'w'.repeat(25000))];
+            const full = await t.call('DELETE', '/api/v1/actor-profiles/' + a + '/sites/a.example', ownerAuth);
+            assert.equal(full.status, 200, full.text);
+            assert.deepEqual(full.json.sites, ['b.example', 'c.example']);
+            assert.deepEqual(full.json.unsaved.would_drop, [{ category: 'tab data', sites: ['c.example'] }]);
+            assert.deepEqual(await saved.read(owner, a), { cookies: [cookie('b.example')], origins: [], session_origins: [store('https://c.example', 't'.repeat(25000))] });
+            await close(row);
+        });
+
+        await check('an export with malformed or contradictory metadata is refused and keeps the earlier copy', async () => {
+            const a = actor(8);
+            const before = { cookies: [cookie('.a.example')], origins: [store('https://a.example', 'old a')] };
+            await saved.write(owner, a, before);
+            const row = await open(a);
+            for (const answer of [
+                { cookies: [], origins: [], session_origins: 'https://a.example' },
+                { cookies: [], origins: [], session_origins: null },
+                { cookies: [], origins: [], session_origins: [store('https://a.example', 'tab')] },
+                { cookies: [], origins: [], complete: false },
+                { cookies: [{ ...cookie('.a.example'), secure: 'yes' }], origins: [] },
+                { cookies: [{ ...cookie('.a.example'), sameSite: 'Sideways' }], origins: [] },
+                { cookies: [{ ...cookie('.a.example'), partitionKeyOpaque: true }], origins: [] },
+                { cookies: [{ ...cookie('.a.example'), sourcePort: 0 }], origins: [] },
+                { cookies: [{ ...cookie('.a.example'), partitionKey: 'a.example' }], origins: [] },
+            ]) {
+                exportAs = () => answer;
+                const r = await save(row);
+                assert.equal(r.status, 502, JSON.stringify(answer) + ' ' + r.text);
+                assert.deepEqual(await saved.read(owner, a), before, 'unchanged after ' + JSON.stringify(answer));
+            }
+            exportAs = () => ({ cookies: [{ ...cookie('.a.example', 'new'), secure: true, sameSite: 'Lax', sourcePort: 443, partitionKey: { topLevelSite: 'https://a.example', hasCrossSiteAncestor: false } }], origins: [], session_origins: [] });
+            const ok = await save(row);
+            assert.equal(ok.status, 200, ok.text);
+            assert.deepEqual(ok.json, { saved: true, complete: true, kept: [], dropped: [] });
+            await close(row);
+        });
+
+        await check('a Save that finds its computer closed, still opening or keeping no sign-ins is not answered as saved', async () => {
+            const a = actor(9);
+            const before = { cookies: [cookie('.a.example')], origins: [store('https://a.example', 'old a')] };
+            await saved.write(owner, a, before);
+            const row = await open(a);
+            await close(row); // the close took its turn first
+            const late = await save(row);
+            assert.equal(late.status, 409, late.text);
+            assert.equal(late.json.code, 'run.session.not_running');
+
+            const next = await open(a);
+            await t.db.exec("UPDATE run_sessions SET state='starting' WHERE id=$1", [next.id]);
+            desksOn.set(next.desk, { cookies: [], origins: [] }); // a browser whose saved copy is not in yet
+            const opening = await save(next);
+            assert.equal(opening.status, 409, opening.text);
+            assert.equal(opening.json.code, 'run.session.not_running');
+            assert.deepEqual(await saved.read(owner, a), before, 'an opening computer does not replace the copy');
+            await t.db.exec("UPDATE run_sessions SET state='running' WHERE id=$1", [next.id]);
+            desksOn.set(next.desk, structuredClone(before));
+            await close(next);
+
+            const { row: plain } = await sessions.create(owner, 'service:actor', { kind: 'browser', machine: host });
+            await sessions.tick();
+            const none = await save(plain);
+            assert.equal(none.status, 409, none.text);
+            assert.equal(none.json.code, 'run.profile.none');
+            await close(plain);
         });
     } finally { await t.close(); }
 })().then(done).catch(error => { console.error(error); process.exitCode = 1; });

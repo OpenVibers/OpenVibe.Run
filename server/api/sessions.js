@@ -122,8 +122,9 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
     r.post('/sessions/:id/profile/save', wrap(async (req, res) => {
         const row = await mine(req, res, 'run.session.control');
         if (!row) return;
+        // saveProfile answers only what it wrote; a computer that closed or keeps no sign-ins is its 409, not a success.
         const r = await sessions.saveProfile(row);
-        res.json({ saved: true, complete: r ? r.complete : true, kept: r ? r.kept : [], dropped: r ? r.dropped : [] });
+        res.json({ saved: true, complete: r.complete, kept: r.kept, dropped: r.dropped });
     }));
     r.post('/sessions/:id/fill-requests', wrap(async (req, res) => {
         const row = await mine(req, res, 'run.session.control', true);

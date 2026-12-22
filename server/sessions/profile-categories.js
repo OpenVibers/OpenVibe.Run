@@ -26,7 +26,23 @@ function originOf(value) {
 }
 const hostOf = (origin) => { try { return new URL(origin).hostname; } catch { return ''; } };
 const entriesOk = (e) => Array.isArray(e) && e.every(p => Array.isArray(p) && p.length === 2 && str(p[0]) && str(p[1]));
-const cookieOk = (c) => Boolean(c) && typeof c === 'object' && !Array.isArray(c) && str(c.name) && str(c.value) && str(c.domain) && c.domain.trim() !== '';
+// A cookie as Link's _profile_cookies takes it back on import. A cookie Link would refuse would make every later open
+// of the saved copy fail, so it is refused here, before it can replace anything.
+const MAX_COOKIES = 3000;
+const COOKIE_ENUMS = { sameSite: ['Strict', 'Lax', 'None'], priority: ['Low', 'Medium', 'High'], sourceScheme: ['Unset', 'NonSecure', 'Secure'] };
+function cookieOk(c) {
+    if (!c || typeof c !== 'object' || Array.isArray(c) || !str(c.name) || !str(c.value) || !str(c.domain) || c.domain.trim() === '') return false;
+    if (c.partitionKeyOpaque !== undefined && c.partitionKeyOpaque !== false) return false;
+    if (c.path !== undefined && !str(c.path)) return false;
+    if (['secure', 'httpOnly'].some(k => c[k] !== undefined && typeof c[k] !== 'boolean')) return false;
+    if (Object.entries(COOKIE_ENUMS).some(([k, values]) => c[k] !== undefined && !values.includes(c[k]))) return false;
+    if (c.sourcePort !== undefined && !(Number.isInteger(c.sourcePort) && (c.sourcePort === -1 || (c.sourcePort >= 1 && c.sourcePort <= 65535)))) return false;
+    if (c.partitionKey !== undefined) {
+        const k = c.partitionKey;
+        if (!k || typeof k !== 'object' || Array.isArray(k) || !str(k.topLevelSite) || !k.topLevelSite || typeof k.hasCrossSiteAncestor !== 'boolean') return false;
+    }
+    return true;
+}
 function storageOk(rows) {
     if (!Array.isArray(rows)) return false;
     const seen = new Set();
@@ -44,10 +60,17 @@ function originList(value) {
     return out.every(Boolean) ? out : null;
 }
 
-// The export as Run accepts it, or null when it is missing or malformed: then nothing is written.
+// What Link's profile_export may answer. Anything else is not understood, so it is not trusted to be complete.
+const EXPORT_FIELDS = new Set(['cookies', 'origins', 'omitted_origins', 'pending_origins', 'session_origins']);
+
+// The export as Run accepts it, or null when it is missing, malformed or contradicts the wire: then nothing is written.
+// Tab data is never on this wire, so an export that carries some (or a session_origins that is not a list) says
+// something Run cannot keep or check; it is refused rather than saved as if it were complete.
 function readExport(data) {
     if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
-    if (!Array.isArray(data.cookies) || !data.cookies.every(cookieOk) || !storageOk(data.origins)) return null;
+    if (Object.keys(data).some(k => !EXPORT_FIELDS.has(k))) return null;
+    if (data.session_origins !== undefined && !(Array.isArray(data.session_origins) && data.session_origins.length === 0)) return null;
+    if (!Array.isArray(data.cookies) || data.cookies.length > MAX_COOKIES || !data.cookies.every(cookieOk) || !storageOk(data.origins)) return null;
     const omitted = originList(data.omitted_origins), pending = originList(data.pending_origins);
     if (!omitted || !pending) return null;
     return { cookies: data.cookies, origins: data.origins, partial: [...new Set([...omitted, ...pending])].sort() };
