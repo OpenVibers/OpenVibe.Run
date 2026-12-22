@@ -473,6 +473,49 @@ async function checks(t) {
         assert.strictEqual(readable.status, 200, readable.text);
         assert.strictEqual(readable.json.error, null);
     });
+    await check("an ended job's long text leaves its row hours after the end, and a repeat is still the same request", async () => {
+        const argsEnd = require('../server/jobs/args-end');
+        const store = require('../server/jobs/store');
+        const HOUR = 3600_000;
+        const sound = 'é'.repeat(3000);   // 6000 bytes: the size counted is the text's own
+        const args = { audio_b64: sound, language: 'en', note: 'n'.repeat(4096), look: { sha256: 'x', bytes: 1 } };
+        const as = cap(['run.job.submit'], projectA, 'svc:builder');
+        const body = { ...t.request(), args };
+        const submit = async (key, b = body) => t.call('POST', '/api/v1/jobs', { body: b, ...as, key });
+        const row = (id) => t.db.maybe('SELECT * FROM run_jobs WHERE id = $1', [id]);
+        const ended = (await submit('sound:1')).json.job.id;
+        const open = (await submit('sound:2')).json.job.id;
+        const old = (await submit('sound:3')).json.job.id;
+        const late = (await submit('sound:4')).json.job.id;
+        const plain = (await submit('sound:5', { ...t.request(), args: { width: 1 } })).json.job.id;
+        const created = Number((await row(ended)).created_at);
+        for (const id of [ended, old, late, plain]) await t.db.tx((tx) => store.settle(tx, id, { state: 'cancelled', exit: 'cancelled', at: created + 1000 }));
+        await t.db.exec('UPDATE run_jobs SET created_at = $2 WHERE id = $1', [old, created - 1000]);   // its row was touched after the start date
+        await t.db.exec("UPDATE run_jobs SET job = jsonb_set(job, '{ttl_ms}', '43200000') WHERE id = $1", [late]);
+        const since = created;
+        await argsEnd.sweep(t.db, { since, now: created + 5 * HOUR });
+        assert.strictEqual((await row(ended)).job.args.audio_b64, sound, 'not before its hours are over');
+        await argsEnd.sweep(t.db, { since, now: created + 7 * HOUR, batch: 1 });
+        const after = await row(ended);
+        const { audio_b64: gone, ...kept } = args;
+        assert.deepStrictEqual(after.job.args, kept, 'only the long text goes; 4096 bytes is not long');
+        assert.deepStrictEqual(after.args_ended, { audio_b64: { sha256: require('crypto').createHash('sha256').update(sound).digest('hex'), bytes: 6000 } });
+        assert.strictEqual(Number(after.updated_at), created + 1000, 'the job itself did not change');
+        assert.strictEqual((await row(open)).job.args.audio_b64, sound, 'a job that has not ended keeps it');
+        assert.strictEqual((await row(old)).job.args.audio_b64, sound, 'one from before the start date is left alone, whatever touched it later');
+        assert.strictEqual((await row(late)).job.args.audio_b64, sound, 'one whose ttl still ran keeps it');
+        assert.deepStrictEqual((await row(plain)).args_ended, {}, 'nothing long: looked at once');
+        assert.strictEqual(await argsEnd.sweep(t.db, { since, now: created + 7 * HOUR }), 0, 'and never twice');
+        const again = await submit('sound:1');
+        assert.strictEqual(again.status, 200, again.text);
+        assert.strictEqual(again.json.job.id, ended);
+        assert.strictEqual((await submit('sound:1', { ...body, args: { ...args, audio_b64: `${sound}é` } })).status, 409, 'another text is another request');
+        assert.strictEqual((await submit('sound:1', { ...body, args: { ...args, audio_b64: after.args_ended.audio_b64 } })).status, 409, 'and so is an object shaped like the record');
+        const { audio_b64: none, ...without } = args;
+        assert.strictEqual((await submit('sound:1', { ...body, args: without })).status, 409, 'and one without it');
+        assert.strictEqual((await t.call('GET', `/api/v1/jobs/${ended}`, cap(['run.job.read'], projectA, 'svc:builder'))).status, 200);
+        await t.db.exec('DELETE FROM run_jobs WHERE id = ANY($1::text[])', [[ended, open, old, late, plain]]);
+    });
 }
 
 async function main() {
