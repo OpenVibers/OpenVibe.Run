@@ -5,7 +5,7 @@ const { boot, check, done } = require('./helpers/app');
 (async () => {
     const machine = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2A';
     const browsers = new Map();
-    const desks = { enabled: true, hosts: async () => [{ machine_id: machine, trust: 'first-party', online: true, free: 4, max_browser_desks: 4 }],
+    const desks = { enabled: true, hosts: async () => [{ machine_id: machine, trust: 'first-party', online: true, free: 4, max_browser_desks: 4, profile_session_storage: true }],
         lease: async (_m, _s, b) => { browsers.set(b.desk, { cookies: [], origins: [] }); return { desk: b.desk }; },
         get: async (_m, d) => browsers.has(d) ? {} : null,
         end: async (_m, d) => browsers.delete(d),

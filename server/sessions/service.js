@@ -32,6 +32,8 @@ const { TABLE: EVENTS_TABLE, ACTOR } = require('../events/outbox');
 const TRUST_ORDER = ['user-owned', 'first-party', 'partner', 'community'];
 // Official desk hosts by default; community ones only for a person who chose them (12-13, server/placement-choices.js).
 const DEFAULT_TRUST = ['first-party'];
+// The only hosts a saved profile's raw session storage may reach (and the only ones whose session storage is saved).
+const PROFILE_SESSION_TRUST = ['user-owned', 'first-party'];
 const STARTING_STALE_MS = 60_000;
 const DESK_CLEANUP_RETRY_MS = 60_000;
 const SESSIONS_PER_TICK = 200;
@@ -374,7 +376,40 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!locked) return profiles.lock(row.owner, row.actor_id, () => saveProfile(row, true));
         const fresh = await store.get(db, row.id);
         if (!fresh || fresh.state === 'ended') return;
-        await profiles.write(row.owner, row.actor_id, await profileCommand(fresh, 'profile_export'));
+        await profiles.write(row.owner, row.actor_id, await profileCommand(fresh, 'profile_export'), { session: fresh.id });
+    }
+    // Raw session storage goes only to a trusted host that says it can restore it (its private restore): the
+    // owner's own machine or an OpenVibe host, never a partner, rented or community one, whichever way the
+    // desk was placed (ordinary, pooled or recovered). Anything else gets the cookie/local core alone.
+    async function sessionStorageHost(row) {
+        if (!PROFILE_SESSION_TRUST.includes(row.trust)) return false;
+        let hosts;
+        try { hosts = await hostsFor(bare(row.owner), row.kind); } catch { return false; }
+        const h = (hosts || []).find((x) => x && x.machine_id === row.machine);
+        return Boolean(h && PROFILE_SESSION_TRUST.includes(h.trust) && h.profile_session_storage === true);
+    }
+    // Restore the saved copy on a starting desk and record what was not confirmed, so the session reports it
+    // and its saves keep the last good copy for it (profiles.hold/merge). Returns the notes for the placement.
+    async function restoreProfile(row) {
+        const saved = await profiles.read(row.owner, row.actor_id);
+        const capable = await sessionStorageHost(row);
+        const data = await profileCommand(row, 'profile_import', { profile: capable ? saved : profiles.core(saved) }, startingFence(row));
+        const reply = data && typeof data === 'object' ? data : {};
+        const sites = (v) => (Array.isArray(v) ? [...new Set(v.map(profiles.originKey).filter(Boolean))] : []);
+        const omitted = sites(reply.omitted_origins), pending = sites(reply.pending_origins).filter((o) => !omitted.includes(o));
+        const listed = omitted.length || pending.length;
+        const confirmed = reply.done === true && !listed;
+        const unconfirmed = !confirmed && !listed;
+        // An unconfirmed (older or unsupported) restore holds every saved site; a partial one the sites it named.
+        const everySite = [...saved.origins, ...(Array.isArray(saved.session_origins) ? saved.session_origins : [])].map((o) => o && o.origin);
+        await profiles.hold(row.owner, row.actor_id, row.id, { session_storage: capable && !unconfirmed, origins: unconfirmed ? everySite : [...omitted, ...pending] });
+        const notes = [];
+        const n = (k, one) => `${k} saved site${k === 1 ? '' : 's'} ${one}`;
+        if (!capable && profiles.carriesSession(saved)) notes.push('Saved session storage was not sent: this computer cannot restore it safely. The saved copy is kept.');
+        if (unconfirmed) notes.push('This computer did not confirm restoring the saved sign-ins; the saved copy is kept unchanged.');
+        else if (listed) notes.push(`${[omitted.length ? n(omitted.length, 'could not be restored') : null, pending.length ? n(pending.length, 'restore when first opened') : null].filter(Boolean).join('; ')}; their saved copies are kept unchanged.`);
+        if (notes.length) log.warn(`[Run] session ${row.id}: saved sign-ins restored only in part (${omitted.length} omitted, ${pending.length} pending${unconfirmed ? ', unconfirmed' : ''}${!capable && profiles.carriesSession(saved) ? ', session storage withheld' : ''})`);
+        return notes;
     }
     async function profileSites(owner, actorId) {
         const row = await db.maybe("SELECT * FROM run_sessions WHERE owner=$1 AND actor_id=$2 AND state='running'", [owner, actorId]);
@@ -603,11 +638,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     // Both a lease reply and recovery of a stale start must still own the exact placement.
     // Never send a start event for an ended session or hold a transaction open across Bot calls.
     async function startLeasedDesk(row, recovering = false) {
+        let notes = [];
         if (row.actor_id) {
             const current = await store.get(db, row.id);
             if (!current || current.state === 'ended') { await releaseDesk(row); return current; }
             if (current.state !== 'starting' || current.machine !== row.machine || current.desk !== row.desk) return current;
-            try { await profileCommand(row, 'profile_import', { profile: await profiles.read(row.owner, row.actor_id) }, startingFence(row)); }
+            try { notes = await restoreProfile(row); }
             catch (e) {
                 if (e.code === 'run.session.not_running') {
                     const fresh = await store.get(db, row.id);
@@ -619,7 +655,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             }
         }
         const started = await db.tx(async (t) => {
-            const saved = await store.update(t, row.id, { state: 'running', started_at: row.started_at || now(), last_used_at: now(), lease_checked_at: now(), updated_at: now() }, row);
+            const saved = await store.update(t, row.id, { state: 'running', started_at: row.started_at || now(), last_used_at: now(), lease_checked_at: now(), updated_at: now(),
+                ...(notes.length ? { reasons: [...notes, ...(Array.isArray(row.reasons) ? row.reasons : []).filter((r) => !notes.includes(r))].slice(0, 7) } : {}) }, row);
             if (saved) await emit(t, saved, 'run.session.started');
             return saved;
         });
