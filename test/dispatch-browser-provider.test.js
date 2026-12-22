@@ -355,7 +355,7 @@ async function main() {
             const asked = await t.call('POST', `/api/v1/jobs/${job.id}/cancel`, { cap: ['run.job.cancel'], project, sub: 'svc:builder' });
             assert.strictEqual(asked.json.state, 'cancelled', asked.text);
             const held = await stored(job.id);
-            assert.deepStrictEqual([held.sent_to, held.args.page === page, held.args_held], ['browser-provider', true, true]);
+            assert.deepStrictEqual([held.sent_to, held.args.page === page, held.args_held], [['browser-provider'], true, ['browser-provider']]);
             provider.mode.fail5xx.set(job.id, 1);                                    // the stop Run sends is lost too
             await t.dispatch.poll();
             await t.db.exec('UPDATE run_jobs SET updated_at = updated_at - 60000 WHERE id = $1', [job.id]);

@@ -104,7 +104,7 @@ async function checks(t) {
             const { audio_b64: _gone, ...rest } = body.args;
             assert.deepStrictEqual(kept.args, rest, `${end}: the sound is gone, the rest stays`);
             assert.deepStrictEqual(kept.args_ended, { audio_b64: { sha256: sha256(sound), bytes: Buffer.byteLength(sound) } }, `${end}: its hash and size, beside args`);
-            assert.strictEqual(kept.args_held, undefined);
+            assert.deepStrictEqual([kept.args_held, kept.worker_ended], [undefined, undefined]);
             const again = await t.call('POST', '/api/v1/jobs', { body, ...ask, key });
             assert.deepStrictEqual([again.status, again.json.job.id], [200, id], again.text);
             const other = await t.call('POST', '/api/v1/jobs', { body: { ...body, args: { ...body.args, audio_b64: `${sound}x` } }, ...ask, key });
@@ -157,17 +157,17 @@ async function checks(t) {
             await move(id);
             const kept = await storedJob(id);
             assert.deepStrictEqual(kept.args, body.args, `${end}: no worker has answered for the frame, so the text stays`);
-            assert.strictEqual(kept.args_held, true);
+            assert.deepStrictEqual(kept.args_held, ['bot']);
             assert.strictEqual(kept.args_ended, undefined);
             assert.deepStrictEqual((await store.held(t.db, Date.now(), 500)).map((r) => r.id).filter((x) => x === id), [id]);
             const again = await t.call('POST', '/api/v1/jobs', { body, ...ask, key: `held:${end}` });
             assert.deepStrictEqual([again.status, again.json.job.id], [200, id], again.text);
-            assert.ok(await store.releaseArgs(t.db, id));
+            assert.ok(await store.releaseArgs(t.db, id, 'bot'));
             const gone = await storedJob(id);
             assert.deepStrictEqual(gone.args, { lang: 'en' });
             assert.deepStrictEqual(gone.args_ended, { audio_b64: { sha256: sha256(sound), bytes: Buffer.byteLength(sound) } });
             assert.strictEqual(gone.args_held, undefined);
-            assert.strictEqual(await store.releaseArgs(t.db, id), null, 'released once');
+            assert.strictEqual(await store.releaseArgs(t.db, id, 'bot'), null, 'released once');
             const after = await t.call('POST', '/api/v1/jobs', { body, ...ask, key: `held:${end}` });
             assert.deepStrictEqual([after.status, after.json.job.id], [200, id], after.text);
         }
@@ -175,6 +175,78 @@ async function checks(t) {
         const gone = await t.call('POST', '/api/v1/jobs', { body: t.request(), ...ask, key: 'held:late' });
         await store.cancel(t.db, gone.json.job.id, projectA, Date.now());
         assert.strictEqual(await store.markSending(t.db, gone.json.job.id, 'bot'), null);
+    });
+
+    await check('an end Run decided for a placed job keeps the long args until its worker says it ended (review point 1)', async () => {
+        const store = require('../server/jobs/store');
+        const sound = 'UklGR' + 'q'.repeat(5000), ask = { ...cap(['run.job.submit'], projectA, 'svc:builder') };
+        const node = contracts.ids.newId('device');
+        for (const [end, move] of Object.entries({
+            ttl: (id) => store.settle(t.db, id, { state: 'expired', exit: 'ttl', at: Date.now() }),
+            gave_up: (id) => store.settle(t.db, id, { state: 'failed', errorCode: 'run.job.worker_failed', at: Date.now() }),
+        })) {
+            const body = t.request({ args: { audio_b64: sound, lang: 'en' } });
+            const made = await t.call('POST', '/api/v1/jobs', { body, ...ask, key: `decided:${end}` });
+            assert.strictEqual(made.status, 201, made.text);
+            const id = made.json.job.id;
+            await store.mirror(t.db, id, { state: 'running', node_id: node, started_ms: Date.now() }, Date.now());
+            await store.cancel(t.db, id, projectA, Date.now());                    // a cancel asked for, not yet confirmed
+            await move(id);
+            const kept = await storedJob(id);
+            assert.deepStrictEqual([kept.args, kept.args_held, kept.args_ended], [body.args, ['bot'], undefined], `${end}: the node may still run it`);
+            // The worker's own word for an already-ended row moves nothing and leaves no marker behind.
+            await store.mirror(t.db, id, { state: 'cancelled', node_id: node }, Date.now());
+            assert.deepStrictEqual([(await storedJob(id)).args_held, (await storedJob(id)).worker_ended], [['bot'], undefined]);
+            assert.ok(await store.releaseArgs(t.db, id, 'bot'));
+            assert.deepStrictEqual((await storedJob(id)).args, { lang: 'en' });
+        }
+        // The worker's own end (the mirror's settle) releases at once.
+        const body = t.request({ args: { audio_b64: sound } });
+        const made = await t.call('POST', '/api/v1/jobs', { body, ...ask, key: 'decided:worker' });
+        await store.mirror(t.db, made.json.job.id, { state: 'running', node_id: node, started_ms: Date.now() }, Date.now());
+        await store.settle(t.db, made.json.job.id, { state: 'cancelled', exit: 'cancelled', at: Date.now(), workerEnded: true });
+        const ended = await storedJob(made.json.job.id);
+        assert.deepStrictEqual([ended.args, Object.keys(ended.args_ended), ended.args_held, ended.worker_ended], [{}, ['audio_b64'], undefined, undefined]);
+    });
+
+    await check('a send retried on another worker keeps the first worker waited on until it answers too (review point 2)', async () => {
+        const store = require('../server/jobs/store');
+        const sound = 'UklGR' + 'r'.repeat(5000), ask = { ...cap(['run.job.submit'], projectA, 'svc:builder') };
+        const body = t.request({ args: { audio_b64: sound } });
+        const made = await t.call('POST', '/api/v1/jobs', { body, ...ask, key: 'retried:other' });
+        const id = made.json.job.id;
+        assert.ok(await store.markSending(t.db, id, 'browser-provider'));        // its answer timed out: the job stays queued
+        assert.ok(await store.markSending(t.db, id, 'bot'));                     // the retry went to Bot
+        assert.ok(await store.markSending(t.db, id, 'bot'));
+        assert.deepStrictEqual((await storedJob(id)).sent_to, ['browser-provider', 'bot']);
+        await store.mirror(t.db, id, { state: 'running', node_id: contracts.ids.newId('device'), started_ms: Date.now() }, Date.now());
+        await store.settle(t.db, id, { state: 'succeeded', exit: 'exited', code: 0, at: Date.now(), workerEnded: true });
+        const kept = await storedJob(id);
+        assert.deepStrictEqual([kept.args.audio_b64 === sound, kept.args_held], [true, ['browser-provider']], 'Bot ended it; the provider has not answered');
+        assert.strictEqual(await store.releaseArgs(t.db, id, 'bot'), null, 'Bot is no longer waited on');
+        assert.ok(await store.releaseArgs(t.db, id, 'browser-provider'));
+        const gone = await storedJob(id);
+        assert.deepStrictEqual([gone.args, Object.keys(gone.args_ended), gone.args_held], [{}, ['audio_b64'], undefined]);
+    });
+
+    await check('the held rows are walked page by page: a worker that never answers cannot hide the rows after it (review point 3)', async () => {
+        const store = require('../server/jobs/store');
+        const sound = 'UklGR' + 's'.repeat(5000), ask = { ...cap(['run.job.submit'], projectA, 'svc:builder') };
+        const ids = [];
+        for (let i = 0; i < 3; i++) {
+            const made = await t.call('POST', '/api/v1/jobs', { body: t.request({ args: { audio_b64: sound } }), ...ask, key: `walk:${i}` });
+            ids.push(made.json.job.id);
+            await store.markSending(t.db, made.json.job.id, 'bot');
+            await store.cancel(t.db, made.json.job.id, projectA, Date.now());
+            await t.db.exec('UPDATE run_jobs SET updated_at = $2 WHERE id = $1', [made.json.job.id, 10 + i]);
+        }
+        const first = await store.held(t.db, 100, 1);
+        assert.deepStrictEqual(first.map((r) => r.id), [ids[0]]);
+        const next = await store.held(t.db, 100, 1, { at: first[0].updated_at, id: first[0].id });
+        assert.deepStrictEqual(next.map((r) => r.id), [ids[1]]);
+        const rest = await store.held(t.db, 100, 5, { at: next[0].updated_at, id: next[0].id });
+        assert.deepStrictEqual(rest.map((r) => r.id), [ids[2]]);
+        for (const id of ids) assert.ok(await store.releaseArgs(t.db, id, 'bot'));
     });
 
     await check('the idempotency key is scoped per project: another project may reuse it', async () => {

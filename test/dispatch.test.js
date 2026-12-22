@@ -659,8 +659,8 @@ async function main() {
                 bot.mode.onDispatch = null;
                 assert.deepStrictEqual([raced.raced, raced.stopped], [true, true]);
                 const held = await stored(job.id);
-                assert.strictEqual(held.sent_to, 'bot');
-                assert.deepStrictEqual([held.args.audio_b64 === sound, held.args_held, held.args_ended], [true, true, undefined], 'cancelled by Run, not yet ended on Bot');
+                assert.deepStrictEqual(held.sent_to, ['bot']);
+                assert.deepStrictEqual([held.args.audio_b64 === sound, held.args_held, held.args_ended], [true, ['bot'], undefined], 'cancelled by Run, not yet ended on Bot');
                 // Bot holds the frame and was asked to stop it, but has not said it stopped: kept, also once the grace is over.
                 await t.db.exec('UPDATE run_jobs SET updated_at = updated_at - 60000 WHERE id = $1', [job.id]);
                 const gets = bot.callsOf('GET', `/api/v1/jobs/${job.id}`).length;
@@ -687,10 +687,10 @@ async function main() {
             const stored = async (id) => (await t.db.one('SELECT job FROM run_jobs WHERE id = $1', [id])).job;
             const job = await submit({ args: { audio_b64: sound } }, { project });
             // A Run process fenced the job for Bot and stopped before it knew whether the frame left (a crash mid-send).
-            await t.db.exec(`UPDATE run_jobs SET job = jsonb_set(job, '{sent_to}', '"bot"') WHERE id = $1`, [job.id]);
+            await t.db.exec(`UPDATE run_jobs SET job = jsonb_set(job, '{sent_to}', '["bot"]') WHERE id = $1`, [job.id]);
             const asked = await t.call('POST', `/api/v1/jobs/${job.id}/cancel`, { cap: ['run.job.cancel'], project, sub: 'svc:builder' });
             assert.strictEqual(asked.json.state, 'cancelled', asked.text);
-            assert.deepStrictEqual([(await stored(job.id)).args.audio_b64 === sound, (await stored(job.id)).args_held], [true, true]);
+            assert.deepStrictEqual([(await stored(job.id)).args.audio_b64 === sound, (await stored(job.id)).args_held], [true, ['bot']]);
             // A send still in flight would land within the worker's timeout: Bot is not asked before then.
             const gets = bot.callsOf('GET', `/api/v1/jobs/${job.id}`).length;
             await t.dispatch.poll();
@@ -716,6 +716,96 @@ async function main() {
             await t.dispatch.poll();
             assert.strictEqual(bot.jobs.has(job.id), false);
             assert.strictEqual(bot.callsOf('GET', `/api/v1/jobs/${job.id}`).length, 0);
+        });
+
+        await check('a ttl that ends a running job whose cancel is still pending keeps its long args until Bot says it stopped (review point 1)', async () => {
+            t.setOffers([offer()]);
+            const project = PROJECT();
+            const sound = 'UklGR' + 'u'.repeat(6000);
+            const stored = async (id) => (await t.db.one('SELECT job FROM run_jobs WHERE id = $1', [id])).job;
+            const job = await submit({ args: { audio_b64: sound, lang: 'en' } }, { project });
+            bot.mode.exitOnCancel = false;                                          // the node takes its time to stop
+            try {
+                await t.dispatch.poll();
+                bot.start(job.id);
+                await t.dispatch.poll();
+                const asked = await t.call('POST', `/api/v1/jobs/${job.id}/cancel`, { cap: ['run.job.cancel'], project, sub: 'svc:builder' });
+                assert.strictEqual(asked.json.state, 'running', asked.text);         // pending: Bot has not said it stopped
+                await t.db.exec('UPDATE run_jobs SET created_at = created_at - 10000000 WHERE id = $1', [job.id]);
+                assert.strictEqual((await t.dispatch.sweep()).find((a) => a.job_id === job.id).state, 'expired');
+                const held = await stored(job.id);
+                assert.deepStrictEqual([held.args.audio_b64 === sound, held.args_held, held.args_ended], [true, ['bot'], undefined], 'expired by Run while the node still runs it');
+                await t.db.exec('UPDATE run_jobs SET updated_at = updated_at - 60000 WHERE id = $1', [job.id]);
+                await t.dispatch.poll();
+                assert.strictEqual(bot.jobs.get(job.id).state, 'running');
+                assert.strictEqual((await stored(job.id)).args.audio_b64, sound, 'Bot still runs it: the text stays');
+                bot.exit(job.id, { reason: 'cancelled', code: null });
+                const released = (await t.dispatch.poll()).find((a) => a.job_id === job.id);
+                assert.strictEqual(released.args_released, true);
+                const gone = await stored(job.id);
+                assert.deepStrictEqual([gone.args, Object.keys(gone.args_ended), gone.args_held], [{ lang: 'en' }, ['audio_b64'], undefined]);
+                assert.strictEqual((await read(job.id, project)).json.state, 'expired');
+            } finally { bot.mode.exitOnCancel = true; }
+        });
+
+        await check('a frame the provider may hold, then a retry placed on Bot: Bot\'s end keeps the text for the provider (review point 2)', async () => {
+            t.setOffers([offer()]);
+            const project = PROJECT();
+            const sound = 'UklGR' + 't'.repeat(6000);
+            const stored = async (id) => (await t.db.one('SELECT job FROM run_jobs WHERE id = $1', [id])).job;
+            const job = await submit({ args: { audio_b64: sound } }, { project });
+            // An earlier send to the browser provider got no answer it could trust: the job stayed queued for a retry.
+            await t.db.exec(`UPDATE run_jobs SET job = jsonb_set(job, '{sent_to}', '["browser-provider"]') WHERE id = $1`, [job.id]);
+            assert.strictEqual((await t.dispatch.poll()).find((a) => a.job_id === job.id).state, 'placed');
+            assert.deepStrictEqual((await stored(job.id)).sent_to, ['browser-provider', 'bot']);
+            bot.start(job.id);
+            bot.exit(job.id, { reason: 'exited', code: 0, wallMs: 1000 });
+            assert.strictEqual((await t.dispatch.poll()).find((a) => a.job_id === job.id).state, 'succeeded');
+            const held = await stored(job.id);
+            assert.deepStrictEqual([held.args.audio_b64 === sound, held.args_held], [true, ['browser-provider']], 'Bot ended it; the provider never answered');
+            await t.db.exec('UPDATE run_jobs SET updated_at = updated_at - 60000 WHERE id = $1', [job.id]);
+            const gets = bot.callsOf('GET', `/api/v1/jobs/${job.id}`).length;
+            await t.dispatch.poll();
+            assert.strictEqual(bot.callsOf('GET', `/api/v1/jobs/${job.id}`).length, gets, 'Bot has answered: it is not asked again');
+            assert.strictEqual((await stored(job.id)).args.audio_b64, sound, 'no provider here to answer: the text stays');
+            assert.strictEqual((await read(job.id, project)).json.state, 'succeeded');
+        });
+
+        await check('rows whose worker keeps them running never starve the held rows behind them (review point 3)', async () => {
+            t.setOffers([offer()]);
+            const sound = 'UklGR' + 'k'.repeat(6000);
+            const stored = async (id) => (await t.db.one('SELECT job FROM run_jobs WHERE id = $1', [id])).job;
+            const was = t.config.dispatch.maxPerTick;
+            bot.mode.exitOnCancel = false;
+            try {
+                // Older: expired by its ttl while Bot still runs it (Bot keeps answering "running").
+                const stuck = await submit({ args: { audio_b64: sound } });
+                await t.dispatch.poll();
+                bot.start(stuck.id);
+                await t.dispatch.poll();
+                await t.db.exec('UPDATE run_jobs SET created_at = created_at - 10000000 WHERE id = $1', [stuck.id]);
+                await t.dispatch.sweep();
+                // Newer: cancelled after a send Bot never got (Bot answers 404: it can be released).
+                const project = PROJECT();
+                const free = await submit({ args: { audio_b64: sound } }, { project });
+                await t.db.exec(`UPDATE run_jobs SET job = jsonb_set(job, '{sent_to}', '["bot"]') WHERE id = $1`, [free.id]);
+                await t.call('POST', `/api/v1/jobs/${free.id}/cancel`, { cap: ['run.job.cancel'], project, sub: 'svc:builder' });
+                assert.deepStrictEqual([(await stored(stuck.id)).args_held, (await stored(free.id)).args_held], [['bot'], ['bot']]);
+                await t.db.exec('UPDATE run_jobs SET updated_at = 1 WHERE id = $1', [stuck.id]);
+                await t.db.exec('UPDATE run_jobs SET updated_at = 2 WHERE id = $1', [free.id]);
+                t.config.dispatch.maxPerTick = 1;                                   // one held row per tick
+                for (let i = 0; i < 3; i++) await t.dispatch.poll();
+                assert.strictEqual((await stored(free.id)).args_held, undefined, 'the newer row was reached and released');
+                assert.deepStrictEqual(Object.keys((await stored(free.id)).args_ended), ['audio_b64']);
+                assert.deepStrictEqual([(await stored(stuck.id)).args.audio_b64 === sound, (await stored(stuck.id)).args_held], [true, ['bot']]);
+                // The walk comes back round to the older row: once Bot says it stopped, it goes too.
+                bot.exit(stuck.id, { reason: 'cancelled', code: null });
+                for (let i = 0; i < 6 && (await stored(stuck.id)).args_held; i++) await t.dispatch.poll();
+                assert.strictEqual((await stored(stuck.id)).args_held, undefined);
+            } finally {
+                t.config.dispatch.maxPerTick = was;
+                bot.mode.exitOnCancel = true;
+            }
         });
 
         await check('Bot losing a job it was sent: the job fails after a bounded number of polls', async () => {
