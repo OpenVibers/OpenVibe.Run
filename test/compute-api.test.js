@@ -31,6 +31,15 @@ const {ids}=require('openvibe-contracts');
   const malformed=['from=&to=1','from=%20%20&to=1','from=-1&to=','from=-1&to=%20%20','to=1','from=-1','from=0&from=0&to=1'];
   const bad=await Promise.all(malformed.map(query=>t.call('GET',`${reportUrl}?${query}`,as(owner))));
   assert.deepEqual(bad.map(r=>[r.status,r.json.code]),malformed.map(()=>[422,'run.compute.report_range']));
+  // Fractions that Number() would round to a whole value (near zero, near 1, at both date limits) are not
+  // integers: each is a 422, never a rounded bound. So are other non-decimal spellings of a whole number.
+  const tiny='0.'+'0'.repeat(400)+'1';
+  const fractional=[`from=${tiny}&to=1`,`from=-${tiny}&to=1`,'from=1e-400&to=1','from=0&to=0.99999999999999999',
+   `from=${dateLimit-1}&to=${dateLimit}.4`,`from=${dateLimit-1}&to=${dateLimit-1}.9`,
+   `from=-${dateLimit}.4&to=${-dateLimit+1}`,`from=-${dateLimit-1}.9&to=${-dateLimit+1}`,
+   'from=0&to=1.0','from=0&to=1e3','from=0&to=0x10','from=%2B0&to=1'];
+  const rounded=await Promise.all(fractional.map(query=>t.call('GET',`${reportUrl}?${query}`,as(owner))));
+  assert.deepEqual(rounded.map((r,i)=>[fractional[i].slice(0,40),r.status,r.json.code]),fractional.map(q=>[q.slice(0,40),422,'run.compute.report_range']));
   const epoch=await t.call('GET',`${reportUrl}?from=%200%20&to=1`,as(owner));
   assert.equal(epoch.status,200,epoch.text);
   assert.equal(epoch.json.from,'1970-01-01T00:00:00.000Z');

@@ -370,8 +370,10 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
  // by their desk seconds there; time no desk used stays unattributed and is reported as such, never spread
  // across people. Unreleased rentals have no settled charges yet, so they allocate nothing.
  async function userReport({from,to}={}) {
-  // Query strings may be blank (or repeated); only a single nonblank number is a bound.
-  const parseMs=v=>typeof v==='number'||(typeof v==='string'&&v.trim()!=='')?Number(v):NaN;
+  // Query strings may be blank (or repeated); only a single string of decimal digits (optionally negative) is a
+  // bound. Number() would round a fraction ('0.99999999999999999', '8640000000000000.4', '1e-400') to a whole
+  // value that then passes the integer check, so the spelling is checked before converting.
+  const parseMs=v=>typeof v==='number'?v:typeof v==='string'&&/^-?\d+$/.test(v.trim())?Number(v.trim()):NaN;
   const F=parseMs(from),T=parseMs(to);
   // A database bigint can be an integer outside the range Date#toISOString can represent.
   const dateMs=v=>Number.isSafeInteger(v)&&Math.abs(v)<=8640000000000000;
