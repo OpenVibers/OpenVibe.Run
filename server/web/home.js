@@ -19,7 +19,7 @@ const ovServe = require('openvibe-shared/serve');
 const SITE_NAME = 'OpenVibe.Run';
 // The site's own places, the same on every page: home's sections, addressed from anywhere (on /updates a bare
 // "#how" went nowhere). The first row is the home itself.
-const NAV_LINKS = [{ label: 'Your machine', href: '/#machine' }, { label: 'How it works', href: '/#how' }, { label: 'API', href: '/#api' }];
+const NAV_LINKS = [{ label: 'Your machine', href: '/#machine' }, { label: 'How it works', href: '/#how' }, { label: 'API', href: '/#api' }, { label: 'Workflows', href: '/workflows' }];
 // The questions the catalog answers for Run (openvibe-contracts manifests/services/run.json, kept word for word): shown
 // on the home and given to search engines as FAQPage data.
 const FAQ = ((require('openvibe-contracts/manifests/services/run.json').site || {}).faq || [])
@@ -269,4 +269,4 @@ function body() {
     });
 }
 
-module.exports = { renderHome, renderUpdates, renderNotFound, HOME_CSP, SITE_NAME, DESCRIPTION, FAQ, NAV_LINKS, NAV_SESSION };
+module.exports = { renderHome, renderUpdates, renderNotFound, HOME_CSP, SITE_NAME, DESCRIPTION, FAQ, NAV_LINKS, NAV_SESSION, FOOTER };
