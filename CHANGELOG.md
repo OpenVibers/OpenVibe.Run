@@ -6,6 +6,13 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Added
 
+- Input refs (plan-captions-1223, step 2): a job argument shaped `{ ref, sha256, bytes, type }` names bytes in the
+  short-lived input store instead of carrying them, so a caption job's row stays under 4 KB where `audio_b64` made it
+  ~430 KB (the old field still works for one release). With an input store plugged in (`createApp({ inputs })`), a ref
+  whose bytes are gone is refused 422 `run.input_gone` before a row exists (the same idempotency key may be sent again
+  with fresh bytes), is checked again right before the send (gone: the job fails `run.job.input_gone`, never runs on
+  nothing; a store that cannot answer is 503 / a retry), and the bytes of every ended job are removed by a sweep every
+  30 s (migrations 0035, 0036). Without one, refs pass through unchecked.
 - `/workflows`, the public catalogue of the agent workflows Run lists (plan new 337): one card per play (today the
   `race`) with its roles, steps and stop rule; whether this deployment can run it now, read from its own state (the
   job loop, a dispatcher that can send a `linux` job to a machine, the matchmaker's entrants) with what it still needs;
