@@ -650,8 +650,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         let list = candidates(row, hosts, community);
         let decision = null;
         if (row.compute_pool && broker) {
-            // A pool keeps to the person's choice too: a community machine only for a person who chose them.
-            decision = await broker.decide(row, community ? hosts : hosts.filter((h) => h && h.trust !== 'community'));
+            // A pool keeps to the person's choice too: a community machine only for a person who chose them, and a
+            // session with an origin list only on the person's own unshared desk, the one that can hold the list.
+            decision = await broker.decide(row, row.task_origins !== null ? candidates(row, hosts)
+                : community ? hosts : hosts.filter((h) => h && h.trust !== 'community'));
             list = decision.selected ? hosts.filter(h => h.machine_id === decision.selected) : [];
         }
         if (!list.length) {
