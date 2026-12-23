@@ -160,6 +160,9 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
 - **Metering.** One `platform.usage-sample@1` per minute of desk time (`run:<session>:<minute>`, operation
   `browser.desk`, the last one the remainder) in `run_usage_outbox`, posted to Billing by the usage relay.
   Usage stops at the TTL or idle deadline even if cleanup runs late; the end timestamp records when Run finished ending the session.
+- **Closing the desk.** A desk Bot does not confirm closed when its session stops is kept and tried again six times,
+  each wait twice the last (1 to 15 minutes). Until it closes, the session's `end.detail` says the desk is still being
+  closed; after the last try it says an operator has to close it, and Run logs the desk.
 - **Events.** `run.session.started` and `run.session.ended`, in the transaction that records each.
 
 ## Jobs
