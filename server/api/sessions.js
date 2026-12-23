@@ -172,7 +172,7 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
         const caller = who(req, res, 'run.session.create');
         const row = await sessionFor(req, res, caller);
         if (!row) return;
-        const out = await sessions.restoreSnapshot(row, req.body && typeof req.body === 'object' ? req.body.snapshot_id : null, caller.via);
+        const out = await sessions.restoreSnapshot(row, req.body && typeof req.body === 'object' ? req.body.snapshot_id : undefined, caller.via);
         res.status(out.created === false ? 200 : 201).json({ ...sessions.present(out.row), snapshot: out.snapshot });
     }));
     r.post('/sessions/:id/control/grant', wrap(async (req, res) => {

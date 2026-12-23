@@ -546,7 +546,14 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!fresh) throw new SessionError(404, 'run.session.not_found', 'no such session');
         if (fresh.actor_id && fresh.state === 'running') await saveProfile(fresh);
         const prof = fresh.actor_id ? await db.maybe('SELECT updated_at FROM run_actor_profiles WHERE owner = $1 AND actor_id = $2', [fresh.owner, fresh.actor_id]) : null;
-        const profileDigest = fresh.actor_id ? await profileDigestOf(fresh.owner, fresh.actor_id) : null;
+        // A snapshot whose sign-ins could not be read can never be verified at restore (every restore would be
+        // a 409), so a failed read fails the capture before anything is stored.
+        let profileDigest = null;
+        if (fresh.actor_id) {
+            try { profileDigest = digestProfile(await profiles.read(fresh.owner, fresh.actor_id)); }
+            catch { profileDigest = null; }
+            if (profileDigest == null) throw new SessionError(503, 'run.snapshot.profile_unreadable', 'The saved sign-ins could not be read, so no snapshot was taken; try again later.');
+        }
         const tl = await db.maybe('SELECT MAX(id) AS max FROM run_session_actions WHERE session_id = $1', [fresh.id]);
         const id = `snap_${require('openvibe-contracts').ids.ulid()}`;
         const at = now();
@@ -558,9 +565,14 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
              fresh.task_origins != null ? JSON.stringify(fresh.task_origins) : null, at, profileDigest, fresh.compute_strategy || null]);
         return presentSnapshot(await db.maybe('SELECT * FROM run_session_snapshots WHERE id = $1', [id]));
     }
-    async function restoreSnapshot(row, snapshotId = null, via = null) {
+    async function restoreSnapshot(row, snapshotId, via = null) {
         if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
-        const snap = snapshotId
+        // Only an omitted id means "the latest snapshot"; a supplied one ("", false, 0, null…) must name a
+        // snapshot, or a malformed id would silently open a billable desk from a different snapshot.
+        if (snapshotId !== undefined && (typeof snapshotId !== 'string' || snapshotId === '')) {
+            throw new SessionError(422, 'run.snapshot.id_invalid', 'snapshot_id, when given, is a snapshot id (snap_…); omit it to restore the latest snapshot.');
+        }
+        const snap = snapshotId !== undefined
             ? await db.maybe('SELECT * FROM run_session_snapshots WHERE id = $1 AND session_id = $2', [String(snapshotId), row.id])
             : await db.maybe('SELECT * FROM run_session_snapshots WHERE session_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1', [row.id]);
         if (!snap) throw new SessionError(404, 'run.snapshot.not_found', 'this session has no snapshot to restore');

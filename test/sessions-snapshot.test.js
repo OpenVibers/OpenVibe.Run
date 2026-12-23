@@ -172,9 +172,14 @@ const { boot, check, done } = require('./helpers/app');
             const actorRow = await sessions.get(actorSes);
             const actorSnap = await sessions.takeSnapshot(actorRow);
             assert.ok(actorSnap.captured.profile_updated_at, 'capture recorded the profile version: ' + JSON.stringify(actorSnap.captured));
-            await db.query('UPDATE run_actor_profiles SET sealed = $3 WHERE owner = $1 AND actor_id = $2', [`user:${subject}`, actorId, '!!!corrupted-sealed!!!']);
-            await assert.rejects(sessions.restoreSnapshot(actorRow, actorSnap.id),
-                (e) => e.status === 409 && e.code === 'run.snapshot.profile_changed');
+            const sealed = await db.value('SELECT sealed FROM run_actor_profiles WHERE owner = $1 AND actor_id = $2', [`user:${subject}`, actorId]);
+            try {
+                await db.query('UPDATE run_actor_profiles SET sealed = $3 WHERE owner = $1 AND actor_id = $2', [`user:${subject}`, actorId, '!!!corrupted-sealed!!!']);
+                await assert.rejects(sessions.restoreSnapshot(actorRow, actorSnap.id),
+                    (e) => e.status === 409 && e.code === 'run.snapshot.profile_changed');
+            } finally {
+                await db.query('UPDATE run_actor_profiles SET sealed = $3 WHERE owner = $1 AND actor_id = $2', [`user:${subject}`, actorId, sealed]);
+            }
         });
 
         await check('restore needs the create scope, not merely control of the old session (FIX)', async () => {
@@ -225,6 +230,52 @@ const { boot, check, done } = require('./helpers/app');
             await db.query('UPDATE run_session_snapshots SET profile_digest = NULL WHERE id = $1', [legacySnap.id]);
             await assert.rejects(sessions.restoreSnapshot(legacyRow, legacySnap.id),
                 (e) => e.status === 409 && e.code === 'run.snapshot.profile_unverifiable');
+        });
+
+        await check('a capture that cannot read the saved sign-ins fails and stores nothing (FIX round 3)', async () => {
+            const db = t.db;
+            const failSes = `ses_${ids.ulid()}`;
+            await db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, template, actor_id, created_at, updated_at)
+                VALUES ($1, $2, 'browser', 'ended', 1024, 700, 900, 300, 'd', 'kept-browser', $3, 1, 1)`, [failSes, `user:${subject}`, actorId]);
+            const key = [`user:${subject}`, actorId];
+            const saved = await db.value('SELECT sealed FROM run_actor_profiles WHERE owner = $1 AND actor_id = $2', key);
+            try {
+                // Simulated profile-read failure: the sealed blob no longer opens.
+                await db.query('UPDATE run_actor_profiles SET sealed = $3 WHERE owner = $1 AND actor_id = $2', [...key, '!!!unreadable!!!']);
+                const failed = await call('POST', `/sessions/${failSes}/snapshot`, { token: owner.token, body: {} });
+                assert.equal(failed.status, 503, failed.text);
+                assert.equal(failed.json.code, 'run.snapshot.profile_unreadable');
+                assert.equal(Number(await db.value('SELECT COUNT(*) FROM run_session_snapshots WHERE session_id = $1', [failSes])), 0, 'no unusable snapshot was stored');
+                const none = await must('GET', `/sessions/${failSes}/snapshot`, { token: owner.token });
+                assert.deepStrictEqual([none.snapshot, none.snapshots], [null, []]);
+            } finally {
+                await db.query('UPDATE run_actor_profiles SET sealed = $3 WHERE owner = $1 AND actor_id = $2', [...key, saved]);
+            }
+            // Once the profile reads again, a capture works and its restore opens a desk.
+            const made = await must('POST', `/sessions/${failSes}/snapshot`, { token: owner.token, body: {} }, 201);
+            assert.match(String(await db.value('SELECT profile_digest FROM run_session_snapshots WHERE id = $1', [made.snapshot.id])), /^[0-9a-f]{64}$/);
+            const restored = await must('POST', `/sessions/${failSes}/snapshot/restore`, { token: owner.token, body: {} }, 201);
+            await must('POST', `/sessions/${restored.id}/end`, { token: owner.token, body: {} });
+        });
+
+        await check('a supplied but invalid snapshot id is a 422 and opens no desk; only omission means latest (FIX round 3)', async () => {
+            const db = t.db;
+            const owned = `user:${subject}`;
+            const countSessions = async () => Number(await db.value('SELECT COUNT(*) FROM run_sessions WHERE owner = $1', [owned]));
+            const before = await countSessions();
+            for (const snapshot_id of ['', false, 0, null, 1, true, [], {}]) {
+                const r = await call('POST', `/sessions/${plain.id}/snapshot/restore`, { token: owner.token, body: { snapshot_id } });
+                assert.equal(r.status, 422, JSON.stringify(snapshot_id) + ': ' + r.text);
+                assert.equal(r.json.code, 'run.snapshot.id_invalid');
+            }
+            for (const snapshotId of ['', false, 0, null]) {
+                await assert.rejects(sessions.restoreSnapshot(await sessions.get(plain.id), snapshotId),
+                    (e) => e.status === 422 && e.code === 'run.snapshot.id_invalid');
+            }
+            assert.equal(await countSessions(), before, 'no billable desk was opened for an invalid id');
+            const latest = await must('POST', `/sessions/${plain.id}/snapshot/restore`, { token: owner.token, body: {} }, 201);
+            assert.equal(await countSessions(), before + 1);
+            await must('POST', `/sessions/${latest.id}/end`, { token: owner.token, body: {} });
         });
 
         await check('without the durable key an Actor snapshot stays unavailable; metadata needs no key', async () => {
