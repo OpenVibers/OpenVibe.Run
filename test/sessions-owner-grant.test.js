@@ -30,7 +30,7 @@ async function withApp(env, fn) {
         await t.app.locals.sessions.tick();
         const path = '/api/v1/sessions/' + created.json.id;
         const call = (method, p, as, body) => t.call(method, path + p, { ...as, body });
-        await fn({ subject, owner, actor, call });
+        await fn({ subject, owner, actor, call, t });
     } finally { await t.close(); }
 }
 
@@ -71,6 +71,42 @@ async function withApp(env, fn) {
             const acted = await call('POST', '/commands', actor, read('ai-after'));
             assert.equal(acted.status, 200, acted.text);
             assert.equal(acted.json.result, 'ack', 'once the owner gives it back, the AI acts');
+        });
+    });
+
+    await check('switched on, the AI cannot take the desk by asking once its owner\'s hold lapses or is set to nobody', async () => {
+        await withApp({ RUN_SESSION_GRANT_OWNER_ONLY: '1' }, async ({ subject, owner, actor, call, t }) => {
+            const taken = await call('POST', '/control/take', owner);
+            assert.deepEqual(taken.json.lease.holder, { kind: 'person', subject });
+            t.clock.offset += 61_000;                     // the owner's 60 s hold lapses with no input
+            const asked = await call('POST', '/control/request', actor);
+            assert.equal(asked.status, 200, asked.text);
+            assert.deepEqual(asked.json.lease.holder, { kind: 'nobody', subject: null }, 'the request is only recorded');
+            const blocked = await call('POST', '/commands', actor, read('ai-after-lapse'));
+            assert.equal(blocked.status, 403, blocked.text);
+            assert.equal(blocked.json.code, 'run.session.control_held');
+            const requested = await t.outboxRows('run.session.control_requested');
+            assert.deepEqual(requested.at(-1).payload.requester, ai, 'the owner is told the AI asked');
+
+            const nobody = await call('POST', '/control/grant', owner, { holder: { kind: 'nobody' } });
+            assert.equal(nobody.status, 200, nobody.text);
+            const again = await call('POST', '/control/request', actor);
+            assert.equal(again.status, 200, again.text);
+            assert.deepEqual(again.json.lease, nobody.json.lease, 'a desk the owner set to nobody stays unheld');
+
+            const own = await call('POST', '/control/request', owner);
+            assert.deepEqual(own.json.lease.holder, { kind: 'person', subject }, 'the person\'s own request still takes it');
+        });
+    });
+
+    await check('switched off, an AI still takes an unheld desk by asking (unchanged)', async () => {
+        await withApp({}, async ({ subject, owner, actor, call, t }) => {
+            const taken = await call('POST', '/control/take', owner);
+            assert.deepEqual(taken.json.lease.holder, { kind: 'person', subject });
+            t.clock.offset += 61_000;
+            const asked = await call('POST', '/control/request', actor);
+            assert.equal(asked.status, 200, asked.text);
+            assert.deepEqual(asked.json.lease.holder, ai);
         });
     });
 

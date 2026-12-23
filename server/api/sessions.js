@@ -14,6 +14,8 @@
  *   POST /api/v1/sessions/:id/curtain        run.session.control  { up } → run.session@1
  *   POST /api/v1/sessions/:id/control/grant  run.session.control  { holder } → { lease }; with RUN_SESSION_GRANT_OWNER_ONLY=1
  *                                                                 the person's own sign-in only (a svc: caller is 403)
+ *   POST /api/v1/sessions/:id/control/request run.session.control → { lease }; takes an unheld desk, except that with
+ *                                                                 RUN_SESSION_GRANT_OWNER_ONLY=1 an AI's request is only recorded
  *
  * The still is the one exception to this API's "401 for a signed-out caller": anyone who is not the session's person,
  * or a first-party service holding run.session.read and naming them, gets the same 404 as a session that does not
@@ -152,7 +154,9 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null, grantOwn
         if (!row) return;
         const w = who(req, res, 'run.session.control');
         if (!w) return;
-        res.json({ lease: await sessions.requestControl(row, w.actor) });
+        // RUN_SESSION_GRANT_OWNER_ONLY: an AI may ask for the desk but never takes it, not even once the person's hold
+        // has lapsed to nobody; only the person's own grant hands it over.
+        res.json({ lease: await sessions.requestControl(row, w.actor, { take: !(grantOwnerOnly && w.actor.kind === 'ai') }) });
     }));
     r.get('/sessions/:id/control', wrap(async (req, res) => {
         const row = await mine(req, res, 'run.session.read', true);
