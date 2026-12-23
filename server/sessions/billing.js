@@ -23,7 +23,8 @@
  * lost on the way, or a local write that failed after Billing answered, is asked again and Billing replays the one hold.
  * Only a receipt that is billing.credit-hold-create-result@1 and holds exactly the quoted amount lets the desk be
  * leased. Billing's 402 ends the session with a plain reason; billing.not_enabled (paying is not open to this person
- * yet): free, as Pricing says today; anything else: the session waits placing.
+ * yet): free, as Pricing says today; anything else (no answer, or an answer Run could not write down): the session
+ * waits placing, and the same request is asked again in its turn (billing_retry_at, as a settle's retry).
  * KEEP. A hold lives for Billing's lease. Its own lane (keepDue, apart from placement) extends every open session's hold
  * by 0 when under a minute remains. A hold Billing has closed, or one that cannot be extended with under 15 s left,
  * stops a starting or running desk (lapse) before it runs unpaid. A desk that fell back to a machine that does not
@@ -158,7 +159,8 @@ function createDesktopBilling({ config, db, fetchImpl = globalThis.fetch, now = 
             warn(`session ${row.id}: Billing's hold did not match the quote; the desktop does not start`);
             return { mismatch: true, recorded, answer: h };
         }
-        await advance(row.id, 'quoted', { billing_state: 'held', billing_hold_id: h.hold_id, billing_lease_until: until, billing_receipt: receipt(h) });
+        // A hold asked again after a failure starts its settle's own retries afresh.
+        await advance(row.id, 'quoted', { billing_state: 'held', billing_hold_id: h.hold_id, billing_lease_until: until, billing_receipt: receipt(h), billing_retry_at: 0, billing_attempts: 0 });
         return { held: true };
     }
 
@@ -213,7 +215,13 @@ function createDesktopBilling({ config, db, fetchImpl = globalThis.fetch, now = 
             cur = await store.get(db, cur.id);
         }
         if (cur.billing_state !== 'quoted') return { wait: true };
-        const r = await createHold(cur);
+        // A hold ask that failed (no answer, or Billing's answer not written down) waits its turn, like a settle: the
+        // next ask is the very same request, and Stop meanwhile still asks once more and gives back what Billing holds.
+        if (Number(cur.billing_retry_at || 0) > now()) return { wait: true };
+        let r;
+        try { r = await createHold(cur); }
+        catch (e) { await retryLater(cur, e.code || 'run.hold_not_recorded').catch(() => {}); return { wait: true }; }
+        if (r.failed) { await retryLater(cur, r.failed); return { wait: true }; }
         if (r.held || r.free) return { ok: true };
         if (r.refused) return { end: `Not enough Vibes for a desktop on OpenVibe's machines: it holds up to ${usd(big(cur.billing_hold_nano))} for ${Math.ceil(cur.ttl_s / 60)} minutes, and you pay only the minutes used.` };
         if (r.mismatch) return { end: 'Billing did not hold the amount quoted for this desktop, so it did not start; anything held is given back.' };

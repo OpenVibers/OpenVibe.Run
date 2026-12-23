@@ -214,6 +214,10 @@ function fakeDesks(order) {
         const s = await open(di, { ttl_s: 600 });
         assert.deepStrictEqual([s.state, s.billing_state, s.billing_hold_id], ['placing', 'quoted', null], 'the quote is written down before Billing is asked');
         assert.strictEqual(holdsFor(di).length, 1, 'Billing took the hold; its reply was lost');
+        await sessions.tick();   // the pass the create kicked off, and one more: neither asks again before its turn
+        const waiting = await sessions.get(s.id);
+        assert.deepStrictEqual([waiting.state, waiting.billing_state, billed(s.id).filter((c) => c.path === '/internal/credits/holds').length], ['placing', 'quoted', 1],
+            'a hold ask that got no answer waits its turn; no desk starts meanwhile');
         billing.state.price.set(di, HOUR / 4n);   // a new price read now must not make a second, different hold
         t.clock.offset += 5_100;
         await sessions.tick();
@@ -236,6 +240,9 @@ function fakeDesks(order) {
         try {
             const s = await open(el, { ttl_s: 600 });
             assert.deepStrictEqual([failed, s.state, s.billing_state], [1, 'placing', 'quoted'], 'no desk on a hold Run did not write down');
+            await sessions.tick();
+            const waiting = await sessions.get(s.id);
+            assert.deepStrictEqual([waiting.state, waiting.billing_state, waiting.billing_attempts], ['placing', 'quoted', 1], 'it waits its turn, and is not asked again at once');
             t.clock.offset += 5_100;
             await sessions.tick();
             const after = await sessions.get(s.id);
@@ -261,6 +268,9 @@ function fakeDesks(order) {
         billing.state.lose.add('create');
         const s = await open(gi, { ttl_s: 600 });
         assert.deepStrictEqual([s.state, s.billing_state], ['placing', 'quoted']);
+        await sessions.tick();
+        const waiting = await sessions.get(s.id);
+        assert.deepStrictEqual([waiting.state, waiting.billing_state], ['placing', 'quoted'], 'still waiting its turn when Stop comes');
         const end = await t.call('POST', `/api/v1/sessions/${s.id}/end`, as(gi));
         assert.strictEqual(end.status, 200, end.text);
         const row = await sessions.get(s.id);
