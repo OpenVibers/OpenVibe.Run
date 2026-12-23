@@ -293,7 +293,6 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   if(cfg.job_pool===id) waiting.push(...await db.many("SELECT id,requester AS owner,true AS job,created_at,job->'requirements' AS requirements FROM run_jobs WHERE state='queued' AND class=$1 AND job->>'node' IS NULL AND COALESCE(job->'requirements'->>'objective','') NOT IN ('private','first-party-only')",[p.kind]));
   return waiting.sort((a,b)=>Number(a.created_at)-Number(b.created_at));
  }
- const stillWaits=async(id,p,w)=>(await waitingIn(id,p)).some(x=>x.job===w.job && x.id===w.id);
  async function tickOnce() {
   const rentals=await live();
   for(const r of rentals) {
@@ -342,23 +341,33 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   }
   await readViews(plans,pass);
   for(const {id,p} of plans) {
-   const all=await inventory(hosts,cfg.owner);
-   const rows=(await live()).filter(r=>r.pool===id);
-   const ms=all.filter(m=>m.pool===id || rows.some(r=>r.machine===m.id));
+   const at=pass.at;
+   // The pool's machines, its demand now and what scale() makes of them. Counted here and again right before any
+   // purchase: the quotes take time, and a wait that ends meanwhile can free a slot for the wait a rental was for.
+   const count=async()=>{
+    const all=await inventory(hosts,cfg.owner);
+    const rows=(await live()).filter(r=>r.pool===id);
+    const ms=all.filter(m=>m.pool===id || rows.some(r=>r.machine===m.id));
+    for(const r of rows) if(!ms.some(m=>m.id===r.machine)) ms.push({id:r.id,state:'provisioning',health:'starting',sessions:null});
+    const counted=await eligibleCapacity({...p,id},ms,await waitingIn(id,p),at,pass);
+    return {rows,ms,counted,desired:scale(p,counted.machines,counted.waiting,{now:at})};
+   };
+   const {rows,ms,counted,desired}=await count();
    for(const r of rows) {
     const m=ms.find(m=>m.id===r.machine);
     if(m) {
      if(m.sessions===0 && r.idle_since==null) await db.query('UPDATE run_compute_rentals SET idle_since=$2 WHERE id=$1',[r.id,now()]);
      if(m.sessions>0 && r.idle_since!=null) await db.query('UPDATE run_compute_rentals SET idle_since=NULL WHERE id=$1',[r.id]);
-    } else ms.push({id:r.id,state:'provisioning',health:'starting',sessions:null});
+    }
    }
-   const at=pass.at;
-   const waiting=await waitingIn(id,p);
-   const counted=await eligibleCapacity({...p,id},ms,waiting,at,pass);
    // A rental is bought to the needs of the wait it is for, not of an older one a free slot already serves.
    const lead=counted.lead;
    const need=obj(lead?.requirements) || {};
-   const desired=scale(p,counted.machines,counted.waiting,{now:at});
+   const stillShort=async(w)=>{
+    const again=await count();
+    const l=again.counted.lead;
+    return Boolean(l && l.job===w.job && l.id===w.id) && again.desired.actions.some(x=>x.action==='provision' && x.reason!=='minimum warm pool');
+   };
    for(const a of desired.actions) {
     const r=rows.find(r=>r.machine===a.id || r.id===a.id);
     if(a.action==='drain' && r && !cfg.dry_run) {await db.query("UPDATE run_compute_rentals SET state='draining' WHERE id=$1",[r.id]);await journal('drain.started',{reason:a.reason},r);}
@@ -402,9 +411,10 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
       const d=choose({kind:p.kind,strategy:lead?.compute_strategy || ({private:'private','first-party-only':'private','lowest-latency':'fastest',cheapest:'cheapest'}[need.objective]) || p.strategy,region:p.region,gpu_mb:p.gpu_mb},candidates,p,{now:now()});
       const q=qs.find(q=>q.provider+':'+q.id===d.selected);
       if(!q){await journal('scale.decision',{reason:a.reason,decision:d,result:{reason:'no eligible rental quote'}},{pool:id});break;}
-      // The quotes took time: a rental for a wait is bought only while that wait still waits, read again right here
-      // (a minimum warm pool is the operator's standing choice, bought for nobody's wait).
-      if(a.reason!=='minimum warm pool' && !(lead && await stillWaits(id,p,lead))){await journal('scale.decision',{reason:a.reason,decision:d,result:{reason:'the wait ended before the purchase'}},{pool:id});break;}
+      // The quotes took time: a rental for a wait is bought only while the pool is still short for that very wait,
+      // counted again right here. The wait still waiting is not enough: an older wait that ended meanwhile leaves its
+      // free slot to this one (a minimum warm pool is the operator's standing choice, bought for nobody's wait).
+      if(a.reason!=='minimum warm pool' && !(lead && await stillShort(lead))){await journal('scale.decision',{reason:a.reason,decision:d,result:{reason:'the shortfall ended before the purchase'}},{pool:id});break;}
       const result=await provision(id,q);
       await journal('scale.decision',{reason:a.reason,decision:d,result},{pool:id});
       if(result.rental || result.dry_run || /unknown/.test(result.reason || ''))break;

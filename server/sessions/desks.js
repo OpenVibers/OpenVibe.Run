@@ -32,12 +32,15 @@ class DeskError extends Error {
 }
 
 // One entry of Bot's GET /api/v1/desk-hosts as Bot writes it (OpenVibe.Bot server/api/desk-leases.js): the fields the
-// autoscaler weighs, each of its type, and a trust class Run knows.
+// autoscaler weighs, each of its type, and a trust class Run knows. The machine id is Bot's device id as Bot checks it
+// (MACHINE_RE there): an id of any other shape (" ", padded, empty) names no machine Run's inventory can match, so a
+// free desk would be counted as none.
 const TRUSTS = new Set(['user-owned', 'first-party', 'community']);
+const MACHINE_ID = /^dev_[0-9A-HJKMNP-TV-Z]{26}$/;
 const count = (v) => Number.isInteger(v) && v >= 0;
 function hostEntry(h) {
     return Boolean(h) && typeof h === 'object' && !Array.isArray(h)
-        && typeof h.machine_id === 'string' && h.machine_id.length > 0 && TRUSTS.has(h.trust)
+        && typeof h.machine_id === 'string' && MACHINE_ID.test(h.machine_id) && TRUSTS.has(h.trust)
         && typeof h.shared === 'boolean' && typeof h.online === 'boolean' && count(h.free)
         && (h.max_browser_desks === undefined || count(h.max_browser_desks))
         && (h.free_ram_mb === undefined || (Number.isFinite(h.free_ram_mb) && h.free_ram_mb >= 0));
@@ -106,9 +109,10 @@ function createDeskClient({ config, fetchImpl = globalThis.fetch, now = () => Da
             if (strict && !(out && Array.isArray(out.hosts))) {
                 throw new DeskError(502, 'run.session.bad_hosts_reply', out ? 'Bot answered without a host list' : 'Bot answered HTTP 404 for desk hosts', { retryable: true });
             }
-            // strict also reads every entry: one Run cannot read (no machine id, an unknown trust, no free count) would be
+            // strict also reads every entry: one Run cannot read (no Bot machine id, an unknown trust, no free count) would be
             // counted as no usable machine and could pay for a rental, so the whole reply is a failed read instead.
-            if (strict && !out.hosts.every(hostEntry)) {
+            // Bot lists each machine once; a machine listed twice is two answers about one desk, so it is unreadable too.
+            if (strict && (!out.hosts.every(hostEntry) || new Set(out.hosts.map((h) => h.machine_id)).size !== out.hosts.length)) {
                 throw new DeskError(502, 'run.session.bad_hosts_reply', 'Bot answered a host entry Run cannot read', { retryable: true });
             }
             const hosts = out && Array.isArray(out.hosts) ? out.hosts : [];

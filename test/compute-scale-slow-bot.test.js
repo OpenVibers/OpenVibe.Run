@@ -134,6 +134,9 @@ const { createPlacementChoices } = require('../server/placement-choices');
         // is for. The older is cancelled during the read, so the machine serves the newer and nothing is bought for it.
         { name: 'a job cancelled during the read frees its machine for the next job: no rental', cancel: 'read', freeDesk: true, jobRents: false },
         { name: 'control: with both jobs still queued the second gets a rental', cancel: null, freeDesk: true, jobRents: true },
+        // Review (ed301777): the same, but the older job is cancelled while the job pool's quotes are fetched. The newer
+        // job still waits, yet the free machine now serves it, so the shortfall is counted again before the purchase.
+        { name: 'a job cancelled while the quotes are fetched frees its machine for the next job: no rental', cancel: 'quote', freeDesk: true, jobRents: false },
         { name: 'control: a session still waiting after the quotes does rent', cancel: null, jobRents: true, sessionPool: true },
     ]) {
         const t = await testDb();

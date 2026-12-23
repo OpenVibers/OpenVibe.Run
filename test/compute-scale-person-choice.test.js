@@ -176,6 +176,13 @@ const { createDeskClient } = require('../server/sessions/desks');
         { name: 'Bot\'s host entry without a free count rents nothing', person: { hosts: [{ ...botHost('community'), free: undefined }] }, rented: false },
         { name: 'Bot\'s host entry without a machine id rents nothing', person: { hosts: [{ ...botHost('community'), machine_id: '' }] }, rented: false },
         { name: 'Bot\'s host list with an empty entry for the compute owner rents nothing', owner: { hosts: [{}] }, rented: false },
+        // Review point 3 (ed301777): a machine id that is not Bot's device id names no machine Run can match, so the entry
+        // is unreadable however valid the rest of it is; and one machine listed twice is two answers about one desk.
+        { name: 'Bot\'s host entry with a blank machine id rents nothing', person: { hosts: [{ ...botHost('community'), machine_id: ' ' }] }, rented: false },
+        { name: 'Bot\'s host entry with a padded machine id rents nothing', person: { hosts: [{ ...botHost('community'), machine_id: ' ' + M }] }, rented: false },
+        { name: 'Bot\'s host entry with a machine id of another shape rents nothing', person: { hosts: [{ ...botHost('community'), machine_id: 'machine-1' }] }, rented: false },
+        { name: 'Bot\'s host list naming one machine twice rents nothing', person: { hosts: [{ ...botHost('community'), machine_id: M }, { ...botHost('user-owned'), machine_id: M }] }, rented: false },
+        { name: 'Bot\'s compute owner list with a blank machine id rents nothing', owner: { hosts: [{ ...botHost('first-party'), machine_id: ' ' }] }, rented: false },
         { name: 'control: Bot\'s full community host entry, for a person who did not choose community, does rent', person: { hosts: [botHost('community')] }, rented: true },
     ]) {
         const t = await testDb();
