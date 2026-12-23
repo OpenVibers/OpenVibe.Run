@@ -55,9 +55,11 @@ const STILL_WIDTH = 640;
 // Names that look the same are the same name, folded as OpenVibe.Computer's start card folds them: Unicode-equivalent
 // spellings and full-width letters (NFKC), marks that draw nothing (format and control characters, default-ignorable
 // code points), case and runs of spaces. A name of only such marks is no name: that machine is asked by its id alone.
+// A blank that still takes room (the braille blank, the Hangul fillers) reads as a space there, never as nothing.
 const UNSEEN = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
-const nameKey = (n) => (typeof n === 'string' ? n.normalize('NFKC').replace(UNSEEN, '').replace(/\s+/g, ' ').trim().toLowerCase().normalize('NFKC') : '');
-const shownName = (n) => Array.from(n.replace(UNSEEN, '').replace(/\s+/g, ' ').trim()).slice(0, 80).join('');
+const BLANK = /[\u115F\u1160\u2800\u3164\uFFA0]/gu;
+const nameKey = (n) => (typeof n === 'string' ? n.normalize('NFKC').replace(BLANK, ' ').replace(UNSEEN, '').replace(/\s+/g, ' ').trim().toLowerCase().normalize('NFKC') : '');
+const shownName = (n) => Array.from(n.replace(BLANK, ' ').replace(UNSEEN, '').replace(/\s+/g, ' ').trim()).slice(0, 80).join('');
 function sharedName(hosts, machine) {
     const own = (hosts || []).filter((h) => h && h.trust === 'user-owned' && !h.shared && typeof h.machine_id === 'string');
     const asked = own.find((h) => h.machine_id === machine);

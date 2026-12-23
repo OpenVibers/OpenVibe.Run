@@ -90,6 +90,32 @@ const { boot, check, done } = require('./helpers/app');
             assert.equal(leases.length, before, 'nothing was leased for the refused ones');
         });
 
+        await check('a blank that takes room is a space, as on Computer\'s card: never nothing, never a letter', async () => {
+            // OpenVibe.Computer#294 reads the braille blank and the Hangul fillers as a space: "Laptop\u2800" is shown as
+            // "Laptop", "Lap\uFFA0top" as "Lap top". The same pairs are one name here, and a filler never joins two words.
+            const twins = [['Laptop', 'Laptop\u2800'], ['Lap top', 'Lap\uFFA0top'], ['Lap top', 'Lap\u3164top'], ['Lap top', 'Lap\u1160top']];
+            for (const [a, b] of twins) {
+                const fo = person();   // one person a pair: Run keeps a person's host list for five seconds
+                const M = ids.newId('device'), N = ids.newId('device');
+                people.set(fo.subject, (kind) => (kind === 'browser' ? [own(M, a), own(N, b)] : []));
+                for (const machine of [M, N]) {
+                    const r = await start(fo, { kind: 'browser', machine });
+                    assert.equal(r.status, 409, `${JSON.stringify([a, b])}: ${r.text}`);
+                    assert.equal(r.json.code, 'run.session.machine_ambiguous');
+                    assert.doesNotMatch(r.json.detail, /[\u115F\u1160\u2800\u3164\uFFA0]/, 'the message shows the blank as a space');
+                }
+            }
+            const apart = person();
+            const K = ids.newId('device'), L = ids.newId('device');
+            people.set(apart.subject, (kind) => (kind === 'browser' ? [own(K, 'Laptop'), own(L, 'Lap\uFFA0top')] : []));
+            const r = await start(apart, { kind: 'browser', machine: K });
+            assert.equal(r.status, 201, '"Laptop" and "Lap top" read differently: not a shared name ' + r.text);
+            const blank = person();
+            const O = ids.newId('device'), P = ids.newId('device');
+            people.set(blank.subject, (kind) => (kind === 'browser' ? [own(O, '\u2800'), own(P, '\u3164')] : []));
+            assert.equal((await start(blank, { kind: 'browser', machine: O })).status, 201, 'a name of only blanks is no name');
+        });
+
         await check('a twin that lends only the other kind of desk still makes the name shared', async () => {
             const X = ids.newId('device'), Y = ids.newId('device');
             const both = (free) => ({ ...own(X, 'Workstation'), free, kinds: ['browser', 'desktop'] });
