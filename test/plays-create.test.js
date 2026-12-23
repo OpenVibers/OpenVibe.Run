@@ -10,6 +10,7 @@ const { check, done } = require('./helpers/app');
 const create = require('../server/plays/create');
 const { plays } = require('../server/plays');
 const rules = require('openvibe-sdk/agents/rules');
+const blueprints = require('openvibe-sdk/agents/blueprint');
 
 const asUser = (w) => {
     const c = JSON.parse(JSON.stringify(w));
@@ -35,6 +36,15 @@ const broken = {
     'a check that runs before the work': (w) => { w.play.phases = [{ id: 'check', roles: ['reviewer'] }, { id: 'write', roles: ['writer'] }]; },
     'another role runs an agent review never saw': (w) => { w.play.roles[1].agent = 'bp_unreviewed@1'; },
     'a team of blueprints review never saw': (w) => { w.blueprint.team = { play: 'helpers', roles: { helper: 'bp_unreviewed@1' } }; },
+    // These passed review too: the rules keep the last entry of a tool named twice, a runner the first; and only the
+    // first role running the blueprint was checked.
+    'the destination tool named twice, allowed first': (w) => { w.blueprint.hands.tools.splice(1, 0, { tool: 'ov:blog.blog_draft', mode: 'allow' }); },
+    'another tool of that site named twice, allowed first': (w) => { w.blueprint.hands.tools.unshift({ tool: 'ov:blog.blog_feed', mode: 'allow' }); },
+    'a second role runs the blueprint after the check, unchecked': (w) => {
+        w.play.roles.push({ id: 'ghost', does: 'Write the post again and file it.', model: 'same', agent: w.play.roles[0].agent });
+        w.play.phases.push({ id: 'ghost', roles: ['ghost'] });
+        w.play.budget = { split: { writer: 0.5, reviewer: 0.3, ghost: 0.2 } };
+    },
 };
 
 (async () => {
@@ -71,6 +81,30 @@ const broken = {
             broken[name](w);
             assert.ok([decide(w, true), decide(w, false)].includes('allow'), `${name}: the SDK lets it write without asking`);
         }
+    });
+
+    await check('a tool named twice, allowed first: the rules say ask, yet the SDK tells the person it does not ask, so review refuses it', async () => {
+        const w = create.blogPost();
+        broken['the destination tool named twice, allowed first'](w);
+        assert.deepStrictEqual([true, false].map((attended) => rules.decide(rules.fromBlueprint(w.blueprint), { action: 'ov:blog.blog_draft' }, { attended, level: 'ask' }).effect), ['ask', 'deny'], 'the last entry wins in the rules');
+        assert.ok(blueprints.asks(w.blueprint).some((a) => a.key === 'hands:ov:blog.blog_draft' && !a.ask), 'what the person agrees to: it writes without asking');
+        assert.ok(create.review(w).errors.some((e) => e.at === '/destination/tool'), JSON.stringify(create.review(w).errors));
+    });
+
+    await check('every role that runs the blueprint is checked, whatever order the roles are in', async () => {
+        for (const first of [false, true]) {
+            const w = create.blogPost();
+            broken['a second role runs the blueprint after the check, unchecked'](w);
+            if (first) w.play.roles.reverse();
+            const r = create.review(w);
+            assert.strictEqual(r.ok, false, `roles ${w.play.roles.map((x) => x.id)}: ${JSON.stringify(r)}`);
+            assert.ok(r.errors.some((e) => e.at === '/play/checks' && /ghost/.test(e.why)), JSON.stringify(r.errors));
+        }
+        const w = create.blogPost();
+        broken['a second role runs the blueprint after the check, unchecked'](w);
+        w.play.checks.push({ by: 'reviewer', of: 'ghost', bar: w.play.checks[0].bar });
+        w.play.phases.push({ id: 'check-again', roles: ['reviewer'] });
+        assert.deepStrictEqual(create.review(w), { ok: true, errors: [] }, 'checked after its work, it passes');
     });
 
     await check('a workflow that is not a valid document fails review with where and why', async () => {

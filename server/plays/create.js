@@ -22,10 +22,11 @@ const site = (tool) => (/^ov:([a-z][a-z0-9-]*)\./.exec(String(tool || '')) || []
  * review({ play, blueprint, destination }) → { ok, errors: [{ at, why }] }. The rules: both documents are valid
  * (the contracts and the SDK's blueprint rules); both are public, and the blueprint is a published version; it has
  * a form and a model; one role of the play runs this blueprint at its version, and no role or team runs an agent
- * review has not seen; another role, on a model of another family, checks that role's work against a written bar in
- * a step after the work; and the tool that writes to the destination, like every tool of that site, is among its
- * tools and asks the person first, attended or not, as the SDK's permission rules decide it at the blueprint's level
- * (the last matching entry wins there, and an unattended ask is allowed at approve-for-me and full).
+ * review has not seen; for every role that runs it, another role, on a model of another family, checks that role's
+ * work against a written bar in a step after the work; and the tool that writes to the destination, like every tool
+ * of that site, is among its tools, says ask on every entry naming it, and asks the person first, attended or not, as
+ * the SDK's permission rules decide it at the blueprint's level (the last matching entry wins there, and an
+ * unattended ask is allowed at approve-for-me and full).
  */
 function review(workflow) {
     const errors = [];
@@ -44,29 +45,35 @@ function review(workflow) {
     if (!blueprint.brain || !blueprint.brain.pick) no('/blueprint/brain', 'it says which model it uses');
 
     const ref = blueprints.ref(blueprint);
-    const maker = play.roles.find((r) => r.agent === ref);
-    if (!maker) no('/play/roles', `one role runs ${ref}`);
+    // Every role that runs this blueprint does its work, so each one is checked, not only the first in the list.
+    const makers = play.roles.filter((r) => r.agent === ref);
+    if (!makers.length) no('/play/roles', `one role runs ${ref}`);
     play.roles.forEach((r, i) => {
         if (r.agent && r.agent !== ref) no(`/play/roles/${i}/agent`, `only ${ref} runs here: review has not seen ${r.agent}`);
     });
     if (blueprint.team != null) no('/blueprint/team', 'its team\'s blueprints have not been reviewed');
 
     const phases = play.phases || [];
-    const worked = maker ? phases.findIndex((ph) => ph.roles.includes(maker.id)) : -1;
-    const checks = maker ? (play.checks || []).filter((c) => c.of === maker.id && c.by !== maker.id
-        && typeof c.bar === 'string' && c.bar.trim()
-        && (play.roles.find((r) => r.id === c.by) || {}).model === 'other-family') : [];
-    if (maker && !checks.length) no('/play/checks', `another role, on a model of another family, checks ${maker.id} against a written bar`);
-    if (maker && checks.length && !checks.some((c) => worked >= 0 && phases.some((ph, i) => i > worked && ph.roles.includes(c.by)))) {
-        no('/play/phases', `${checks[0].by} has a step after ${maker.id}'s work`);
-    }
+    makers.forEach((maker) => {
+        const worked = phases.findIndex((ph) => ph.roles.includes(maker.id));
+        const checks = (play.checks || []).filter((c) => c.of === maker.id && c.by !== maker.id
+            && typeof c.bar === 'string' && c.bar.trim()
+            && (play.roles.find((r) => r.id === c.by) || {}).model === 'other-family');
+        if (!checks.length) no('/play/checks', `another role, on a model of another family, checks ${maker.id} against a written bar`);
+        else if (!checks.some((c) => worked >= 0 && phases.some((ph, i) => i > worked && ph.roles.includes(c.by)))) {
+            no('/play/phases', `${checks[0].by} has a step after ${maker.id}'s work`);
+        }
+    });
 
     const d = destination || {};
     const tools = (blueprint.hands && blueprint.hands.tools) || [];
     const rules = permissions.fromBlueprint(blueprint);
     const level = (blueprint.rules && blueprint.rules.level) || 'ask';
-    const asksFirst = (tool) => [true, false].every((attended) => permissions.decide(rules, { action: tool }, { attended, level }).effect !== 'allow');
-    const ASKS = 'writing to a person\'s site asks them first, attended or not (mode ask, no entry allowing it, at level ask or auto-edits)';
+    // Every entry naming the tool says ask, and the SDK's rules decide ask: then a runner that keeps the first entry of
+    // a tool named twice (agents/local registers the second as name_2) and the rules that keep the last one agree.
+    const asksFirst = (tool) => tools.every((t) => t.tool !== tool || t.mode === 'ask')
+        && [true, false].every((attended) => permissions.decide(rules, { action: tool }, { attended, level }).effect !== 'allow');
+    const ASKS = 'writing to a person\'s site asks them first, attended or not (mode ask on every entry, none allowing it, at level ask or auto-edits)';
     if (!d.site || !d.name || !d.lands) no('/destination', 'it says where the work lands: site, name and in words');
     else if (site(d.tool) !== d.site) no('/destination/tool', `a tool of ${d.site} (ov:${d.site}.…)`);
     else if (!tools.some((t) => t.tool === d.tool)) no('/destination/tool', 'the tool that writes there is one of its tools');
