@@ -89,8 +89,9 @@ function createApp(opts = {}) {
     const checks = opts.checks || createChecks({ config, db, jobsStore: require('./jobs/store'), events, now, fetchImpl, log, userAuth, sso: opts.checksSso || null });
     // Run sessions (contracts 0.223.0): browser desks Bot leases per session; the tick starts in server/index.js.
     const desks = opts.desks || createDeskClient({ config, fetchImpl, now });
-    const broker = opts.broker || require('./compute/broker').createBroker({ config, db, desks, now, fetchImpl, log, ...(opts.computeAdapters ? { adapters: opts.computeAdapters } : {}),
-        nodeOffers: opts.nodeOffers || (typeof dispatch.nodeOffers === 'function' ? () => dispatch.nodeOffers() : null) });
+    const broker = opts.broker || require('./compute/broker').createBroker({ config, db, desks, now, fetchImpl, log, choices: placementChoices, ...(opts.computeAdapters ? { adapters: opts.computeAdapters } : {}),
+        nodeOffers: opts.nodeOffers || (typeof dispatch.nodeOffers === 'function' ? () => dispatch.nodeOffers() : null),
+        ownedOffers: opts.ownedOffers || (typeof dispatch.ownedOffers === 'function' ? () => dispatch.ownedOffers() : null) });
     const sessions = opts.sessions || createSessions({ config, db, desks, outbox, now, log, broker, notifyFill: fillNotifier.notify, choices: placementChoices });
     broker.attachSessions(async (id) => { const row = await sessions.get(id); if (row) await sessions.finish(row, 'ttl', 'compute rental budget exhausted'); });
     broker.attachJobs(async (machine) => {

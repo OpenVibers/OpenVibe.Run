@@ -110,6 +110,9 @@ function createDispatcher({ choices = null, config = null, db = null, store = nu
         pinStatus: (nodeId, runtimeClass, requester, opts) => placer.pinStatus(nodeId, runtimeClass, requester, opts),
         // The Fabric's public node offers (cached by the placer): the hourly offers rank them beside the providers.
         nodeOffers: () => placer.offers('node'),
+        // The people's own machines, owner included (cached by the placer): the autoscaler counts a requester's own
+        // worker as the placer will place on it.
+        ownedOffers: () => (typeof placer.ownedOffers === 'function' ? placer.ownedOffers() : []),
         start: () => { relay.start(); return poller.start(); },
         stop: () => { poller.stop(); return relay.stop(); },
         status: () => ({
