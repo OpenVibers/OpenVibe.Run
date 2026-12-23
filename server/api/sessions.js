@@ -5,7 +5,7 @@
  *
  *   POST /api/v1/sessions                    run.session.create   run.session-create-request@1 → 201 run.session@1 (200 for
  *                                                                 an idempotent repeat)
- *   GET  /api/v1/sessions                    run.session.read     ?state=running|ended|all&limit=&cursor= → run.session-list-result@1
+ *   GET  /api/v1/sessions                    run.session.read     ?state=running|ended|all&task_id=&limit=&cursor= → run.session-list-result@1
  *   GET  /api/v1/sessions/:id                run.session.read     → run.session@1
  *   POST /api/v1/sessions/:id/commands       run.session.control  run.session-control-request@1 → run.session-control-result@1
  *   POST /api/v1/sessions/:id/end            run.session.control  → run.session@1, ended
@@ -26,6 +26,7 @@ const { capabilities, http, ids } = require('openvibe-contracts');
 
 const USER_SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SESSION_RE = /^ses_[0-9A-HJKMNP-TV-Z]{26}$/;
+const TASK_RE = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
     const r = express.Router();
@@ -96,7 +97,12 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
         if (!w) return;
         const state = ['running', 'ended', 'all'].includes(String(req.query.state)) ? String(req.query.state) : 'running';
         const cursor = SESSION_RE.test(String(req.query.cursor || '')) ? String(req.query.cursor) : null;
-        const page = await sessions.list(w.owner, { state, limit: req.query.limit, cursor });
+        let taskId = null;
+        if (Object.hasOwn(req.query, 'task_id')) {
+            taskId = String(req.query.task_id || '');
+            if (!TASK_RE.test(taskId)) return problem(res, req, 400, 'run.session.invalid', 'task_id must be a tsk_… task id');
+        }
+        const page = await sessions.list(w.owner, { state, limit: req.query.limit, cursor, taskId });
         res.json({ sessions: page.rows.map(sessions.present), next_cursor: page.next });
     }));
     r.get('/sessions/:id', wrap(async (req, res) => {
