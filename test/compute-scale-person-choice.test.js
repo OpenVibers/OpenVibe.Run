@@ -610,6 +610,75 @@ const { createDeskClient } = require('../server/sessions/desks');
         } catch (e) { wrong.push(`${c.name}: ${e.message}`); } finally { await t.close(); }
     }
 
+    // Review f11cc5cb point 2: a desktop session. Bot turns on only browser sharing when it pairs a rental (shared_desks,
+    // never shared_desktops: OpenVibe.Bot server/domain/index.js) and lends another person a whole desktop only where its
+    // owner lends desktops (server/api/desk-leases.js usable()). So a rental runs a desktop for the compute owner alone:
+    // an opted-out person's desktop wait, which the free community slot does not serve, must not pay for a rental that
+    // would never serve it either, and the compute owner's own desktop wait still rents.
+    for (const c of [
+        { name: 'an opted-out person\'s desktop wait, one free community slot, buys no rental Bot would never lend them', rented: false },
+        { name: 'an opted-out person\'s desktop wait with no free slot at all buys no rental either', noSlot: true, rented: false },
+        { name: 'a person who chose community machines is served by the free community slot: no rental', optedIn: true, rented: false },
+        { name: 'control: the compute owner\'s own desktop wait rents, a rental being their own machine', self: true, noSlot: true, rented: true },
+    ]) {
+        const t = await testDb();
+        try {
+            const person = c.self ? OWNER : ids.newId('user');
+            const bought = [];
+            const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER,
+                inventory: c.noSlot ? {} : { [M]: { pool: 'p', ram_mb: 8192, region: 'eu', hourly: 0.02, currency: 'USD' } },
+                pools: { p: { kind: 'desktop', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2 } },
+                providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+            const adapters = { hetzner: {
+                quote: async () => [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: now + 60000 }],
+                provision: async () => { bought.push('hetzner'); return { id: 'remote-1' }; },
+                health: async () => ({ state: 'running' }), release: async () => {},
+            } };
+            const desks = { enabled: true, hosts: async () => (c.noSlot ? [] : [host(M, 'community')]) };
+            if (c.optedIn) await t.db.query('INSERT INTO run_placement_choices (subject, community, updated_at) VALUES ($1, true, $2)', [person, now]);
+            await t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool)
+                VALUES ('ses_desktop', $1, 'desktop', 'placing', 1280, 720, 900, 60, 'wait', $2, $2, 'p')`, ['user:' + person, now - 60000]);
+            await createBroker({ db: t.db, config, adapters, desks, choices: createPlacementChoices({ db: t.db, now: () => now }), now: () => now, log: { warn() {} } }).tick();
+            if (bought.length !== (c.rented ? 1 : 0)) wrong.push(`${c.name}: rented ${bought.length}`);
+            else console.log('ok -', c.name);
+        } catch (e) { wrong.push(`${c.name}: ${e.message}`); } finally { await t.close(); }
+    }
+
+    // Review f11cc5cb point 3: one machine publishing several node offers (its browser worker with 8 GiB free in one, its
+    // code worker with 2 GiB in another). The job placer takes only the offers that run the job's class, each with its own
+    // memory (dispatch/placement.js choose()), so it places a 4 GiB browser job on the browser offer and nothing is
+    // rented, in either order; the last offer's 2 GiB is not the machine's. The browser offer's own 2 GiB still rents.
+    const offer = (W, cls, mb) => ({ offer_id: 'off_' + cls + '_' + W, kind: 'node', node_id: W, trust: 'first-party', region: 'eu',
+        capabilities: ['worker:' + cls], health: { status: 'up' }, capacity: { memory: { available_mb: mb } } });
+    for (const c of [
+        { name: 'browser offer with 8 GiB, then code offer with 2 GiB: a 4 GiB browser job is served, no rental', offers: [['browser', 8192], ['code', 2048]], rented: false },
+        { name: 'code offer with 2 GiB, then browser offer with 8 GiB: a 4 GiB browser job is served, no rental', offers: [['code', 2048], ['browser', 8192]], rented: false },
+        { name: 'control: browser offer with 2 GiB, code offer with 8 GiB: a 4 GiB browser job is not served, rental', offers: [['browser', 2048], ['code', 8192]], rented: true },
+    ]) {
+        const t = await testDb();
+        try {
+            const W = ids.newId('device'), requester = ids.newId('user');
+            const bought = [];
+            const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, job_pool: 'p',
+                inventory: { [W]: { pool: 'p', ram_mb: 3072, hourly: 0.02, currency: 'USD' } },
+                pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2 } },
+                providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+            const adapters = { hetzner: {
+                quote: async () => [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: now + 60000 }],
+                provision: async () => { bought.push('hetzner'); return { id: 'remote-1' }; },
+                health: async () => ({ state: 'running' }), release: async () => {},
+            } };
+            const desks = { enabled: true, hosts: async () => [host(W, 'first-party')] };
+            const nodeOffers = async () => c.offers.map(([cls, mb]) => offer(W, cls, mb));
+            await t.db.query(`INSERT INTO run_jobs (id, project_id, requester, idempotency_key, class, job, ttl_ms, state, created_at, updated_at)
+                VALUES ($1, 'proj_1', $2, 'idem-offers', 'browser', $3, 3600000, 'queued', $4, $4)`,
+            [ids.newId('job'), 'user:' + requester, JSON.stringify({ requirements: { kind: 'run.browser', mobility: 'job', latency_class: 'background', objective: 'balanced', trust: ['first-party'], resources: { memory_mb: 4096 } } }), now - 60000]);
+            await createBroker({ db: t.db, config, adapters, desks, nodeOffers, choices: createPlacementChoices({ db: t.db, now: () => now }), now: () => now, log: { warn() {} } }).tick();
+            if (bought.length !== (c.rented ? 1 : 0)) wrong.push(`${c.name}: rented ${bought.length}`);
+            else console.log('ok -', c.name);
+        } catch (e) { wrong.push(`${c.name}: ${e.message}`); } finally { await t.close(); }
+    }
+
     assert.deepEqual(wrong, [], 'every scenario rents exactly when the waiting person could use the rental');
     console.log('autoscaler counts only demand and capacity the waiting person can use: passed');
 })().catch((e) => { console.error(e); process.exitCode = 1; });

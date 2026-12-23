@@ -119,8 +119,10 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   // it official from its first minute (OpenVibe.Bot server/domain/index.js, rental pairing; #710), and Bot's desk hosts
   // give a lent machine its trust from that mark alone (server/api/desk-leases.js usable()): so a rental is the compute
   // owner's own machine to them and first-party to anyone else, whatever trust the compute owner's other machines, or a
-  // rental bound under a former owner, show in that person's view.
-  const rentalTrust=(s)=>bare(s.owner)===bare(cfg.owner)?'user-owned':'first-party';
+  // rental bound under a former owner, show in that person's view. Bot turns on only browser sharing when it pairs a
+  // rental (shared_desks, never shared_desktops), and lends another person a whole desktop only where its owner lends
+  // desktops: a rental runs a desktop for the compute owner alone, so to anyone else's desktop wait it is no machine (null).
+  const rentalTrust=(s)=>bare(s.owner)===bare(cfg.owner)?'user-owned':s.kind==='desktop'?null:'first-party';
   // A person's choice, read once per count. The recount right before a purchase (pass.fresh) reads it afresh, past
   // placement's cache too: a person who chose community machines meanwhile may now be served by a free community slot.
   const chose=(owner)=>{const k=bare(owner);if(!opted.has(k))opted.set(k,placementChoices.get(k,{strict:true,fresh:pass.fresh===true}).then(c=>Boolean(c && c.community)));return opted.get(k);};
@@ -137,9 +139,22 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   // read that fails throws: that job's wait is unread, never "outside the region" nor "too little memory".
   let listing=null;
   const offerFacts=(o)=>({region:o.region,free_ram_mb:o.capacity?.memory?.available_mb ?? cfg.inventory[o.node_id]?.free_ram_mb ?? 0});
+  // One machine can publish several offers (a Link's browser in one, its other worker classes in another). The job placer
+  // takes only the offers that run the job's class as candidates, each with its own memory (dispatch/placement.js
+  // choose()), so the offer that speaks for a machine here is one that runs the pool's class, up before down, the most
+  // free memory first; never whichever offer came last. Without one that runs it, the first still stands, as pinStatus().
+  const runsClass=workerCapability(p.kind);
+  const offerOf=(list)=>{
+   const runs=list.filter(o=>(o.capabilities || []).includes(runsClass));
+   const up=runs.filter(o=>o.health && o.health.status==='up');
+   const from=up.length?up:runs;
+   return from.length?from.reduce((a,b)=>offerFacts(b).free_ram_mb>offerFacts(a).free_ram_mb?b:a):list[0];
+  };
+  const byNode=(l)=>{const m=new Map();for(const o of l) {if(!m.has(o.node_id)) m.set(o.node_id,[]);m.get(o.node_id).push(o);}
+   return new Map([...m].map(([id,list])=>[id,offerOf(list)]));};
   const nodeListing=()=>listing || (listing=Promise.resolve(typeof nodeOffers==='function'?nodeOffers():[]).then(l=>{
    if(!Array.isArray(l)) throw Object.assign(new Error('the node offers could not be read'),{code:'run.compute.offers_unreadable'});
-   return new Map(l.filter(o=>o && o.kind==='node' && typeof o.node_id==='string' && o.node_id).map(o=>[o.node_id,offerFacts(o)]));}));
+   return new Map([...byNode(l.filter(o=>o && o.kind==='node' && typeof o.node_id==='string' && o.node_id))].map(([id,o])=>[id,offerFacts(o)]));}));
   const items=[],unknown=new Set(),unrentable=new Set();
   for(const s of waiting) {
    if(at-Number(s.created_at)<target)continue;
@@ -155,8 +170,8 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
      const person=personOf(s.owner);
      const want=workerCapability(p.kind);
      const own=named && named.includes('user-owned') && person
-      ?new Map((await ownOffers()).filter(o=>o && o.trust==='user-owned' && o.kind==='node' && o.owner===person && typeof o.node_id==='string'
-        && !EXTERNAL_PROVIDERS.has(o.provider) && (o.capabilities || []).includes(want)).map(o=>[o.node_id,o]))
+      ?byNode((await ownOffers()).filter(o=>o && o.trust==='user-owned' && o.kind==='node' && o.owner===person && typeof o.node_id==='string'
+        && !EXTERNAL_PROVIDERS.has(o.provider) && (o.capabilities || []).includes(want)))
       :new Map();
      const listed=await nodeListing();
      items.push({s,ids:usable(s,ready.filter(m=>(own.has(m.id) && !m.managed) || m.tier!=='community' || community)
@@ -168,7 +183,8 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
     const community=await chose(s.owner);
     // A wait a rental cannot serve, as placement will judge the rental for this person (its requirements leave the
     // rental's trust out), never pays for one. A rental is never community, so a person's choice does not keep it away.
-    if(named && !named.includes(rentalTrust(s))) unrentable.add(s);
+    const rented=rentalTrust(s);
+    if(!rented || (named && !named.includes(rented))) unrentable.add(s);
     const mine=new Map((Array.isArray(hosts)?hosts:[]).filter(h=>h && h.online && (h.trust==='user-owned' || h.shared===true)
      && (!named || named.includes(h.trust)) && (h.trust!=='community' || community)).map(h=>[h.machine_id,h]));
     // Labelled as this person sees them, as decide() labels them for this person's placement.

@@ -121,13 +121,17 @@ compute owner and marks it official from its first minute, and Bot gives a lent 
 so a rental is the compute owner's own machine to them and first-party to anyone else, whatever the compute owner's
 other machines (or a rental bound under a former owner) look like in that person's view. A person who did not choose
 community machines is therefore served by a rental; a session whose requirements leave first-party out (or, for the
-compute owner, user-owned) never pays for one, and a wait no free slot and no rental
+compute owner, user-owned) never pays for one. Bot turns on only browser sharing when it pairs a rental and lends
+another person a whole desktop only where its owner lends desktops, so a rental never serves anyone's desktop session
+but the compute owner's: another person's desktop wait never pays for one. A wait no free slot and no rental
 can serve is no demand: it neither rents nor keeps an idle rental from draining. A pool never places a desk on a host
 whose trust class is not one Bot gives (`user-owned`, `first-party`, `community`).
 A slot serves a wait only if placement could choose it for that wait: its region, price ceiling, strategy and
 owner count, so a free desk outside a wait's region never stands in for the rental that wait needs. A job's
 worker (its own one or any other) is in the region and has the free memory its node offer from Network states
-(`capacity.memory.available_mb`; the inventory note only where it states none), as the job placer reads it; those offers
+(`capacity.memory.available_mb`; the inventory note only where it states none), as the job placer reads it. Where a
+machine publishes several offers, the one that runs the pool's class speaks for it (up before down, the most free memory
+first), as the job placer takes only those as candidates, never whichever came last; those offers
 unreadable leave every job out of the pass.
 A person's machines or choice that cannot be read leave that wait out of the pass: an error never rents, at any
 wait target (0 included). Bot's 404, a reply without a host list, or a host entry Run cannot read (a machine id that
