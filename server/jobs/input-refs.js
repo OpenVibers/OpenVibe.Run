@@ -74,4 +74,4 @@ async function firstGone(inputs, record) {
 
 const goneDetail = (r) => `args.${r.name}: its bytes are no longer in the input store (they are kept 2 h); put them again and send the job with the new ref`;
 
-module.exports = { refsOf, recordOf, firstGone, goneDetail, MAX_REFS };
+module.exports = { refsOf, recordOf, firstGone, goneDetail, looksLikeRef, MAX_REFS };

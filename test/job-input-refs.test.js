@@ -149,6 +149,40 @@ async function main() {
             assert.ok(!inputs.held.has(stuck.ref));
             assert.deepStrictEqual(await inputsEnd.sweep(t.db, inputs, { now: at }), { removed: 0, failed: 0 }, 'and never twice');
         });
+
+        await check('the same sound put again under a new ref is the same request: a lost reply retried, or two at once, is the first job, not 409', async () => {
+            // Live keys a caption job by the SHA-256 of its sound (live-asr:<sha>), so an equal piece, or a retry that
+            // put the bytes again, comes with the same key and a new ref; the old audio_b64 field answered it the first job.
+            const key = 'live-asr:same-sound';
+            const first = await submit({ audio: refArg(inputs.put(scope)), threads: 4 }, key);
+            assert.strictEqual(first.status, 201, first.text);
+            const again = await submit({ audio: refArg(inputs.put(scope)), threads: 4 }, key);
+            assert.strictEqual(again.status, 200, again.text);
+            assert.strictEqual(again.json.job.id, first.json.job.id);
+            const both = await Promise.all([1, 2].map(() => submit({ audio: refArg(inputs.put(scope)), threads: 4 }, 'live-asr:at-once')));
+            assert.deepStrictEqual(both.map((r) => r.status).sort(), [200, 201], both.map((r) => r.text).join(' | '));
+            assert.strictEqual(both[0].json.job.id, both[1].json.job.id);
+            const other = await submit({ audio: { ...refArg(inputs.put(scope)), bytes: 1 }, threads: 4 }, key);
+            assert.strictEqual(other.status, 409, `other bytes under the same key are other work: ${other.text}`);
+        });
+
+        await check('bytes two live jobs name stay until the last of them has ended', async () => {
+            const inputsEnd = require('../server/jobs/inputs-end');
+            await t.db.exec('UPDATE run_jobs SET inputs_removed_ms = 0 WHERE input_refs IS NOT NULL AND inputs_removed_ms IS NULL');
+            const ref = inputs.put(scope);
+            const a = (await submit({ audio: refArg(ref) }, 'shared:a')).json.job.id;   // a retry after a timeout, sent without
+            const b = (await submit({ audio: refArg(ref) }, 'shared:b')).json.job.id;   // the first key, or one piece, two models
+            const at = Date.now();
+            await t.db.tx((tx) => store.settle(tx, a, { state: 'succeeded', exit: 'exited', code: 0, at }));
+            assert.deepStrictEqual(await inputsEnd.sweep(t.db, inputs, { now: at }), { removed: 1, failed: 0 });
+            assert.ok(inputs.held.has(ref), 'job b still waits for these bytes');
+            sent.length = 0;
+            assert.strictEqual((await poller.placeOne(await row(b), at)).state, 'placed');
+            assert.deepStrictEqual(sent, [b]);
+            await t.db.tx((tx) => store.settle(tx, b, { state: 'succeeded', exit: 'exited', code: 0, at }));
+            assert.deepStrictEqual(await inputsEnd.sweep(t.db, inputs, { now: at }), { removed: 1, failed: 0 });
+            assert.ok(!inputs.held.has(ref), 'removed once the last job naming them ended');
+        });
     } finally {
         await t.close();
     }

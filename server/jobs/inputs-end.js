@@ -19,6 +19,15 @@ const PAGE = `
       AND (updated_at, id) > ($1::bigint, $2::text)
     ORDER BY updated_at, id LIMIT $3`;
 
+// The refs of a page that a job not yet ended still names in the same scope (a retry sent under a new key, one piece
+// sent to two models): those bytes stay for that job, whose own end removes them.
+const HELD = `
+    SELECT DISTINCT input_refs->'scope' AS scope, r->>'ref' AS ref
+    FROM run_jobs, jsonb_array_elements(input_refs->'refs') AS r
+    WHERE input_refs IS NOT NULL AND state IN ('queued', 'placed', 'running') AND r->>'ref' = ANY($1::text[])`;
+
+const heldKey = (scope, ref) => `${JSON.stringify([scope && scope.project, scope && scope.caller])} ${ref}`;
+
 /** One pass over every ended job whose bytes are still there. → { removed, failed } (rows) */
 async function sweep(db, inputs, { now = Date.now(), batch = BATCH, pages = 50, log = console } = {}) {
     const out = { removed: 0, failed: 0 };
@@ -26,10 +35,14 @@ async function sweep(db, inputs, { now = Date.now(), batch = BATCH, pages = 50, 
     let after = [-1, ''];
     for (let p = 0; p < pages; p++) {
         const rows = await db.many(PAGE, [after[0], after[1], batch]);
+        const refs = rows.flatMap((row) => ((row.input_refs && row.input_refs.refs) || []).map((r) => r.ref));
+        const held = new Set((refs.length ? await db.many(HELD, [refs]) : []).map((h) => heldKey(h.scope, h.ref)));
         for (const row of rows) {
             const record = row.input_refs || {};
             try {
-                for (const r of record.refs || []) await inputs.remove(r.ref, record.scope);
+                for (const r of record.refs || []) {
+                    if (!held.has(heldKey(record.scope, r.ref))) await inputs.remove(r.ref, record.scope);
+                }
             } catch (e) {
                 out.failed++;
                 log.warn(`[Run] job ${row.id}: its input bytes could not be removed yet (${e.code || e.message})`);
