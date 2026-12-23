@@ -76,6 +76,9 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Changed
 
+- `GET /api/v1/me/placement` no longer answers a failed database read as "official only, never chosen": it is an
+  error, the failure is not cached for 30 s, and the person's real choice is back on the next read. `PUT` answers
+  the choice it wrote. Placement still treats a failed read as official machines only.
 - Cancelling a `placed` job no longer settles it at once: a job Run has handed to Bot is marked `cancel_requested`,
   Bot is asked for `job_cancel` and the job ends when Bot reports it — Run never says `cancelled` for work a node may
   still be doing. A `queued` job (sent nowhere) is still cancelled at once.

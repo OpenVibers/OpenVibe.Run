@@ -14,6 +14,10 @@
  * machines (user-owned) are yours either way.
  *
  *   get(subject) → { community, updated_at }      allowsCommunity(subject) → boolean      set(subject, community)
+ *
+ * A failed read is never an answer: get() throws (the person's own GET is an error, not "official only, never
+ * chosen"), and nothing is cached, so the person's real choice is back on the next read. allowsCommunity() alone
+ * turns a failed read into false: placement fails closed to official machines.
  */
 const { createContributorChoices } = require('./contributor-choices');
 const SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -26,8 +30,10 @@ function createPlacementChoices({ db, now = () => Date.now(), ttlMs = 30_000 }) 
         if (!db || !SUBJECT.test(s)) return { community: false, updated_at: null };
         const hit = cache.get(s);
         if (hit && hit.at > now() - ttlMs) return hit.v;
-        const row = await db.maybe('SELECT community, updated_at FROM run_placement_choices WHERE subject = $1', [s]).catch(() => null);
-        const v = { community: !!(row && row.community), updated_at: row && row.updated_at != null ? Number(row.updated_at) : null };
+        const row = await db.maybe('SELECT community, updated_at FROM run_placement_choices WHERE subject = $1', [s]);
+        return remember(s, { community: !!(row && row.community), updated_at: row && row.updated_at != null ? Number(row.updated_at) : null });
+    }
+    function remember(s, v) {
         cache.set(s, { v, at: now() });
         if (cache.size > 10_000) cache.clear();
         return v;
@@ -35,12 +41,17 @@ function createPlacementChoices({ db, now = () => Date.now(), ttlMs = 30_000 }) 
     async function set(subject, community) {
         const s = String(subject || '').replace(/^user:/, '');
         if (!SUBJECT.test(s)) throw Object.assign(new Error('a person chooses for themselves'), { status: 403, code: 'run.placement.person_only' });
-        await db.query(`INSERT INTO run_placement_choices (subject, community, updated_at) VALUES ($1, $2, $3)
-            ON CONFLICT (subject) DO UPDATE SET community = EXCLUDED.community, updated_at = EXCLUDED.updated_at`, [s, !!community, now()]);
         cache.delete(s);
-        return get(s);
+        const at = now();
+        await db.query(`INSERT INTO run_placement_choices (subject, community, updated_at) VALUES ($1, $2, $3)
+            ON CONFLICT (subject) DO UPDATE SET community = EXCLUDED.community, updated_at = EXCLUDED.updated_at`, [s, !!community, at]);
+        // What was written is the answer: a read failing right after the write must not report the old choice.
+        return remember(s, { community: !!community, updated_at: at });
     }
-    return { get, set, allowsCommunity: async (subject) => (await get(subject)).community, contributors };
+    const allowsCommunity = async (subject) => {
+        try { return (await get(subject)).community; } catch { return false; }
+    };
+    return { get, set, allowsCommunity, contributors };
 }
 
 module.exports = { createPlacementChoices };
