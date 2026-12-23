@@ -94,16 +94,25 @@ function createDispatcher({ choices = null, config = null, db = null, store = nu
         return { sent: Boolean(out && out.sent) };
     }
 
+    /**
+     * Can a job of this runtime class leave the queue here at all? Bot carries every class; the managed-browser
+     * provider only `browser`. False means such a job would be accepted and stay queued until its ttl expires it.
+     */
+    const places = (runtimeClass) => Boolean(botClient.enabled || (adapter.enabled && runtimeClass === 'browser'));
+
     const poll = () => (enabled ? poller.tick() : Promise.resolve([]));
     const sweep = () => (enabled ? poller.sweep() : Promise.resolve([]));
 
     return {
-        enabled, note, place, cancel, stdin, poll, sweep,
+        enabled, note, place, cancel, stdin, poll, sweep, places,
         // Codes C9c: may this job run pinned to that machine now? → { ok, offer? , code?, detail? }; throws when
         // Network cannot be read (the caller answers 503, never a guessed offline).
         pinStatus: (nodeId, runtimeClass, requester, opts) => placer.pinStatus(nodeId, runtimeClass, requester, opts),
         // The Fabric's public node offers (cached by the placer): the hourly offers rank them beside the providers.
         nodeOffers: () => placer.offers('node'),
+        // The people's own machines, owner included (cached by the placer): the autoscaler counts a requester's own
+        // worker as the placer will place on it.
+        ownedOffers: () => (typeof placer.ownedOffers === 'function' ? placer.ownedOffers() : []),
         start: () => { relay.start(); return poller.start(); },
         stop: () => { poller.stop(); return relay.stop(); },
         status: () => ({
