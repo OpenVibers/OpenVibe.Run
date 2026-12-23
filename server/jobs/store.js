@@ -249,12 +249,14 @@ async function requeue(db, id, at) {
                 wall_ms = 0, usage_read = 0, error_code = NULL, error_detail = NULL,
                 placement_line = NULL, placement_option_key = NULL, placement_step_kind = NULL, placement_explain = NULL,
                 job = job - 'placed_at', updated_at = $2
-         WHERE id = $1 AND state IN ('placed', 'running') RETURNING *`,
+         WHERE id = $1 AND state IN ('placed', 'running') AND started_ms IS NULL AND usage_read = 0
+           AND COALESCE(job->>'cancel_requested', 'false') <> 'true' RETURNING *`,
         [id, at]);
 }
 
 async function mirror(db, id, bot = {}, at) {
-    const placed = bot.node_id ? at : null;
+    // placed_at only belongs to a real placement state; a queued Bot row must never carry one (run.job-read-result@1).
+    const placed = bot.node_id && ['placed', 'running', 'succeeded'].includes(bot.state) ? at : null;
     // Bot's answer moves the row only into a state the row can back: an end state never changes (the answer
     // of a job the API cancelled or the ttl swept while the poll was in flight cannot revive it), Run's
     // requirements (run.job-read-result@1: a placement for placed/running/succeeded, started_at for running)

@@ -294,6 +294,13 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
                 sent = { sent: true, created: out.created };
             } else {
                 sent = await bot.send({ nodeId: chosen.node_id, job: frame, project: row.project_id, subject: row.requester, provider: chosen.provider });
+                // A real Bot keeps a refused row: resending the same id to the node whose Link refused it returns that
+                // failed row with sent=false (the Link remembers its nack). Never mirror that as a placement or flap.
+                if (sent && sent.job && sent.job.state === 'failed') {
+                    const fault = sent.job.fault_code || 'failed';
+                    const why = sent.job.fault_detail || sent.job.detail || 'Bot refused the job';
+                    return fail(row, at, 'run.job.worker_failed', `bot:${fault}: ${why}`);
+                }
             }
         } catch (e) {
             if (!toProvider && e.code === 'bot.job_id_reused') return adopt(row, at, e);
@@ -351,10 +358,19 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         const b = answer && botRowOf(row, answer.job);
         const nodeId = b && typeof b.node_id === 'string' ? b.node_id : null;
         if (!nodeId || nodeId.length > 128) return fail(row, at, 'run.job.worker_failed', `Bot already holds this job id (${err.detail})`);
+        if (b.state === 'failed' || b.state === 'cancelled' || b.state === 'expired') {
+            return fail(row, at, 'run.job.worker_failed', `Bot already holds this job id on ${nodeId} as ${b.state}${b.fault_code ? ` (${b.fault_code})` : ''}: ${err.detail}`);
+        }
+        if (b.state === 'queued') {
+            log.warn(`[Run] job ${row.id}: Bot holds it queued on ${nodeId}; leaving it queued without a placement`);
+            return note(row.id, 'queued', { node_id: nodeId, bot_queued: true });
+        }
+        const adopted = b.state === 'running' || b.state === 'succeeded' ? b.state : 'placed';
         const updated = await db.tx((t) => store.mirror(t, row.id, {
             // Bot cannot hand a job an external provider's name: that would route its later calls away from Bot.
-            state: null, node_id: nodeId, provider: EXTERNAL_PROVIDERS.has(b.provider) ? null : (b.provider ?? null), region: b.region ?? null,
-            started_ms: b.started_ms ?? null, wall_ms: b.wall_ms ?? null, usage_read: b.usage_read ?? null,
+            state: adopted, node_id: nodeId, provider: EXTERNAL_PROVIDERS.has(b.provider) ? null : (b.provider ?? null), region: b.region ?? null,
+            started_ms: b.started_ms ?? null, finished_at: b.finished_at ?? null, exit_reason: b.exit_reason ?? null, exit_code: b.exit_code ?? null,
+            result: b.result ?? null, wall_ms: b.wall_ms ?? null, usage_read: b.usage_read ?? null,
         }, at));
         log.warn(`[Run] job ${row.id}: Bot already held it on ${nodeId} (${err.detail}); Run adopted Bot's placement instead of failing the job`);
         return note(row.id, updated.state, { node_id: nodeId, adopted: true });
@@ -387,7 +403,7 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         // the job before the device acked it): the meter is mirrored, the state is not.
         const moved = RANK[b.state] > RANK[row.state] ? b.state : null;
 
-        if (moved === 'failed' && !b.started_ms && b.exit_reason !== 'cancelled' && !cancelling(row)
+        if (moved === 'failed' && row.started_ms == null && !b.started_ms && b.exit_reason !== 'cancelled' && !cancelling(row)
             && (b.fault_code === 'not_ready' || b.fault_code === 'shutting_down')) {
             const back = await db.tx((t) => store.requeue(t, row.id, at));
             if (back) {
