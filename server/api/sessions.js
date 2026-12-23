@@ -15,6 +15,8 @@
  *   POST /api/v1/deletions                   run.session.control  { scope, … } → the completion record (server/sessions/
  *                                                                 deletion.js); only with RUN_SCOPED_DELETION=1, and
  *                                                                 `all` only from the person's own sign-in
+ *   GET  /api/v1/deletions                   run.session.read     { deletions } the person's deletions of the last 30
+ *                                                                 days, newest first, kept without the ids they named
  *
  * The still is the one exception to this API's "401 for a signed-out caller": anyone who is not the session's person,
  * or a first-party service holding run.session.read and naming them, gets the same 404 as a session that does not
@@ -204,6 +206,11 @@ function sessionsRouter({ sessions, deletion = null, verifyFillToken = async () 
         if (!w) return;
         if (req.body && req.body.scope === 'all' && w.via) return problem(res, req, 403, 'run.deletion.person_only', 'Only you can delete everything, from your own sign-in.');
         res.json(await deletion.run(w.owner, req.body));
+    }));
+    if (deletion) r.get('/deletions', wrap(async (req, res) => {
+        const w = who(req, res, 'run.session.read');
+        if (!w) return;
+        res.json({ deletions: await deletion.list(w.owner) });
     }));
     return r;
 }

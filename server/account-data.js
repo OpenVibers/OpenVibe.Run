@@ -11,6 +11,8 @@
  *   timings; the placement counts learned about their jobs (placement_outcomes) leave with them too; the row itself stays, because it is the project's record of the work and of what it cost, but the
  *   requester becomes `user:deleted`, so the job no longer leads to a person.
  *
+ * - the records of the deletions they asked for (run_deletions: scope, counts and times, no ids); deletion removes them.
+ *
  * Telemetry samples that name a person are covered by the SDK itself (telemetry.json, then subject NULL).
  */
 const { createAccountData, TOPICS } = require('openvibe-sdk/account-data');
@@ -29,6 +31,9 @@ const TABLES = [
     // Placement A1's learned counts: plain weights per option key and step kind, never text. Exported and erased with
     // the person.
     { table: 'placement_outcomes', subject: 'person_id', file: 'placement-outcomes.json', order: 'updated_at' },
+    // Scoped deletion's completion records (plan new 53): scope, counts and times only. Exported, and erased with
+    // the account.
+    { table: 'run_deletions', subject: 'owner', value: (usr) => `user:${usr}`, file: 'deletions.json', order: 'started_at', columns: ['id', 'scope', 'state', 'held', 'complete', 'started_at', 'completed_at'], erase: 'delete' },
     // The jobs are handled by the service itself (the requester is tombstoned, not deleted), so they are not in the
     // table map; they are listed as covered in the test's guard.
 ];

@@ -17,6 +17,11 @@
  * A session whose desk Bot may still be finishing (desk_cleanup_after) keeps its row until that cleanup has run: the
  * record names it under `held` and says `complete: false`, and the same request later finishes it. Desk time already
  * queued for Billing stays, as with account deletion: it is the money record.
+ *
+ * Each request that passes the checks keeps a record in run_deletions before it starts, so a person who closed the
+ * page can list it later (`list`): `running` until it ends, then `done` with its counts, or `failed`. The stored
+ * record has no target ids and no held session ids, only the scope, counts and times. `all` keeps its own record
+ * and erases the person's older finished ones; account deletion erases them all.
  */
 const crypto = require('crypto');
 
@@ -28,6 +33,9 @@ const FORMS = {
     task_id: /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/, actor_id: /^act_[0-9A-HJKMNP-TV-Z]{26}$/,
 };
 const DELETED = 'deleted by its person';
+const KEEP_MS = 30 * 24 * 3600 * 1000;      // records older than this are pruned
+const STALE_MS = 15 * 60 * 1000;            // a record still `running` after this was cut short (Run restarted)
+const LIST_MAX = 20;
 
 class DeletionError extends Error {
     constructor(status, code, detail) { super(detail); this.status = status; this.code = code; this.detail = detail; }
@@ -48,11 +56,11 @@ function parse(body) {
     return { scope: b.scope, target };
 }
 
-function createDeletion({ db, sessions, accountData = null, now = () => Date.now() }) {
+function createDeletion({ db, sessions, now = () => Date.now(), log = console }) {
     // keepSessions: some of the person's sessions are held (their desk may still be on its machine), so the account
-    // erase leaves run_sessions alone and this module erases the rest of them itself.
-    const erasing = (keepSessions) => keepSessions ? require('../account-data').create({ db, keep: ['run_sessions'] })
-        : accountData || require('../account-data').create({ db });
+    // erase leaves run_sessions alone and this module erases the rest of them itself. run_deletions is always kept:
+    // the record of this very deletion is in it (`all` erases the older ones itself).
+    const erasing = (keepSessions) => require('../account-data').create({ db, log, keep: keepSessions ? ['run_sessions', 'run_deletions'] : ['run_deletions'] });
 
     function record(scope, target) {
         const erased = {};
@@ -83,10 +91,46 @@ function createDeletion({ db, sessions, accountData = null, now = () => Date.now
             .map((r) => r.id);
     }
 
-    /** Delete what `body` names for `owner` (user:usr_…). → the completion record. */
+    /** Delete what `body` names for `owner` (user:usr_…). → the completion record, also kept (without ids) for `list`. */
     async function run(owner, body) {
         const { scope, target } = parse(body);
         const rec = record(scope, target);
+        const started = now();
+        await db.exec('DELETE FROM run_deletions WHERE started_at < $1', [started - KEEP_MS]);
+        await db.exec('INSERT INTO run_deletions (id, owner, scope, started_at) VALUES ($1, $2, $3, $4)', [rec.deletion_id, owner, scope, started]);
+        let out;
+        try { out = await erase(owner, rec); } catch (err) {
+            // Nothing was done for a refused request (another person's session): no record. Anything else may have
+            // done part of the work, so the record says it failed, never that it finished.
+            try {
+                if (err instanceof DeletionError) await db.exec('DELETE FROM run_deletions WHERE id = $1', [rec.deletion_id]);
+                else await db.exec("UPDATE run_deletions SET state = 'failed', completed_at = $2 WHERE id = $1", [rec.deletion_id, now()]);
+            } catch (e) { log.warn(`[Run] deletion ${rec.deletion_id}: its record could not be closed (${e.code || e.message})`); }
+            throw err;
+        }
+        if (scope === 'all') await db.exec("DELETE FROM run_deletions WHERE owner = $1 AND id <> $2 AND state <> 'running'", [owner, rec.deletion_id]);
+        // An UPDATE, never an insert: if the account was erased meanwhile, the record stays gone with it.
+        await db.exec("UPDATE run_deletions SET state = 'done', revoked = $2::jsonb, erased = $3::jsonb, retained = $4::jsonb, held = $5, complete = $6, completed_at = $7 WHERE id = $1",
+            [rec.deletion_id, JSON.stringify(out.revoked), JSON.stringify(out.erased), JSON.stringify(out.retained), out.held.length, out.complete, Date.parse(out.completed_at)]);
+        return out;
+    }
+
+    /** The person's deletions of the last 30 days, newest first: what each did and whether it finished. */
+    async function list(owner) {
+        const t = now();
+        const rows = await db.many(`SELECT id, scope, state, revoked, erased, retained, held, complete, started_at, completed_at FROM run_deletions
+            WHERE owner = $1 AND started_at >= $2 ORDER BY started_at DESC, id DESC LIMIT ${LIST_MAX}`, [owner, t - KEEP_MS]);
+        const iso = (ms) => ms == null ? null : new Date(Number(ms)).toISOString();
+        return rows.map((r) => ({
+            deletion_id: r.id, scope: r.scope,
+            state: r.state === 'running' && t - Number(r.started_at) > STALE_MS ? 'interrupted' : r.state,
+            revoked: r.revoked, erased: r.erased, retained: r.retained, held: Number(r.held), complete: r.complete === true,
+            started_at: iso(r.started_at), completed_at: iso(r.completed_at),
+        }));
+    }
+
+    async function erase(owner, rec) {
+        const { scope, target } = rec;
         const person = owner.slice(5);
         const each = async (ids, save) => { for (const id of ids) { const row = await sessions.get(id); if (row && row.owner === owner) await eraseSession(row, rec, save); } };
         if (scope === 'view' || scope === 'session') {
@@ -126,7 +170,7 @@ function createDeletion({ db, sessions, accountData = null, now = () => Date.now
         return { ...out, complete: rec.held.length === 0, completed_at: new Date(now()).toISOString() };
     }
 
-    return { run };
+    return { run, list };
 }
 
 module.exports = { createDeletion, parse, DeletionError, SCOPES };

@@ -150,6 +150,7 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
 | `POST /api/v1/sessions/:id/commands`    | `run.session.control` | `run.session-control-request@1` (screen, input, browser) → `run.session-control-result@1` |
 | `POST /api/v1/sessions/:id/end`         | `run.session.control` | → `run.session@1`, ended |
 | `POST /api/v1/deletions`                | `run.session.control` | `{ scope, … }` → a completion record; off unless `RUN_SCOPED_DELETION=1` |
+| `GET /api/v1/deletions`                 | `run.session.read`    | → `{ deletions }`, the person's last 30 days of them, newest first; off unless `RUN_SCOPED_DELETION=1` |
 
 - **Placement.** The request's own `machine`, or nowhere. Otherwise the hosts Bot lists for the person: online with
   room, in the trust classes the requirements allow (first-party, then community, by default; user-owned only when
@@ -167,6 +168,9 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   `agent` (its saved sign-ins and every session it ran) or `all` (only from their own sign-in). Run removes shares
   and stops desks before it erases, and answers what it revoked, erased and still `held` (a desk Bot is still
   cleaning up; send the same request again later).
+  Each deletion keeps a record in `run_deletions` from the moment it starts (`running`, then `done` or `failed`;
+  `interrupted` if Run restarted under it), with only its scope, counts and times: no session, task, agent or person
+  ids. A person who closed the page lists them; they are pruned after 30 days and erased with the account.
 
 ## Jobs
 
