@@ -107,6 +107,11 @@ with `POST /api/v1/compute/rentals/:id/bind`, JSON `{ "machine": "dev_…" }`, a
 an Origin matching Run. Automatic secure enrollment itself is not implemented here; do not bake reusable Link credentials into an image. Unbound rentals
 count as starting capacity and are deleted at their deadline; never regarded as usable desktops.
 
+Scale-up counts only demand a rental can serve and capacity the waiting person may use: a session
+with an origin list (it runs only on the person's own unshared desk) never asks for a rental, and a
+community machine's free slots count only for overdue work whose person chose community machines and
+whose requirements allow them, so an opted-out person's wait still asks for an official rental.
+
 Ordinary scale-down marks a host draining, excludes it from placement, waits for zero sessions,
 then requests deletion. At the runtime/budget limit, Run ends sessions before release. Unknown
 host observations never count as zero occupancy. Each rental's stop deadline survives restart.

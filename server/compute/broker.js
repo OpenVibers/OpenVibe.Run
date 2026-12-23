@@ -6,8 +6,9 @@ const bare=v=>String(v || '').replace(/^user:/,'');
 // The least memory a rented plan needs to be worth offering for each kind when the caller names none (12-05): a
 // browser under 2 GB thrashes, a desktop under 4 GB too, and a 128 MB box runs a function but not a coding agent.
 const PLAN_RAM_FLOOR_MB=Object.freeze({browser:2048,desktop:4096,code:512,linux:256,function:128,gpu:0});
-function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,adapters,nodeOffers=null,log=console}) {
+function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,adapters,nodeOffers=null,log=console,choices=null}) {
  const cfg=config.compute || {pools:{},inventory:{},providers:{},operators:[],dry_run:true};
+ const placementChoices=choices || require('../placement-choices').createPlacementChoices({db,now});
  const {createSandboxProviders,createPriceReader}=require('./sandbox-providers');
  const providers=adapters || {...createProviders({fetch:fetchImpl,config:cfg.providers,now}),...createSandboxProviders({config:cfg,fetchImpl,now,prices:createPriceReader({fetchImpl,now})})};
  let timer=null,running=null,finish=null,finishJobs=null;
@@ -36,6 +37,25 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
     free_ram_mb:Number(h.free_ram_mb ?? (v.ram_mb!=null?Math.max(0,v.ram_mb-1024-sessions*ramPerSession):0)),
     sessions,draining:rental?['draining','releasing','uncertain'].includes(rental.state):Boolean(v.draining),managed:Boolean(rental),
     state:rental?.state || 'running',idle_since:rental?.idle_since==null?undefined:Number(rental.idle_since)};
+  });
+ }
+ // The pool's machines as the autoscaler should count them for these waiting people. A community machine serves only a
+ // person who chose community machines and whose requirements allow them (placement-choices.js); its free slots count
+ // only up to the overdue work that may use them, so an opted-out person's wait still asks for an official rental.
+ async function eligibleCapacity(p,ms,waiting,at) {
+  const target=p.target_wait_ms ?? 30000;
+  const ram=Math.max(p.kind==='desktop'?2048:300,p.measured_peak_ram_mb || 0);
+  let room=0;
+  for(const s of waiting) {
+   if(at-Number(s.created_at)<target)continue;
+   const trust=obj(s.requirements)?.trust;
+   if((!Array.isArray(trust) || trust.includes('community')) && await placementChoices.allowsCommunity(s.owner))room++;
+  }
+  return ms.map(m=>{
+   if(m.tier!=='community' || m.health!=='up' || m.draining || m.state==='released')return m;
+   const slots=Math.max(0,Math.min(m.free_slots || 0,Math.floor((m.free_ram_mb || 0)/ram)));
+   const usable=Math.min(slots,room);room-=usable;
+   return {...m,free_slots:usable};
   });
  }
  async function decide(row,hosts) {
@@ -219,11 +239,14 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
      if(m.sessions>0 && r.idle_since!=null) await db.query('UPDATE run_compute_rentals SET idle_since=NULL WHERE id=$1',[r.id]);
     } else ms.push({id:r.id,state:'provisioning',health:'starting',sessions:null});
    }
-   const waiting=await db.many("SELECT created_at,compute_strategy,requirements FROM run_sessions WHERE compute_pool=$1 AND state='placing' AND machine_asked IS NULL AND (compute_strategy IS NULL OR compute_strategy <> 'own') ORDER BY created_at",[id]);
-   if(cfg.job_pool===id) waiting.push(...await db.many("SELECT created_at,job->'requirements' AS requirements FROM run_jobs WHERE state='queued' AND class=$1 AND job->>'node' IS NULL AND COALESCE(job->'requirements'->>'objective','') NOT IN ('private','first-party-only')",[p.kind]));
+   // Rental demand is only what a rental could serve. A session with an origin list runs only on the person's own
+   // unshared desk (sessions/service.js candidates()), never on a pool machine, so it never pays for one.
+   const waiting=await db.many("SELECT owner,created_at,compute_strategy,requirements FROM run_sessions WHERE compute_pool=$1 AND state='placing' AND machine_asked IS NULL AND task_origins IS NULL AND (compute_strategy IS NULL OR compute_strategy <> 'own') ORDER BY created_at",[id]);
+   if(cfg.job_pool===id) waiting.push(...await db.many("SELECT requester AS owner,created_at,job->'requirements' AS requirements FROM run_jobs WHERE state='queued' AND class=$1 AND job->>'node' IS NULL AND COALESCE(job->'requirements'->>'objective','') NOT IN ('private','first-party-only')",[p.kind]));
    waiting.sort((a,b)=>Number(a.created_at)-Number(b.created_at));
    const need=obj(waiting[0]?.requirements) || {};
-   const desired=scale(p,ms,waiting.map(s=>({created_at:Number(s.created_at)})),{now:now()});
+   const at=now();
+   const desired=scale(p,await eligibleCapacity(p,ms,waiting,at),waiting.map(s=>({created_at:Number(s.created_at)})),{now:at});
    for(const a of desired.actions) {
     const r=rows.find(r=>r.machine===a.id || r.id===a.id);
     if(a.action==='drain' && r && !cfg.dry_run) {await db.query("UPDATE run_compute_rentals SET state='draining' WHERE id=$1",[r.id]);await journal('drain.started',{reason:a.reason},r);}
