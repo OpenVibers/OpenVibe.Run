@@ -30,6 +30,8 @@ const B = 'usr_01JZ0000000000000000000BBB';
                 VALUES ($1, 'proj_1', $2, $3, 'browser', '{}', 1000, 'succeeded', 1, 1)`, [jobId, `user:${subject}`, `idem-${name}`]);
             await d.db.exec(`INSERT INTO placement_outcomes (person_id, option_key, step_kind, ok_w, n_w, updated_at)
                 VALUES ($1, $2, 'browser', 1, 1, now())`, [subject, `off_${name}`]);
+            await d.db.exec(`INSERT INTO run_contributor_choices (subject, enabled, terms, updated_at)
+                VALUES ($1, false, $2::jsonb, 1)`, [subject, JSON.stringify({ marker: name, machines: [] })]);
         }
         for (const [subject, sessId, snapId] of [[A, 'ses_ada', 'snap_ada'], [B, 'ses_bo', 'snap_bo']]) {
             await d.db.exec(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, width, height, ttl_s, idle_s, created_at)
@@ -40,6 +42,11 @@ const B = 'usr_01JZ0000000000000000000BBB';
         assert.ok(file, 'sessions.json is in the part');
         assert.strictEqual(file.content.length, 1);
         assert.strictEqual(file.content[0].id, 'ses_ada');
+        const contributor = part.files.find((f) => f.name === 'contributor-terms.json');
+        assert.ok(contributor, 'contributor-terms.json is in the part');
+        assert.strictEqual(contributor.content.length, 1);
+        const terms = typeof contributor.content[0].terms === 'string' ? JSON.parse(contributor.content[0].terms) : contributor.content[0].terms;
+        assert.strictEqual(terms.marker, 'ada', 'only their own contributor terms');
         const jobs = part.files.find((f) => f.name === 'jobs.json');
         assert.ok(jobs, 'jobs.json is in the part');
         assert.deepStrictEqual(jobs.content.map((j) => j.id), ['job_01JZ0000000000000000000ADA'], 'only their own job');
@@ -54,6 +61,7 @@ const B = 'usr_01JZ0000000000000000000BBB';
         assert.strictEqual(counts.erased.run_sessions, 1);
         assert.strictEqual(counts.erased.run_session_snapshots, 1, 'their snapshots are erased with the account');
         assert.strictEqual(Number(await d.db.value('SELECT count(*) FROM run_session_snapshots WHERE owner = $1', [`user:${B}`])), 1, "Bo's snapshots stay");
+        assert.strictEqual(counts.erased.run_contributor_choices, 1, 'contributor terms are erased with the account');
         const left = (await d.db.many('SELECT owner FROM run_sessions')).map((r) => r.owner);
         assert.deepStrictEqual(left, [`user:${B}`], 'only Bo\'s session is left');
         assert.strictEqual(await d.db.value('SELECT requester FROM run_jobs WHERE id = $1', ['job_01JZ0000000000000000000ADA']), 'user:deleted', 'the job stays, without its requester');
@@ -61,6 +69,8 @@ const B = 'usr_01JZ0000000000000000000BBB';
         assert.strictEqual(counts.retained.run_jobs_tombstoned, 1);
         assert.strictEqual(Number(await d.db.value('SELECT count(*) FROM placement_outcomes WHERE person_id = $1', [A])), 0, 'Ada\'s placement counts are erased');
         assert.strictEqual(Number(await d.db.value('SELECT count(*) FROM placement_outcomes WHERE person_id = $1', [B])), 1, 'Bo\'s stay');
+        assert.strictEqual(Number(await d.db.value('SELECT count(*) FROM run_contributor_choices WHERE subject = $1', [A])), 0, 'Ada\'s contributor terms are erased');
+        assert.strictEqual(Number(await d.db.value('SELECT count(*) FROM run_contributor_choices WHERE subject = $1', [B])), 1, 'Bo\'s contributor terms stay');
 
         // The route answers: an unsigned delivery is refused (401), not lost (404) and not accepted.
         const t = await boot({ db: d.db, env: { RUN_EVENTS_SECRET: 's'.repeat(40) }, appOpts: { accountData } });
