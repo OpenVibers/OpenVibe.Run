@@ -666,10 +666,14 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         try { hosts = await hostsFor(bare(row.owner), row.kind); } catch (e) { if (!e.retryable) log.warn(`[Run] session ${row.id}: desk hosts: ${e.code}`); return row; }
         hosts = hosts.filter((h) => isolated(row, h));
         if (broker) hosts = await broker.available(hosts);
-        let list = candidates(row, hosts, await placementChoices.allowsCommunity(bare(row.owner)));
+        const community = await placementChoices.allowsCommunity(bare(row.owner));
+        let list = candidates(row, hosts, community);
         let decision = null;
         if (row.compute_pool && broker) {
-            decision = await broker.decide(row, hosts);
+            // A pool keeps to the person's choice too: a community machine only for a person who chose them, and a
+            // session with an origin list only on the person's own unshared desk, the one that can hold the list.
+            decision = await broker.decide(row, row.task_origins !== null ? candidates(row, hosts)
+                : community ? hosts : hosts.filter((h) => h && h.trust !== 'community'));
             list = decision.selected ? hosts.filter(h => h.machine_id === decision.selected) : [];
         }
         if (!list.length) {

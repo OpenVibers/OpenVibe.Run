@@ -386,6 +386,7 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         choose,
         pinStatus,
         offers,
+        ownedOffers,
         workerCapability,
         status: () => {
             const cache = caches.get('node') || { at: 0, fetched: 0 };
