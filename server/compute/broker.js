@@ -3,11 +3,19 @@ const { randomUUID }=require('node:crypto');
 const {choose,scale,micros,charge,createProviders,STRATEGIES}=require('openvibe-sdk/compute');
 const obj=v=>typeof v==='string'?JSON.parse(v):v;
 const bare=v=>String(v || '').replace(/^user:/,'');
+const {personOf,workerCapability,EXTERNAL_PROVIDERS}=require('../dispatch/placement');
 // The least memory a rented plan needs to be worth offering for each kind when the caller names none (12-05): a
 // browser under 2 GB thrashes, a desktop under 4 GB too, and a 128 MB box runs a function but not a coding agent.
 const PLAN_RAM_FLOOR_MB=Object.freeze({browser:2048,desktop:4096,code:512,linux:256,function:128,gpu:0});
-function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,adapters,nodeOffers=null,log=console}) {
+// How long one autoscaler pass, all pools together, may spend reading waiting people's machines from Bot before it
+// stops asking.
+const VIEW_BUDGET_MS=30000;
+// The trust classes Bot gives a desk host (OpenVibe.Bot server/api/desk-leases.js usable()). A host of any other class,
+// or none, is not one placement may choose: it is never a pool candidate, whatever label a fallback would give it.
+const BOT_TRUSTS=new Set(['user-owned','first-party','community']);
+function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,adapters,nodeOffers=null,ownedOffers=null,log=console,choices=null}) {
  const cfg=config.compute || {pools:{},inventory:{},providers:{},operators:[],dry_run:true};
+ const placementChoices=choices || require('../placement-choices').createPlacementChoices({db,now});
  const {createSandboxProviders,createPriceReader}=require('./sandbox-providers');
  const providers=adapters || {...createProviders({fetch:fetchImpl,config:cfg.providers,now}),...createSandboxProviders({config:cfg,fetchImpl,now,prices:createPriceReader({fetchImpl,now})})};
  let timer=null,running=null,finish=null,finishJobs=null;
@@ -19,6 +27,11 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   const saved=await db.maybe('SELECT * FROM run_compute_pools WHERE id=$1',[id]);
   return {...p,strategy:saved?.strategy || p.strategy || 'automatic',last_machine:saved?.last_machine};
  }
+ // A host as the one who sees it is told about it (h is that person's view of it from Bot): tier, owner and price. A
+ // rental is labelled by its quote, whoever looks.
+ const seenAs=(h,rental,v,owner)=>{const rented=rental?obj(rental.quote):{};return {owner:h.trust==='user-owned'?bare(owner):null,
+  tier:rental?(rented.tier || 'partner'):h.trust==='user-owned'?'own':h.trust==='community'?'community':h.trust==='first-party'?(v.tier || 'dedicated'):'partner',
+  hourly:rental?Number(rental.hourly_micros)/1e6:(h.trust==='user-owned'?0:v.hourly ?? null)};};
  async function inventory(hosts,owner) {
   const rentals=await live();
   const counts=await db.many("SELECT machine, count(*)::int AS n FROM run_sessions WHERE state IN ('running','starting') AND machine IS NOT NULL GROUP BY machine");
@@ -29,20 +42,183 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    const v={...(rental?{pool:rental.pool,ram_mb:rented.ram_mb,region:rented.region,tier:rented.tier}:{}),...(cfg.inventory[h.machine_id] || {})};
    const ramPerSession=Math.max(cfg.pools[v.pool]?.kind==='desktop'?2048:300,Number(v.measured_peak_ram_mb) || 0,Number(cfg.pools[v.pool]?.measured_peak_ram_mb) || 0);
    const sessions=Math.max(counts.find(c=>c.machine===h.machine_id)?.n || 0,(h.max_browser_desks || 0)-(h.free || 0))+(jobs.find(j=>j.node_id===h.machine_id)?.n || 0);
-   return {...v,id:h.machine_id,owner:h.trust==='user-owned'?bare(owner):null,
-    tier:rental?(rented.tier || 'partner'):h.trust==='user-owned'?'own':h.trust==='community'?'community':h.trust==='first-party'?(v.tier || 'dedicated'):'partner',
-    hourly:rental?Number(rental.hourly_micros)/1e6:(h.trust==='user-owned'?0:v.hourly ?? null),currency:rental?.currency || v.currency || 'USD',
+   return {...v,id:h.machine_id,...seenAs(h,rental,v,owner),currency:rental?.currency || v.currency || 'USD',
     health:h.online?'up':'down',free_slots:Number(h.free) || 0,
     free_ram_mb:Number(h.free_ram_mb ?? (v.ram_mb!=null?Math.max(0,v.ram_mb-1024-sessions*ramPerSession):0)),
     sessions,draining:rental?['draining','releasing','uncertain'].includes(rental.state):Boolean(v.draining),managed:Boolean(rental),
     state:rental?.state || 'running',idle_since:rental?.idle_since==null?undefined:Number(rental.idle_since)};
   });
  }
+ const viewKey=s=>(s.kind==='desktop'?'desktop':'browser')+':'+bare(s.owner);
+ // When each person's view was last asked for, across passes (a counter, not a clock): the least recently asked go first.
+ const asked=new Map();
+ let askSeq=0;
+ // Read the views of every pool's overdue sessions for this pass, before any pool counts them. The reads run inside
+ // the tick that stops rentals at their deadline and cap, and each may wait out Bot's 35 s timeout: once Bot has failed
+ // to answer, or the pass (every pool together) has spent VIEW_BUDGET_MS waiting on it, nobody else is asked this pass.
+ // They are awaited one at a time, so the time they took adds up exactly. Who is asked first is whoever was asked least
+ // recently (never asked before all), whatever their pool: persistently slow people in one pool cannot use every
+ // pass's budget, so a wait skipped this pass is asked early in the next, and no pool's waits are starved.
+ async function readViews(plans,pass) {
+  const want=new Map();
+  for(const {p,waiting} of plans) for(const s of waiting) {
+   if(s.job || pass.at-Number(s.created_at)<(p.target_wait_ms ?? 30000))continue;
+   const k=viewKey(s); if(!want.has(k)) want.set(k,s);
+  }
+  for(const k of [...asked.keys()]) if(!want.has(k)) asked.delete(k);
+  const order=[...want.keys()].sort((a,b)=>(asked.get(a) || 0)-(asked.get(b) || 0));
+  for(const k of order) {
+   if(pass.botDown || pass.spent>=VIEW_BUDGET_MS) break;
+   const s=want.get(k),t0=now();
+   asked.set(k,++askSeq);
+   try {pass.views.set(k,{hosts:await desks.hosts(bare(s.owner),s.kind==='desktop'?'desktop':'browser',{strict:true})});}
+   catch(e) {pass.views.set(k,{error:e});if(!e || e.retryable!==false) pass.botDown=true;}
+   finally {pass.spent+=Math.max(0,now()-t0);}
+  }
+ }
+ // The pool's machines as the autoscaler should count them for these waiting people: a free slot counts only when an
+ // overdue session or job that may use it is matched to it, so a wait nobody's free slot can serve still asks for a
+ // rental, and a wait that can be served asks for none. A session is seen as placement sees it (sessions/service.js
+ // place()): through the waiting person's own view of the machines from Bot, where the compute owner's machine may be
+ // a community one and the person's own lent machine is theirs, never through the compute owner's labels. A queued
+ // job is placed from node offers, not desk hosts: there a community machine serves only a person who chose them.
+ // A view or a choice that cannot be read leaves that wait out of this pass's demand: an error never rents, whatever the
+ // pool's wait target. The wait a rental is bought for (lead) is the oldest one neither served by a free slot nor unread:
+ // its requirements and strategy choose the quote, so a rental is never bought to the needs of a wait already served.
+ // A slot serves a wait only when placement could choose it for that wait (choose(), as decide() and the job placer
+ // ask it): its region, price ceiling, strategy and owner, not just its trust; a free desk outside a wait's region
+ // never stands in for the rental that wait needs.
+ // pass is shared by every pool in one tick: its moment, the views readViews() made, and the choices already read.
+ async function eligibleCapacity(p,ms,waiting,at,pass) {
+  const target=p.target_wait_ms ?? 30000;
+  const ram=Math.max(p.kind==='desktop'?2048:300,p.measured_peak_ram_mb || 0);
+  const ready=ms.filter(m=>m.health==='up' && !m.draining && m.state!=='released');
+  const cap=new Map(ready.map(m=>[m.id,Math.max(0,Math.min(m.free_slots || 0,Math.floor((m.free_ram_mb || 0)/ram)))]));
+  const {views,opted}=pass;
+  // Only views readViews() made this pass: a wait whose person was not asked, or whose read failed, is unread.
+  const view=(s)=>{
+   const v=views.get(viewKey(s));
+   if(!v) throw Object.assign(new Error('not asked this pass'),{code:'run.compute.view_skipped'});
+   if(v.error) throw v.error;
+   return v.hosts;
+  };
+  // The machines among these placement could choose for this wait: everything choose() would reject it for, but a
+  // free slot the matching below counts itself.
+  const usable=(s,machines)=>{
+   const req=obj(s.requirements) || {};
+   const region=req.region==='nearest'?undefined:req.region;
+   const request=s.job
+    ?{strategy:{cheapest:'cheapest','lowest-latency':'fastest',private:'private','first-party-only':'private'}[req.objective] || p.strategy,
+     owner:bare(s.owner),kind:p.kind,ram_mb:req.resources?.memory_mb,region,public_egress:p.public_egress!==false}
+    :{strategy:s.compute_strategy || p.strategy,owner:bare(s.owner),kind:s.kind,region,
+     max_hourly:req.max_cost_usd==null?undefined:req.max_cost_usd/Math.max(1,Number(s.ttl_s) || 3600)*3600,public_egress:p.public_egress!==false,ram_mb:p.measured_peak_ram_mb};
+   const no=new Set(choose(request,machines,p,{now:at}).rejected.map(r=>r.id));
+   return machines.filter(m=>!no.has(m.id)).map(m=>m.id);
+  };
+  // How a rental would look to this waiting person, once it serves. Bot pairs a rental for the compute owner and marks
+  // it official from its first minute (OpenVibe.Bot server/domain/index.js, rental pairing; #710), and Bot's desk hosts
+  // give a lent machine its trust from that mark alone (server/api/desk-leases.js usable()): so a rental is the compute
+  // owner's own machine to them and first-party to anyone else, whatever trust the compute owner's other machines, or a
+  // rental bound under a former owner, show in that person's view. Bot turns on only browser sharing when it pairs a
+  // rental (shared_desks, never shared_desktops), and lends another person a whole desktop only where its owner lends
+  // desktops: a rental runs a desktop for the compute owner alone, so to anyone else's desktop wait it is no machine (null).
+  const rentalTrust=(s)=>bare(s.owner)===bare(cfg.owner)?'user-owned':s.kind==='desktop'?null:'first-party';
+  // A person's choice, read once per count. The recount right before a purchase (pass.fresh) reads it afresh, past
+  // placement's cache too: a person who chose community machines meanwhile may now be served by a free community slot.
+  const chose=(owner)=>{const k=bare(owner);if(!opted.has(k))opted.set(k,placementChoices.get(k,{strict:true,fresh:pass.fresh===true}).then(c=>Boolean(c && c.community)));return opted.get(k);};
+  // The people's own machines as the job placer reads them (dispatch/placement.js ownedOffers(), Network's internal list,
+  // owner included), read once per count. A read that fails throws: that job's wait is unread, never "none of theirs".
+  // Without the job placer there are none, as the placer finds none without Run's registry secret.
+  let owned=null;
+  const ownOffers=()=>owned || (owned=Promise.resolve(typeof ownedOffers==='function'?ownedOffers():[]).then(l=>{
+   if(!Array.isArray(l)) throw Object.assign(new Error('the people\'s own machines could not be read'),{code:'run.compute.owned_unreadable'});
+   return l;}));
+  // Each machine as the job placer reads it from its node offer from Network (dispatch/placement.js choose() places a job
+  // by the offer's region and its free memory, capacity.memory.available_mb, never by Bot's desk count or the operator's
+  // inventory note, which it reads only for a free_ram_mb the offer leaves out), read once per count for every job. A
+  // read that fails throws: that job's wait is unread, never "outside the region" nor "too little memory".
+  let listing=null;
+  const offerFacts=(o)=>({region:o.region,free_ram_mb:o.capacity?.memory?.available_mb ?? cfg.inventory[o.node_id]?.free_ram_mb ?? 0});
+  // One machine can publish several offers (a Link's browser in one, its other worker classes in another). The job placer
+  // takes only the offers that run the job's class as candidates, each with its own memory (dispatch/placement.js
+  // choose()), so the offer that speaks for a machine here is one that runs the pool's class, up before down, the most
+  // free memory first; never whichever offer came last. Without one that runs it, the first still stands, as pinStatus().
+  const runsClass=workerCapability(p.kind);
+  const offerOf=(list)=>{
+   const runs=list.filter(o=>(o.capabilities || []).includes(runsClass));
+   const up=runs.filter(o=>o.health && o.health.status==='up');
+   const from=up.length?up:runs;
+   return from.length?from.reduce((a,b)=>offerFacts(b).free_ram_mb>offerFacts(a).free_ram_mb?b:a):list[0];
+  };
+  const byNode=(l)=>{const m=new Map();for(const o of l) {if(!m.has(o.node_id)) m.set(o.node_id,[]);m.get(o.node_id).push(o);}
+   return new Map([...m].map(([id,list])=>[id,offerOf(list)]));};
+  const nodeListing=()=>listing || (listing=Promise.resolve(typeof nodeOffers==='function'?nodeOffers():[]).then(l=>{
+   if(!Array.isArray(l)) throw Object.assign(new Error('the node offers could not be read'),{code:'run.compute.offers_unreadable'});
+   return new Map([...byNode(l.filter(o=>o && o.kind==='node' && typeof o.node_id==='string' && o.node_id))].map(([id,o])=>[id,offerFacts(o)]));}));
+  const items=[],unknown=new Set(),unrentable=new Set();
+  for(const s of waiting) {
+   if(at-Number(s.created_at)<target)continue;
+   const trust=obj(s.requirements)?.trust;
+   const named=Array.isArray(trust)?trust:null;
+   try {
+    if(s.job) {
+     const community=(!named || named.includes('community')) && await chose(s.owner);
+     // The requester's own lent worker, community to the compute owner: the job placer adds it for that person's job
+     // when the job names user-owned, whatever they chose, so its free slot serves the job and needs no rental. Its region
+     // and free memory are the offer's, as the job placer reads them (dispatch/placement.js choose()), never the
+     // operator's inventory note; so are any other worker's that Network lists.
+     const person=personOf(s.owner);
+     const want=workerCapability(p.kind);
+     const own=named && named.includes('user-owned') && person
+      ?byNode((await ownOffers()).filter(o=>o && o.trust==='user-owned' && o.kind==='node' && o.owner===person && typeof o.node_id==='string'
+        && !EXTERNAL_PROVIDERS.has(o.provider) && (o.capabilities || []).includes(want)))
+      :new Map();
+     const listed=await nodeListing();
+     items.push({s,ids:usable(s,ready.filter(m=>(own.has(m.id) && !m.managed) || m.tier!=='community' || community)
+      .map(m=>own.has(m.id) && !m.managed?{...m,tier:'own',owner:person,hourly:0,...offerFacts(own.get(m.id))}
+       :listed.has(m.id)?{...m,...listed.get(m.id)}:m))});
+     continue;
+    }
+    const hosts=view(s);
+    const community=await chose(s.owner);
+    // A wait a rental cannot serve, as placement will judge the rental for this person (its requirements leave the
+    // rental's trust out), never pays for one. A rental is never community, so a person's choice does not keep it away.
+    const rented=rentalTrust(s);
+    if(!rented || (named && !named.includes(rented))) unrentable.add(s);
+    const mine=new Map((Array.isArray(hosts)?hosts:[]).filter(h=>h && h.online && (h.trust==='user-owned' || h.shared===true)
+     && (!named || named.includes(h.trust)) && (h.trust!=='community' || community)).map(h=>[h.machine_id,h]));
+    // Labelled as this person sees them, as decide() labels them for this person's placement.
+    items.push({s,ids:usable(s,ready.filter(m=>mine.has(m.id)).map(m=>m.managed?m:{...m,...seenAs(mine.get(m.id),null,cfg.inventory[m.id] || {},s.owner)}))});
+   } catch(e) {unknown.add(s);}
+  }
+  if(unknown.size) log.warn(`[Run] compute pool ${String(p.id || '').slice(0,40)}: ${unknown.size} waiting ${unknown.size===1?'person\'s machines or choice':'people\'s machines or choices'} could not be read; not counted this pass`);
+  // Most overdue work served by the free slots (each slot one session): an augmenting path per item, so an item that
+  // could use either machine gives way to one that can use only one of them.
+  const held=new Map();
+  const fit=(i,seen)=>{
+   for(const id of items[i].ids) {
+    if(seen.has(id))continue; seen.add(id);
+    const on=held.get(id) || []; held.set(id,on);
+    if(on.length<cap.get(id)) {on.push(i);return true;}
+    for(const j of on) if(fit(j,seen)) {on.splice(on.indexOf(j),1,i);return true;}
+   }
+   return false;
+  };
+  items.forEach((_,i)=>fit(i,new Set()));
+  const served=new Set([...held.values()].flat().map(i=>items[i].s));
+  // An unread wait is never overdue to scale(), at any target (0 included): it keeps the pool from draining, never rents.
+  // A wait no free slot serves and no rental could serve is no demand at all: it neither rents nor keeps an idle rental
+  // it cannot use from draining.
+  const dropped=s=>unrentable.has(s) && !served.has(s);
+  return {machines:ms.map(m=>cap.has(m.id)?{...m,free_slots:(held.get(m.id) || []).length}:m),
+   waiting:waiting.filter(s=>!dropped(s)).map(s=>({created_at:unknown.has(s)?Infinity:Number(s.created_at)})),
+   lead:waiting.find(s=>!served.has(s) && !unknown.has(s) && !unrentable.has(s)) || null};
+ }
  async function decide(row,hosts) {
   const pool=await poolConfig(row.compute_pool);
   const rentalMachines=await inventory(hosts,row.owner);
   const allowed=row.requirements?.trust;
-  const filtered=hosts.filter(h=>!allowed || allowed.includes(h.trust)).map(h=>h.machine_id);
+  const filtered=hosts.filter(h=>h && BOT_TRUSTS.has(h.trust) && (!allowed || allowed.includes(h.trust))).map(h=>h.machine_id);
   const candidates=rentalMachines.filter(m=>filtered.includes(m.id) && (!m.pool || m.pool===row.compute_pool));
   const d=choose({strategy:row.compute_strategy || pool.strategy,owner:bare(row.owner),kind:row.kind,machine:row.machine_asked || undefined,
    region:row.requirements?.region==='nearest'?undefined:row.requirements?.region,max_hourly:row.requirements?.max_cost_usd == null ? undefined : row.requirements.max_cost_usd / Math.max(1,row.ttl_s || 3600) * 3600,public_egress:pool.public_egress!==false,ram_mb:pool.measured_peak_ram_mb},candidates,pool,{now:now(),current:null});
@@ -172,6 +348,14 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    await journal('release.confirmed',{spent_micros:spent.toString(),over_reservation:spent>BigInt(r.reserved_micros)},r);
   } catch {await db.query("UPDATE run_compute_rentals SET last_error='release unconfirmed; billing reservation retained' WHERE id=$1",[r.id]);}
  }
+ // A pool's rental demand now: its sessions waiting for a machine and, for the job pool, its queued jobs. Rental demand
+ // is only what a rental could serve. A session with an origin list runs only on the person's own unshared desk
+ // (sessions/service.js candidates()), never on a pool machine, so it never pays for one.
+ async function waitingIn(id,p) {
+  const waiting=(await db.many("SELECT id,owner,kind,created_at,ttl_s,compute_strategy,requirements FROM run_sessions WHERE compute_pool=$1 AND state='placing' AND machine_asked IS NULL AND task_origins IS NULL AND (compute_strategy IS NULL OR compute_strategy <> 'own') ORDER BY created_at",[id])).map(s=>({...s,job:false}));
+  if(cfg.job_pool===id) waiting.push(...await db.many("SELECT id,requester AS owner,true AS job,created_at,job->'requirements' AS requirements FROM run_jobs WHERE state='queued' AND class=$1 AND job->>'node' IS NULL AND COALESCE(job->'requirements'->>'objective','') NOT IN ('private','first-party-only')",[p.kind]));
+  return waiting.sort((a,b)=>Number(a.created_at)-Number(b.created_at));
+ }
  async function tickOnce() {
   const rentals=await live();
   for(const r of rentals) {
@@ -196,7 +380,8 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    }
   }
   if(!cfg.enabled || !cfg.owner || !desks.enabled) return;
-  let hosts; try {hosts=await desks.hosts(cfg.owner);} catch {return;}
+  // strict: a reply that is not Bot's host list is a failed read, never "the pool has no free machine".
+  let hosts; try {hosts=await desks.hosts(cfg.owner,'browser',{strict:true});} catch {return;}
   // Bot returns a name only for this authenticated owner's own machines. A community seller cannot
   // claim a paid rental by copying its label. The prepared image must enroll a fresh Link identity.
   for(const r of await live()) {
@@ -207,23 +392,46 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    if(updated)await journal('machine.bound',{machine:matches[0].machine_id,source:'authenticated owner host label'},r);
   }
 
+  // One moment for the whole pass: who is overdue is decided once, so a wait that turns overdue while Bot is read is
+  // neither counted unread nor counted as demand no free slot was matched against.
+  const pass={at:now(),spent:0,botDown:false,views:new Map(),opted:new Map()};
+  // This list only says whose machines to read: each pool's demand is read again after the reads (and after the pools
+  // before it rented), so a wait ended, cancelled or placed meanwhile is no longer demand.
+  const plans=[];
   for(const id of Object.keys(cfg.pools)) {
    const p=await poolConfig(id);
-   const all=await inventory(hosts,cfg.owner);
-   const rows=(await live()).filter(r=>r.pool===id);
-   const ms=all.filter(m=>m.pool===id || rows.some(r=>r.machine===m.id));
+   plans.push({id,p,waiting:await waitingIn(id,p)});
+  }
+  await readViews(plans,pass);
+  for(const {id,p} of plans) {
+   const at=pass.at;
+   // The pool's machines, its demand now and what scale() makes of them. Counted here and again right before any
+   // purchase: the quotes take time, and a wait that ends meanwhile can free a slot for the wait a rental was for.
+   // fresh (the recount before a purchase): every waiting person's choice is read again, never the pass's earlier answer.
+   const count=async(fresh=false)=>{
+    const all=await inventory(hosts,cfg.owner);
+    const rows=(await live()).filter(r=>r.pool===id);
+    const ms=all.filter(m=>m.pool===id || rows.some(r=>r.machine===m.id));
+    for(const r of rows) if(!ms.some(m=>m.id===r.machine)) ms.push({id:r.id,state:'provisioning',health:'starting',sessions:null});
+    const counted=await eligibleCapacity({...p,id},ms,await waitingIn(id,p),at,fresh?{...pass,opted:new Map(),fresh:true}:pass);
+    return {rows,ms,counted,desired:scale(p,counted.machines,counted.waiting,{now:at})};
+   };
+   const {rows,ms,counted,desired}=await count();
    for(const r of rows) {
     const m=ms.find(m=>m.id===r.machine);
     if(m) {
      if(m.sessions===0 && r.idle_since==null) await db.query('UPDATE run_compute_rentals SET idle_since=$2 WHERE id=$1',[r.id,now()]);
      if(m.sessions>0 && r.idle_since!=null) await db.query('UPDATE run_compute_rentals SET idle_since=NULL WHERE id=$1',[r.id]);
-    } else ms.push({id:r.id,state:'provisioning',health:'starting',sessions:null});
+    }
    }
-   const waiting=await db.many("SELECT created_at,compute_strategy,requirements FROM run_sessions WHERE compute_pool=$1 AND state='placing' AND machine_asked IS NULL AND (compute_strategy IS NULL OR compute_strategy <> 'own') ORDER BY created_at",[id]);
-   if(cfg.job_pool===id) waiting.push(...await db.many("SELECT created_at,job->'requirements' AS requirements FROM run_jobs WHERE state='queued' AND class=$1 AND job->>'node' IS NULL AND COALESCE(job->'requirements'->>'objective','') NOT IN ('private','first-party-only')",[p.kind]));
-   waiting.sort((a,b)=>Number(a.created_at)-Number(b.created_at));
-   const need=obj(waiting[0]?.requirements) || {};
-   const desired=scale(p,ms,waiting.map(s=>({created_at:Number(s.created_at)})),{now:now()});
+   // A rental is bought to the needs of the wait it is for, not of an older one a free slot already serves.
+   const lead=counted.lead;
+   const need=obj(lead?.requirements) || {};
+   const stillShort=async(w)=>{
+    const again=await count(true);
+    const l=again.counted.lead;
+    return Boolean(l && l.job===w.job && l.id===w.id) && again.desired.actions.some(x=>x.action==='provision' && x.reason!=='minimum warm pool');
+   };
    for(const a of desired.actions) {
     const r=rows.find(r=>r.machine===a.id || r.id===a.id);
     if(a.action==='drain' && r && !cfg.dry_run) {await db.query("UPDATE run_compute_rentals SET state='draining' WHERE id=$1",[r.id]);await journal('drain.started',{reason:a.reason},r);}
@@ -264,9 +472,13 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
       return [{...q,hourly:ranked,id:q.provider+':'+q.id,health:'up',free_ram_mb:q.ram_mb-1024,free_slots:p.slots_per_machine || 1}];
      });
      while(true) {
-      const d=choose({kind:p.kind,strategy:waiting[0]?.compute_strategy || ({private:'private','first-party-only':'private','lowest-latency':'fastest',cheapest:'cheapest'}[need.objective]) || p.strategy,region:p.region,gpu_mb:p.gpu_mb},candidates,p,{now:now()});
+      const d=choose({kind:p.kind,strategy:lead?.compute_strategy || ({private:'private','first-party-only':'private','lowest-latency':'fastest',cheapest:'cheapest'}[need.objective]) || p.strategy,region:p.region,gpu_mb:p.gpu_mb},candidates,p,{now:now()});
       const q=qs.find(q=>q.provider+':'+q.id===d.selected);
       if(!q){await journal('scale.decision',{reason:a.reason,decision:d,result:{reason:'no eligible rental quote'}},{pool:id});break;}
+      // The quotes took time: a rental for a wait is bought only while the pool is still short for that very wait,
+      // counted again right here. The wait still waiting is not enough: an older wait that ended meanwhile leaves its
+      // free slot to this one (a minimum warm pool is the operator's standing choice, bought for nobody's wait).
+      if(a.reason!=='minimum warm pool' && !(lead && await stillShort(lead))){await journal('scale.decision',{reason:a.reason,decision:d,result:{reason:'the shortfall ended before the purchase'}},{pool:id});break;}
       const result=await provision(id,q);
       await journal('scale.decision',{reason:a.reason,decision:d,result},{pool:id});
       if(result.rental || result.dry_run || /unknown/.test(result.reason || ''))break;
