@@ -212,6 +212,83 @@ function fakeDesks() {
             assert.equal(again.complete, true);
             assert.equal(Number((await t.db.one('SELECT count(*)::int AS n FROM run_sessions WHERE owner = $1', ['user:' + subject])).n), 0);
         });
+
+        await check('workspace: Bot answers 503 to the desk end: the desk with the sign-ins is held, not reported complete', async () => {
+            const ACT2 = 'act_01JZ0000000000000000000002';
+            const s = await open({}, '?template=kept-browser&actor=' + ACT2, actor);
+            const desk = (await request('GET', '/sessions/' + s.id)).placement.desk;
+            desks.failEnd = 1;
+            const rec = await remove({ scope: 'workspace', actor_id: ACT2 });
+            assert.ok(desks.desktops.has(desk), 'Bot did not end the desk');
+            assert.deepEqual([rec.complete, rec.held], [false, [{ session_id: s.id, reason: 'desk_cleanup' }]]);
+            const again = await remove({ scope: 'workspace', actor_id: ACT2 });
+            assert.deepEqual([again.complete, again.held], [false, [{ session_id: s.id, reason: 'desk_cleanup' }]], 'a repeat still holds it while the cleanup is due');
+            await t.db.exec('UPDATE run_sessions SET desk_cleanup_after = 0 WHERE id = $1', [s.id]);
+            await t.app.locals.sessions.tick();
+            assert.ok(!desks.desktops.has(desk), 'the sweep ended the desk');
+            await t.db.exec('UPDATE run_sessions SET desk_cleanup_after = NULL WHERE id = $1', [s.id]);
+            assert.equal((await remove({ scope: 'workspace', actor_id: ACT2 })).complete, true);
+            await remove({ scope: 'agent', actor_id: ACT2 });
+        });
+
+        await check('all: a session opened while the deletion waits on Bot is stopped too, not erased with its desk running', async () => {
+            const first = await open();
+            let release; desks.gate = new Promise((r) => { release = r; });
+            const entered = new Promise((r) => { desks.entered = r; });
+            const pending = t.call('POST', '/api/v1/deletions', { ...owner, body: { scope: 'all' } });
+            await entered;  // the deletion is stopping the first desk, and Bot has not answered yet
+            desks.entered = null;
+            const late = await open();
+            const lateDesk = (await request('GET', '/sessions/' + late.id)).placement.desk;
+            desks.gate = null; release();
+            const r = await pending;
+            assert.equal(r.status, 200, r.text);
+            assert.ok(!desks.desktops.has(lateDesk), 'the desk opened meanwhile was stopped');
+            assert.equal(r.json.complete, true);
+            for (const s of [first, late]) assert.equal(await count('run_sessions', s.id), 0);
+        });
+
+        for (const scope of ['all', 'agent']) await check(`${scope}: a guest loses the controls before the desk is stopped`, async () => {
+            const ACT3 = 'act_01JZ0000000000000000000003';
+            const s = scope === 'agent' ? await open({}, '?template=kept-browser&actor=' + ACT3, actor) : await open();
+            await share(s);
+            let release; desks.gate = new Promise((r) => { release = r; });
+            // Read the share as the stop starts, from the stop's own context (PGlite is one connection, and the agent's
+            // stop runs inside its profile lock's transaction).
+            let shares;
+            const entered = new Promise((r) => { desks.entered = () => { shares = t.db.one('SELECT count(*)::int AS n FROM run_session_control_guests WHERE session_id = $1', [s.id]); r(); }; });
+            const pending = t.call('POST', '/api/v1/deletions', { ...owner, body: scope === 'agent' ? { scope, actor_id: ACT3 } : { scope } });
+            await entered;  // Bot is slow to end the desk
+            desks.entered = null;
+            assert.equal(Number((await shares).n), 0, 'the share still stood while the desk was being stopped');
+            // With no transaction held (all), the guest's own command can be tried while the desk stops.
+            const sent = scope === 'all' ? await t.call('POST', '/api/v1/sessions/' + s.id + '/commands', { ...guest, body: { id: 'guest-late', kind: 'browser', value: { action: 'read' } } }) : null;
+            desks.gate = null; release();
+            const r = await pending;
+            assert.equal(r.status, 200, r.text);
+            if (sent) assert.equal(sent.status, 404, 'the guest could still drive the desk while it was being deleted: ' + sent.text);
+            assert.equal(r.json.revoked.shares, 1);
+        });
+
+        await check('view: a guest command already past the route check is refused once the share is gone', async () => {
+            const s = await open();
+            await share(s);
+            const row = await t.app.locals.sessions.get(s.id);   // the guest's command read the session before the deletion
+            const exec = t.db.exec;
+            let late = null;
+            t.db.exec = async function (sql, params) {
+                const n = await exec.call(this, sql, params);
+                if (/^DELETE FROM run_session_control_guests WHERE session_id = \$1 AND subject/.test(sql) && !late) {
+                    late = t.app.locals.sessions.act(row, { id: 'guest-inflight', kind: 'browser', value: { action: 'read' } }, { kind: 'person', subject: guestId })
+                        .then((v) => ({ ok: v }), (e) => ({ code: e.code }));
+                    await late;
+                }
+                return n;
+            };
+            try { await remove({ scope: 'view', session_id: s.id, subject: guestId }); } finally { t.db.exec = exec; }
+            assert.deepEqual(await late, { code: 'run.session.control_held' }, 'the command was sent after the share was revoked');
+            await request('POST', '/sessions/' + s.id + '/end');
+        });
     } finally { await t.close(); }
     done();
 })();

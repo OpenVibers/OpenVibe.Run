@@ -315,6 +315,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     }
     async function verifyController(t, fresh, expected, caller) {
         if (await t.maybe(fillActiveSql, [fresh.id])) throw fillActive();
+        // A person other than the owner drives the desk only while their share lasts: a command that passed the route's
+        // guest check before the share was deleted (scoped deletion) is not sent.
+        if (caller.kind === 'person' && caller.subject !== bare(fresh.owner)
+            && !await t.maybe('SELECT 1 FROM run_session_control_guests WHERE session_id = $1 AND subject = $2', [fresh.id, caller.subject])) throw noControl();
         const lease = leaseOf(fresh);
         if (!sameEpoch(lease, expected) || !sameHolder(lease.holder, caller) || expired(lease)) throw noControl();
     }

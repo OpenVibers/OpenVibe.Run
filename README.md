@@ -166,7 +166,7 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   scope: `view` (one person's share of one session), `session`, `task`, `workspace` (one agent's saved sign-ins),
   `agent` (its saved sign-ins and every session it ran) or `all` (only from their own sign-in). Run removes shares
   and stops desks before it erases, and answers what it revoked, erased and still `held` (a desk Bot is still
-  cleaning up; send the same request again later).
+  cleaning up, or for `all` a session opened while it ran; send the same request again later).
 
 ## Jobs
 
