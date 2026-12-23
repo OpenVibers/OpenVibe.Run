@@ -12,13 +12,14 @@ const REPO = 'https://github.com/OpenVibers/OpenVibe.Run';
 const NODE_REPO = 'https://github.com/OpenVibers/OpenVibe.Link';
 
 // The public pages, in the order the sitemap lists them.
-const PAGES = ['/', '/updates', '/terms', '/privacy', '/dmca'];
+const PAGES = ['/', '/workflows', '/updates', '/terms', '/privacy', '/dmca'];
 
 function sections(base) {
     return {
         main: [
             { title: 'Pages', links: [
                 { title: 'OpenVibe.Run', url: `${base}/`, note: 'what a job is, how it runs, and the API in brief' },
+                { title: 'Workflows', url: `${base}/workflows`, note: 'the agent workflows Run lists, whether each runs here now and what it needs, how it is billed, the call that starts it and its play document' },
             ] },
             { title: 'For AI agents', links: [
                 { title: 'Run API reference', url: descriptor.docs, html: true },
