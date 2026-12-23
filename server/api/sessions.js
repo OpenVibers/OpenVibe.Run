@@ -12,6 +12,8 @@
  *   GET  /api/v1/sessions/:id/still          run.session.read     the newest frame (JPEG, at most 640 px, at most 1/s);
  *                                                                 the curtain picture while "Curtain now" is up
  *   POST /api/v1/sessions/:id/curtain        run.session.control  { up } → run.session@1
+ *   POST /api/v1/sessions/:id/control/grant  run.session.control  { holder } → { lease }; with RUN_SESSION_GRANT_OWNER_ONLY=1
+ *                                                                 the person's own sign-in only (a svc: caller is 403)
  *
  * The still is the one exception to this API's "401 for a signed-out caller": anyone who is not the session's person,
  * or a first-party service holding run.session.read and naming them, gets the same 404 as a session that does not
@@ -27,7 +29,7 @@ const { capabilities, http, ids } = require('openvibe-contracts');
 const USER_SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SESSION_RE = /^ses_[0-9A-HJKMNP-TV-Z]{26}$/;
 
-function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
+function sessionsRouter({ sessions, verifyFillToken = async () => null, grantOwnerOnly = false }) {
     const r = express.Router();
     const problem = (res, req, status, code, detail) => http.sendProblem(res, status, code, { detail, ctx: req.ov });
 
@@ -161,6 +163,9 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
     r.post('/sessions/:id/control/grant', wrap(async (req, res) => {
         const row = await mine(req, res, 'run.session.control');
         if (!row) return;
+        // RUN_SESSION_GRANT_OWNER_ONLY: handing over the desk is the person's own act. A service naming them (svc:…,
+        // X-OV-Subject) is refused before the lease is read, so it can never grant itself what the person took back.
+        if (grantOwnerOnly && req.principal.kind !== 'user') return problem(res, req, 403, 'run.session.owner_only', 'Only the desk’s owner, signed in, can hand over its control.');
         const target = req.body && req.body.holder;
         res.json({ lease: await sessions.grantControl(row, target) });
     }));

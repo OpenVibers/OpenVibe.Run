@@ -157,6 +157,10 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
 - **Its life.** `ttl_s` (default 3600) bounds it. `idle_s` (default 900) without a command ends it. Every
   `RUN_SESSION_LEASE_CHECK_MS` (30 s) Run asks Bot whether the desk is still leased: a host that dropped it ends the
   session `host_lost`. A person holds `RUN_SESSIONS_PER_PERSON` (3) at once.
+- **Who hands over the desk.** `POST /sessions/:id/control/grant` gives control to the person, a guest, an AI or
+  nobody. With `RUN_SESSION_GRANT_OWNER_ONLY=1` only the person's own sign-in may call it: a first-party service acting
+  for them gets 403 `run.session.owner_only`, so an AI cannot grant itself a desk its person took back. Off by default
+  while Actor still grants through its service token when it opens a desk and when the person presses give back.
 - **Metering.** One `platform.usage-sample@1` per minute of desk time (`run:<session>:<minute>`, operation
   `browser.desk`, the last one the remainder) in `run_usage_outbox`, posted to Billing by the usage relay.
   Usage stops at the TTL or idle deadline even if cleanup runs late; the end timestamp records when Run finished ending the session.
