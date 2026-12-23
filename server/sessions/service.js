@@ -49,6 +49,20 @@ const SOURCE = 'openvibe-run.session';
 const STILL_MIN_MS = 1000;
 const STILL_WIDTH = 640;
 
+/**
+ * What the desk said about its picture (plan item 170, Link's `frame`): `seq` counts the different pictures this run of
+ * the desk has shown, `changed` says whether this one differs from the last, `blank` whether it is one flat colour.
+ * Only well-formed fields pass; anything else is dropped, and a desk that sends no `frame` gets none (null).
+ */
+function frameOf(f) {
+    if (!f || typeof f !== 'object' || Array.isArray(f)) return null;
+    if (!Number.isSafeInteger(f.seq) || f.seq < 0) return null;
+    const out = { seq: f.seq };
+    if (typeof f.changed === 'boolean') out.changed = f.changed;
+    if (typeof f.blank === 'boolean') out.blank = f.blank;
+    return out;
+}
+
 class SessionError extends Error {
     constructor(status, code, detail) { super(detail || code); this.status = status; this.code = code; this.detail = detail; }
 }
@@ -68,7 +82,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     let sweep = null;  // the cutoff and last key only; never retain a session row across ticks
     let again = null;
     const hostCache = new Map();   // subject → { at, hosts }
-    const stills = new Map();      // session id → { at, bytes, type, width, height } (one second)
+    const stills = new Map();      // session id → { at, bytes, type, width, height, frame } (one second)
     const pending = new Map();     // session id → Promise of the frame being captured
     const stillWarned = new Set(); // "session code" already logged: why a desk sent no picture, once each
     const fills = new Map();       // session id → active blind fill id; credential data is never held here
@@ -517,14 +531,15 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
      *
      * Curtain now: while the session's curtain is up the answer is the curtain picture, never a call to the desk.
      * A session that is not running has no frame (404): the caller never learns whether a machine is there.
-     * → { bytes, type, width, height, curtain } or throws SessionError.
+     * The desk's `frame` (seq, changed, blank) comes back as it said it, checked by frameOf; the curtain has none.
+     * → { bytes, type, width, height, curtain, frame } or throws SessionError.
      */
     async function still(row) {
         if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
         const protectedFill = fills.has(row.id) || await db.maybe("SELECT id FROM run_session_fill_requests WHERE session_id = $1 AND (state IN ('pending','running') OR (state IN ('ok','failed','expired') AND resumed_at IS NULL)) LIMIT 1", [row.id]);
         if (protectedFill) throw new SessionError(423, 'run.fill.in_progress', 'capture withheld while a sign-in fill is active');
         if (row.state !== 'running' || !row.machine || !row.desk) throw new SessionError(404, 'run.session.no_still', 'this session has no picture');
-        if (row.curtain) return { bytes: curtain.BYTES, type: curtain.TYPE, width: curtain.WIDTH, height: curtain.HEIGHT, curtain: true };
+        if (row.curtain) return { bytes: curtain.BYTES, type: curtain.TYPE, width: curtain.WIDTH, height: curtain.HEIGHT, curtain: true, frame: null };
         const fresh = stills.get(row.id);
         if (fresh && now() - fresh.at < STILL_MIN_MS) return fresh;
         if (pending.has(row.id)) return pending.get(row.id);
@@ -550,7 +565,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             }
             const bytes = Buffer.from(String(d.content_b64), 'base64');
             if (!bytes.length) throw new SessionError(404, 'run.session.no_still', 'the desk sent no picture');
-            const out = { at: now(), bytes, type: d.format === 'png' ? 'image/png' : 'image/jpeg', width: Number(d.width) || null, height: Number(d.height) || null, curtain: false };
+            const out = { at: now(), bytes, type: d.format === 'png' ? 'image/png' : 'image/jpeg', width: Number(d.width) || null, height: Number(d.height) || null, curtain: false, frame: frameOf(d.frame) };
             stills.set(row.id, out);
             if (stills.size > 500) stills.delete(stills.keys().next().value);
             return out;
@@ -814,4 +829,4 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     };
 }
 
-module.exports = { createSessions, SessionError, OPERATION, OPERATION_DESKTOP, SOURCE };
+module.exports = { createSessions, SessionError, frameOf, OPERATION, OPERATION_DESKTOP, SOURCE };

@@ -413,6 +413,49 @@ function fakeDesks() {
         assert.strictEqual((await t.call('GET', `/api/v1/sessions/${s.id}/still`, as(bea))).status, 404);
     });
 
+    await check('the still says what the desk\'s picture is (plan item 170): seq, changed and blank, only as the desk said them', async () => {
+        const cy = ids.newId('user');
+        const r = await t.call('POST', '/api/v1/sessions', { ...as(cy), body: { kind: 'browser', ttl_s: 600 } });
+        assert.strictEqual(r.status, 201, r.text);
+        await sessions.tick();
+        const id = r.json.id;
+        const realAct = desks.act;
+        let frame;
+        desks.act = async (m, dk, sub, cmd) => (cmd.kind === 'screen'
+            ? { machine_id: m, desk: dk, id: cmd.id, result: 'ack', data: { format: 'jpeg', width: 640, height: 400, content_b64: '/9j/', ...(frame === undefined ? {} : { frame }) } }
+            : realAct.call(desks, m, dk, sub, cmd));
+        const still = async () => {
+            t.clock.offset += 1_000;
+            const res = await t.call('GET', `/api/v1/sessions/${id}/still`, as(cy));
+            assert.strictEqual(res.status, 200, res.text);
+            return ['x-ov-frame-seq', 'x-ov-frame-changed', 'x-ov-frame-blank'].map((h) => res.headers.get(h));
+        };
+        try {
+            frame = { seq: 1, changed: true, blank: true };
+            assert.deepStrictEqual(await still(), ['1', 'true', 'true'], 'a white first picture: seq 1, blank');
+            frame = { seq: 1, changed: false, blank: true };
+            assert.deepStrictEqual(await still(), ['1', 'false', 'true'], 'the same picture again keeps its seq');
+            const reused = await t.call('GET', `/api/v1/sessions/${id}/still`, as(cy));
+            assert.strictEqual(reused.headers.get('x-ov-frame-seq'), '1', 'the frame reused inside the second says the same');
+            frame = { seq: 2, changed: true, blank: false };
+            assert.deepStrictEqual(await still(), ['2', 'true', 'false'], 'real content: a new seq, not blank');
+            frame = { seq: 3, changed: true };
+            assert.deepStrictEqual(await still(), ['3', 'true', null], 'a desk without Pillow says nothing about blank');
+            frame = { seq: 'x', changed: true, blank: true };
+            assert.deepStrictEqual(await still(), [null, null, null], 'a malformed seq: no frame at all');
+            frame = { seq: 4, changed: 'yes', blank: 1 };
+            assert.deepStrictEqual(await still(), ['4', null, null], 'malformed fields are dropped, never guessed');
+            frame = undefined;
+            assert.deepStrictEqual(await still(), [null, null, null], 'a desk that sends no frame: no headers');
+            frame = { seq: 5, changed: true, blank: false };
+            assert.strictEqual((await t.call('POST', `/api/v1/sessions/${id}/curtain`, { ...as(cy), body: { up: true } })).status, 200);
+            assert.deepStrictEqual(await still(), [null, null, null], 'the curtain picture says nothing about the desk');
+        } finally {
+            desks.act = realAct;
+        }
+        await t.call('POST', `/api/v1/sessions/${id}/end`, as(cy));
+    });
+
     await check('a whole desktop (contracts 0.433.0): only a host that lends desktops, screen and input only, its own metering', async () => {
         const nobody = await t.call('POST', '/api/v1/sessions', { ...as(bea), body: { kind: 'desktop' } });
         assert.strictEqual(nobody.status, 201, nobody.text);

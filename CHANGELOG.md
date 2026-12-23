@@ -6,6 +6,11 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Added
 
+- A session's still says what its picture is (plan item 170): when the desk's `screen` answer carries Link's `frame`,
+  `GET /api/v1/sessions/{id}/still` also answers `X-OV-Frame-Seq` (how many different pictures this run of the desk
+  has shown), `X-OV-Frame-Changed` and `X-OV-Frame-Blank` (one flat colour, such as an empty white page), each only
+  when the desk said it and well formed. A viewer can skip a picture it already has and say "nothing has loaded yet"
+  instead of showing a white box. A desk without `frame` and the curtain picture answer no such header.
 - The Arena's race on the one engine (compare-arena-ecosystem.md §3, contracts 0.422.0): the `race` play as
   `agents.play@1` (one role per side, one parallel phase, an even budget split, `blind: true`, stop on person), listed
   by `GET /api/v1/plays`; `POST /api/v1/races` starts one child `linux` job per side (2–4) under one parent race with
