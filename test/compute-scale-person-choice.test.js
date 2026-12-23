@@ -3,28 +3,61 @@
 // a session with an origin list runs only on the person's own unshared desk, so it never pays for a rental; a
 // community machine serves only a person who chose community machines, so its free slot does not stand in for an
 // official rental for a person who did not (sessions/service.js candidates(), server/placement-choices.js).
+// "Community" is what the waiting person sees, not what the compute owner sees: Bot answers per person, so the compute
+// owner's lent machine is community to the person, and the person's own lent machine is theirs.
 const assert = require('node:assert/strict');
 const { ids } = require('openvibe-contracts');
 const { testDb } = require('./helpers/db');
 const { createBroker } = require('../server/compute/broker');
+const { createPlacementChoices } = require('../server/placement-choices');
 
 (async () => {
     const now = Date.UTC(2026, 11, 22);
+    const OWNER = ids.newId('user');
+    const M = ids.newId('device');
+    const OFFICIAL = ids.newId('device');
+    const host = (machine_id, trust, shared = true) => ({ machine_id, trust, shared, online: true, free: 1, max_browser_desks: 2 });
+    // views[subject] is the host list Bot gives that subject; 'owner' is the compute owner, 'person' (and 'other') waiters.
     const scenarios = [
-        { name: 'an overdue session with an origin list asks for no rental', origins: ['https://example.org'], community: null, rented: false },
-        { name: 'the same session without an origin list does ask for one', origins: null, community: null, rented: true },
-        { name: 'a free community slot does not stand in for an official rental for an opted-out person', origins: null, community: { optedIn: false }, rented: true },
-        { name: 'a free community slot serves a person who chose community machines', origins: null, community: { optedIn: true }, rented: false },
-        { name: 'a free community slot does not serve a session whose requirements leave community out', origins: null, community: { optedIn: true, trust: ['first-party', 'partner'] }, rented: true },
+        { name: 'an overdue session with an origin list asks for no rental', origins: ['https://example.org'], rented: false },
+        { name: 'the same session without an origin list does ask for one', rented: true },
+        { name: 'a free community slot does not stand in for an official rental for an opted-out person',
+            views: { owner: [host(M, 'community')], person: [host(M, 'community')] }, rented: true },
+        { name: 'a free community slot serves a person who chose community machines', optedIn: true,
+            views: { owner: [host(M, 'community')], person: [host(M, 'community')] }, rented: false },
+        { name: 'a free community slot does not serve a session whose requirements leave community out', optedIn: true, trust: ['first-party', 'partner'],
+            views: { owner: [host(M, 'community')], person: [host(M, 'community')] }, rented: true },
+        // Review point 3: the compute owner's own machine, lent, is community to the waiting person.
+        { name: 'the compute owner\'s lent machine does not stand in for a rental for an opted-out person who sees it as community',
+            views: { owner: [host(M, 'user-owned')], person: [host(M, 'community')] }, rented: true },
+        { name: 'the compute owner\'s lent machine serves a person who chose community machines', optedIn: true,
+            views: { owner: [host(M, 'user-owned')], person: [host(M, 'community')] }, rented: false },
+        { name: 'the compute owner\'s unlent machine, absent from the person\'s view, does not stand in for a rental',
+            views: { owner: [host(M, 'user-owned', false)], person: [] }, rented: true },
+        // Review point 4: the waiting person's own lent machine is community to the compute owner, but theirs.
+        { name: 'the person\'s own lent machine serves them although they did not choose community machines',
+            views: { owner: [host(M, 'community')], person: [host(M, 'user-owned')] }, rented: false },
+        // One free official slot and one free community slot, two overdue people: the older one may use either, the
+        // newer one (opted out) only the official one. Both are served, so nothing is rented.
+        { name: 'two overdue people share the free slots each may use', otherOptedIn: true, other: true,
+            views: { owner: [host(M, 'community'), host(OFFICIAL, 'first-party')], person: [host(M, 'community'), host(OFFICIAL, 'first-party')],
+                other: [host(M, 'community'), host(OFFICIAL, 'first-party')] }, rented: false },
+        // An error is never read as "no machine the person can use".
+        { name: 'a person\'s machines that cannot be read rent nothing', hostsFail: true,
+            views: { owner: [host(M, 'community')] }, rented: false },
+        { name: 'a person\'s choice that cannot be read rents nothing', choiceFails: true,
+            views: { owner: [host(M, 'community')], person: [host(M, 'community')] }, rented: false },
     ];
     const wrong = [];
     for (const s of scenarios) {
         const t = await testDb();
         const created = [];
-        const COMM = ids.newId('device');
         const person = ids.newId('user');
-        const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + ids.newId('user'),
-            inventory: s.community ? { [COMM]: { pool: 'p', ram_mb: 4096, region: 'eu', hourly: 0.02, currency: 'USD' } } : {},
+        const other = ids.newId('user');
+        const views = s.views || { owner: [] };
+        const inventory = {};
+        for (const h of views.owner) inventory[h.machine_id] = { pool: 'p', ram_mb: 4096, region: 'eu', hourly: 0.02, currency: 'USD' };
+        const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, inventory,
             pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2 } },
             providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
         const adapters = { hetzner: {
@@ -32,19 +65,47 @@ const { createBroker } = require('../server/compute/broker');
             provision: async () => { created.push('hetzner'); return { id: 'remote-1' }; },
             health: async () => ({ state: 'running' }), release: async () => {},
         } };
-        const desks = { enabled: true, hosts: async () => (s.community
-            ? [{ machine_id: COMM, trust: 'community', shared: true, online: true, free: 1, max_browser_desks: 2 }] : []) };
+        const desks = { enabled: true, hosts: async (subject) => {
+            const who = String(subject).replace(/^user:/, '') === OWNER ? 'owner' : subject === person ? 'person' : subject === other ? 'other' : null;
+            if (s.hostsFail && who !== 'owner') throw Object.assign(new Error('Bot unreachable'), { code: 'run.session.bot_unavailable', retryable: true });
+            return (who && views[who]) || [];
+        } };
+        const real = createPlacementChoices({ db: t.db, now: () => now });
+        const choices = s.choiceFails ? { ...real, get: async (subject, opts) => {
+            if (opts && opts.strict) throw Object.assign(new Error('database unavailable'), { code: 'db.down' });
+            return real.get(subject, opts);
+        } } : real;
         try {
-            if (s.community && s.community.optedIn) {
-                await t.db.query('INSERT INTO run_placement_choices (subject, community, updated_at) VALUES ($1, true, $2)', [person, now]);
-            }
-            await t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool, requirements, task_origins)
-                VALUES ('ses_wait', $1, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $2, $2, 'p', $3, $4)`,
-            ['user:' + person, now - 60000, s.community && s.community.trust ? JSON.stringify({ trust: s.community.trust }) : null, s.origins ? JSON.stringify(s.origins) : null]);
-            await createBroker({ db: t.db, config, adapters, desks, now: () => now }).tick();
+            if (s.optedIn) await t.db.query('INSERT INTO run_placement_choices (subject, community, updated_at) VALUES ($1, true, $2)', [person, now]);
+            if (s.otherOptedIn) await t.db.query('INSERT INTO run_placement_choices (subject, community, updated_at) VALUES ($1, true, $2)', [other, now]);
+            const wait = (id, who, at) => t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool, requirements, task_origins)
+                VALUES ($1, $2, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $3, $3, 'p', $4, $5)`,
+            [id, 'user:' + who, at, s.trust ? JSON.stringify({ trust: s.trust }) : null, s.origins ? JSON.stringify(s.origins) : null]);
+            if (s.other) {
+                await wait('ses_older', other, now - 90000);
+                await wait('ses_wait', person, now - 60000);
+            } else await wait('ses_wait', person, now - 60000);
+            await createBroker({ db: t.db, config, adapters, desks, choices, now: () => now, log: { warn() {} } }).tick();
             if (created.length !== (s.rented ? 1 : 0)) wrong.push(`${s.name}: rented ${created.length}`);
             else console.log('ok -', s.name);
         } finally { await t.close(); }
+    }
+
+    // The choice read the autoscaler uses: a failed read throws when strict and is never remembered as a choice.
+    {
+        const t = await testDb();
+        try {
+            const p = ids.newId('user');
+            await t.db.query('INSERT INTO run_placement_choices (subject, community, updated_at) VALUES ($1, true, $2)', [p, now]);
+            let down = true;
+            const db = { maybe: (...a) => (down ? Promise.reject(new Error('database unavailable')) : t.db.maybe(...a)), query: (...a) => t.db.query(...a) };
+            const choices = createPlacementChoices({ db, now: () => now });
+            await assert.rejects(choices.get(p, { strict: true }), /database unavailable/);
+            assert.equal((await choices.get(p)).community, false, 'placement keeps the safe answer while the read fails');
+            down = false;
+            assert.equal((await choices.get(p, { strict: true })).community, true, 'a failed read was not cached as "official only"');
+            console.log('ok - a choice that cannot be read is an error to the autoscaler and is never cached');
+        } catch (e) { wrong.push('strict choice read: ' + e.message); } finally { await t.close(); }
     }
     assert.deepEqual(wrong, [], 'every scenario rents exactly when the waiting person could use the rental');
     console.log('autoscaler counts only demand and capacity the waiting person can use: passed');

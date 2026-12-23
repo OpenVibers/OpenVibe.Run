@@ -109,8 +109,12 @@ count as starting capacity and are deleted at their deadline; never regarded as 
 
 Scale-up counts only demand a rental can serve and capacity the waiting person may use: a session
 with an origin list (it runs only on the person's own unshared desk) never asks for a rental, and a
-community machine's free slots count only for overdue work whose person chose community machines and
-whose requirements allow them, so an opted-out person's wait still asks for an official rental.
+free slot counts only when an overdue session or job that may use it is matched to it. A session is
+judged through the waiting person's own view of the machines from Bot, as placement judges it: the
+compute owner's lent machine is community to them (usable only if they chose community machines and
+their requirements allow it), and their own lent machine is theirs whatever they chose. A queued job
+may use a machine the compute owner sees as community only if its person chose community machines.
+A person's machines or choice that cannot be read leave that wait out of the pass: an error never rents.
 
 Ordinary scale-down marks a host draining, excludes it from placement, waits for zero sessions,
 then requests deletion. At the runtime/budget limit, Run ends sessions before release. Unknown

@@ -13,7 +13,7 @@
  * /api/v1/me/placement); a job or session with no person behind it (a service's own work) never goes to one. Your own
  * machines (user-owned) are yours either way.
  *
- *   get(subject) → { community, updated_at }      allowsCommunity(subject) → boolean      set(subject, community)
+ *   get(subject, { strict }?) → { community, updated_at }      allowsCommunity(subject) → boolean      set(subject, community)
  */
 const { createContributorChoices } = require('./contributor-choices');
 const SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -21,12 +21,18 @@ const SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 function createPlacementChoices({ db, now = () => Date.now(), ttlMs = 30_000 }) {
     const cache = new Map();
     const contributors = createContributorChoices({ db, now });
-    async function get(subject) {
+    // strict: a read that fails throws instead of answering "official machines only" (the compute autoscaler must not
+    // rent a machine because a choice could not be read); placement keeps the safe answer.
+    async function get(subject, { strict = false } = {}) {
         const s = String(subject || '').replace(/^user:/, '');
         if (!db || !SUBJECT.test(s)) return { community: false, updated_at: null };
         const hit = cache.get(s);
         if (hit && hit.at > now() - ttlMs) return hit.v;
-        const row = await db.maybe('SELECT community, updated_at FROM run_placement_choices WHERE subject = $1', [s]).catch(() => null);
+        let row;
+        try { row = await db.maybe('SELECT community, updated_at FROM run_placement_choices WHERE subject = $1', [s]); } catch (e) {
+            if (strict) throw e;
+            return { community: false, updated_at: null };   // not cached: a failed read is never remembered as a choice
+        }
         const v = { community: !!(row && row.community), updated_at: row && row.updated_at != null ? Number(row.updated_at) : null };
         cache.set(s, { v, at: now() });
         if (cache.size > 10_000) cache.clear();
