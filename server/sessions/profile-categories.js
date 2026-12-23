@@ -125,14 +125,15 @@ function sitesOf(p) {
 // The fields an answer adds: only what is not empty.
 const notes = (r) => ({ ...(r && r.kept.length ? { kept: r.kept } : {}), ...(r && r.dropped.length ? { dropped: r.dropped } : {}) });
 
+// The end detail is kept in plain text with the session and goes out in its ended event, so it names categories only:
+// which sites a saved copy holds stays in the sealed copy and the owner's own sites answer, and leaves with a sign-out.
 function notice(r) {
     if (!r) return null;
-    const list = (g) => g.sites.join(', ');
     const parts = [];
-    for (const g of r.dropped) parts.push(`The saved copy is full, so the earlier ${g.category} for ${list(g)} could not be kept.`);
+    for (const g of r.dropped) parts.push(`The saved copy is full, so some earlier ${g.category} could not be kept.`);
     for (const g of r.kept) parts.push(g.category === TAB_DATA
-        ? `Tab data saved earlier for ${list(g)} is kept but not restored on this computer; sign out of the site to remove it.`
-        : `This computer did not return the site storage for ${list(g)}, so the earlier saved copy is kept.`);
+        ? 'Tab data saved earlier is kept but not restored on this computer; sign out of its site to remove it.'
+        : 'This computer did not return some site storage, so the earlier saved copy of it is kept.');
     return parts.length ? parts.join(' ') : null;
 }
 

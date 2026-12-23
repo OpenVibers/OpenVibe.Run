@@ -152,7 +152,7 @@ const { createProfiles } = require('../server/sessions/profiles');
             const r = await save(row);
             assert.deepEqual(r.json, { saved: true, complete: true, kept, dropped: [] });
             const ended = await sessions.finish(await sessions.get(row.id), 'ended', 'the owner closed it');
-            assert.equal(ended.end_detail, 'the owner closed it. Tab data saved earlier for t.example is kept but not restored on this computer; sign out of the site to remove it.');
+            assert.equal(ended.end_detail, 'the owner closed it. Tab data saved earlier is kept but not restored on this computer; sign out of its site to remove it.');
 
             const out = await t.call('DELETE', '/api/v1/actor-profiles/' + a + '/sites/t.example', ownerAuth);
             assert.equal(out.status, 200, out.text);
@@ -256,6 +256,38 @@ const { createProfiles } = require('../server/sessions/profiles');
             assert.equal(none.status, 409, none.text);
             assert.equal(none.json.code, 'run.profile.none');
             await close(plain);
+        });
+
+        await check('the end detail and the ended event name no saved site, so a sign-out leaves none behind', async () => {
+            const a = actor(10);
+            await saved.write(owner, a, { cookies: [cookie('.a.example')], origins: [store('https://s.example', 'old s')], session_origins: [store('https://bank.example', 'tab fixture')] });
+            const row = await open(a);
+            exportAs = (live) => ({ ...live, omitted_origins: ['https://s.example'] });
+            const ended = await sessions.finish(await sessions.get(row.id), 'ended', 'the owner closed it');
+            assert.equal(ended.end_detail, 'the owner closed it. This computer did not return some site storage, so the earlier saved copy of it is kept. Tab data saved earlier is kept but not restored on this computer; sign out of its site to remove it.');
+            const event = await t.db.one('SELECT envelope FROM run_events_outbox WHERE event_id=$1', ['run:' + row.id + ':run.session.ended']);
+            const plain = JSON.stringify([ended, (await t.call('GET', '/api/v1/sessions/' + row.id, ownerAuth)).json, event]);
+            for (const site of ['bank.example', 's.example', 'a.example']) assert.ok(!plain.includes(site), `${site} is only in the sealed copy`);
+            const sites = await t.call('GET', '/api/v1/actor-profiles/' + a + '/sites', ownerAuth);
+            assert.deepEqual(sites.json, { sites: ['a.example', 'bank.example', 's.example'], kept: [{ category: 'tab data', sites: ['bank.example'], restored: false }] }, 'the owner still sees every saved site');
+        });
+
+        await check('reading the sites while the computer cannot save answers the saved copy and says the latest changes are not saved', async () => {
+            const a = actor(11);
+            const before = { cookies: [cookie('.a.example')], origins: [store('https://t.example', 'old t')] };
+            await saved.write(owner, a, before);
+            const row = await open(a);
+            for (const [answer, reason] of [
+                [() => null, 'This computer did not return its sign-ins in full; the earlier saved copy is kept.'],
+                [() => ({ cookies: [], origins: [store('https://big.example', 'x'.repeat(48000))] }), 'Saved sign-ins exceed this computer’s limit.'],
+            ]) {
+                exportAs = answer;
+                const r = await t.call('GET', '/api/v1/actor-profiles/' + a + '/sites', ownerAuth);
+                assert.equal(r.status, 200, r.text);
+                assert.deepEqual(r.json, { sites: ['a.example', 't.example'], unsaved: { reason } });
+                assert.deepEqual(await saved.read(owner, a), before, 'the saved copy is unchanged');
+            }
+            await close(row);
         });
     } finally { await t.close(); }
 })().then(done).catch(error => { console.error(error); process.exitCode = 1; });

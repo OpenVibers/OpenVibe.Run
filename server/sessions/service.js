@@ -391,15 +391,16 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     }
     // `unsaved` in an answer: the open computer's latest changes are not in the saved copy, and why.
     const unsavedOf = (e) => ({ reason: e && e.status && e.code ? e.message : 'The computer’s latest changes could not be saved.', ...(e && e.wouldDrop ? { would_drop: e.wouldDrop } : {}) });
-    // Reading the sites never gives up saved data: a save that would not fit leaves the copy as it is and says so.
+    // Reading the sites never gives up saved data, and always shows what is saved: a save that would not fit, or a
+    // computer that does not answer with a usable export, leaves the copy as it is and says so.
     async function profileSites(owner, actorId) {
         const row = await db.maybe("SELECT * FROM run_sessions WHERE owner=$1 AND actor_id=$2 AND state='running'", [owner, actorId]);
         let saved = null, unsaved = null;
         if (row) {
             try { saved = await saveProfile(row, false, { drop: false }); }
             catch (e) {
-                if (e.code === 'run.profile.too_large') unsaved = unsavedOf(e);
-                else if (e.code !== 'run.session.not_running') throw e; // it closed meanwhile: the copy is what is saved
+                if (!(e && e.status && e.code)) throw e;
+                if (e.code !== 'run.session.not_running') unsaved = unsavedOf(e); // it closed meanwhile: the copy is what is saved
             }
         }
         const copy = await profiles.read(owner, actorId);
