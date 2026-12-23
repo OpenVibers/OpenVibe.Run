@@ -125,13 +125,15 @@ async function retainDeskCleanup(db, row, at) {
 }
 
 
-/** The owner's sessions, newest first: state running (placing, starting or running; the default), ended, or all. */
-async function listOf(db, owner, { state = 'running', limit = 20, cursor = null } = {}) {
+/** The owner's sessions, newest first: state running (placing, starting or running; the default), ended, or all;
+ *  taskId narrows to every try at one Actor task, across the full history (not only the newest page). */
+async function listOf(db, owner, { state = 'running', limit = 20, cursor = null, taskId = null } = {}) {
     const n = Math.min(100, Math.max(1, Number(limit) || 20));
     const where = ['owner = $1'];
     const args = [owner];
     if (state === 'ended') where.push("state = 'ended'");
     else if (state !== 'all') where.push("state <> 'ended'");
+    if (taskId) { args.push(String(taskId)); where.push(`task_id = $${args.length}`); }
     if (cursor) { args.push(String(cursor)); where.push(`id < $${args.length}`); }
     args.push(n + 1);
     const rows = (await db.many(`SELECT * FROM run_sessions WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT $${args.length}`, args)).map(fromDb);
