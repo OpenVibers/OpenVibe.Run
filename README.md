@@ -166,8 +166,9 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   scope: `view` (one person's share of one session), `session`, `task`, `workspace` (one agent's saved sign-ins),
   `agent` (its saved sign-ins and every session it ran) or `all` (only from their own sign-in). Run removes shares
   and stops desks before it erases, and answers what it revoked, erased and still `held` (a desk Bot is still
-  cleaning up). A held session is erased by the desk cleanup sweep as soon as its desk has closed; sending the same
-  request again also finishes it.
+  cleaning up, or for `all` a session opened while it ran). A session held for its desk cleanup is erased by the desk
+  cleanup sweep as soon as its desk has closed (`workspace` keeps past sessions, so there the sweep only ends the
+  desk); sending the same request again also finishes it, and stops and erases one opened while it ran.
 
 ## Jobs
 
@@ -314,7 +315,7 @@ run that kind now (our own and shared nodes first, then the pools' providers' li
 Vast, RunPod, GPU.ai), cheapest first, with the pick and why any route cannot run.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.489.0
-- openvibe-sdk: v0.237.0
-- openvibe-shared: v4.490.0
+- openvibe-contracts: v0.490.0
+- openvibe-sdk: v0.239.0
+- openvibe-shared: v4.495.0
 <!-- versions:end -->
