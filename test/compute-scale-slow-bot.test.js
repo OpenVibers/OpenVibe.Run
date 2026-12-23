@@ -1,0 +1,70 @@
+'use strict';
+// The autoscaler reads each overdue person's machines from Bot (server/compute/broker.js eligibleCapacity()). It does
+// that inside the one compute tick that also stops rentals at their deadline and at the monthly cap, and a provider bills
+// until Run deletes the machine: only five minutes past the deadline are reserved. A Bot that is slow or does not answer
+// (each desk-hosts call may wait 35 s) must therefore cost the tick about one call, not one call per waiting person.
+// A person not asked this pass is left out of this pass's demand, as any unread view is: an error never rents.
+const assert = require('node:assert/strict');
+const { ids } = require('openvibe-contracts');
+const { testDb } = require('./helpers/db');
+const { createBroker } = require('../server/compute/broker');
+const { createPlacementChoices } = require('../server/placement-choices');
+
+(async () => {
+    const start = Date.UTC(2026, 11, 22);
+    const OWNER = ids.newId('user');
+    const scenarios = [
+        // Bot does not answer: every call ends at the client's 35 s timeout with a retryable error.
+        { name: 'a Bot that does not answer is asked once a pass, not once per waiting person', delay: 35000, fail: true, maxCalls: 1, maxElapsed: 35000, rents: false },
+        // Bot answers, slowly: the pass stops asking once it has spent its time; those it read still count.
+        { name: 'a slow Bot is asked only until the pass has spent its time', delay: 20000, maxCalls: 2, maxElapsed: 40000, rents: true },
+        // A person Bot refuses (4xx, not retryable) is left out alone; the others are still asked.
+        { name: 'one person refused by Bot does not stop the others being asked', delay: 0, refuseFirst: true, maxCalls: 10, minCalls: 10, maxElapsed: 0, rents: true },
+        // Control: a quick Bot is asked for every overdue person.
+        { name: 'a quick Bot is asked for every overdue person', delay: 0, maxCalls: 10, minCalls: 10, maxElapsed: 0, rents: true },
+    ];
+    const wrong = [];
+    for (const s of scenarios) {
+        const t = await testDb();
+        let clock = start;
+        const now = () => clock;
+        const created = [];
+        const people = Array.from({ length: 10 }, () => ids.newId('user'));
+        const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, inventory: {},
+            pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2 } },
+            providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+        let n = 0;
+        const adapters = { hetzner: {
+            quote: async () => [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: clock + 3600000 }],
+            provision: async () => { created.push('hetzner'); return { id: 'remote-' + (++n) }; },
+            health: async () => ({ state: 'running' }), release: async () => {},
+        } };
+        let calls = 0;
+        const desks = { enabled: true, hosts: async (subject) => {
+            if (String(subject).replace(/^user:/, '') === OWNER) return [];
+            calls++;
+            clock += s.delay;
+            if (s.fail) throw Object.assign(new Error('Bot did not answer (timeout)'), { code: 'run.session.bot_unavailable', retryable: true });
+            if (s.refuseFirst && calls === 1) throw Object.assign(new Error('Bot answered HTTP 403'), { code: 'bot.forbidden', retryable: false });
+            return [];
+        } };
+        try {
+            let i = 0;
+            for (const person of people) {
+                await t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool)
+                    VALUES ($1, $2, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $3, $3, 'p')`, ['ses_wait' + i, 'user:' + person, start - 120000 + (i++)]);
+            }
+            const broker = createBroker({ db: t.db, config, adapters, desks, choices: createPlacementChoices({ db: t.db, now }), now, log: { warn() {} } });
+            await broker.tick();
+            const elapsed = clock - start;
+            const problems = [];
+            if (calls > s.maxCalls || (s.minCalls != null && calls < s.minCalls)) problems.push(`asked Bot ${calls} times`);
+            if (elapsed > s.maxElapsed) problems.push(`the tick waited ${elapsed / 1000} s on Bot`);
+            if ((created.length > 0) !== s.rents) problems.push(`rented ${created.length}`);
+            if (problems.length) wrong.push(`${s.name}: ${problems.join(', ')}`);
+            else console.log('ok -', s.name);
+        } finally { await t.close(); }
+    }
+    assert.deepEqual(wrong, [], 'a slow or silent Bot costs the compute tick about one call');
+    console.log('the autoscaler bounds its Bot reads per pass: passed');
+})().catch((e) => { console.error(e); process.exitCode = 1; });

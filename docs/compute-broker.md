@@ -115,6 +115,8 @@ compute owner's lent machine is community to them (usable only if they chose com
 their requirements allow it), and their own lent machine is theirs whatever they chose. A queued job
 may use a machine the compute owner sees as community only if its person chose community machines.
 A person's machines or choice that cannot be read leave that wait out of the pass: an error never rents.
+The same tick stops rentals at their deadline and cap, so it reads people's machines from Bot for at most 30 s a
+pass and asks nobody else once Bot has failed to answer; a wait not asked about is left out of that pass too.
 
 Ordinary scale-down marks a host draining, excludes it from placement, waits for zero sessions,
 then requests deletion. At the runtime/budget limit, Run ends sessions before release. Unknown

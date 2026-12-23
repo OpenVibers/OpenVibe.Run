@@ -6,6 +6,8 @@ const bare=v=>String(v || '').replace(/^user:/,'');
 // The least memory a rented plan needs to be worth offering for each kind when the caller names none (12-05): a
 // browser under 2 GB thrashes, a desktop under 4 GB too, and a 128 MB box runs a function but not a coding agent.
 const PLAN_RAM_FLOOR_MB=Object.freeze({browser:2048,desktop:4096,code:512,linux:256,function:128,gpu:0});
+// How long one autoscaler pass may spend reading waiting people's machines from Bot before it stops asking.
+const VIEW_BUDGET_MS=30000;
 function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,adapters,nodeOffers=null,log=console,choices=null}) {
  const cfg=config.compute || {pools:{},inventory:{},providers:{},operators:[],dry_run:true};
  const placementChoices=choices || require('../placement-choices').createPlacementChoices({db,now});
@@ -52,7 +54,17 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   const ready=ms.filter(m=>m.health==='up' && !m.draining && m.state!=='released');
   const cap=new Map(ready.map(m=>[m.id,Math.max(0,Math.min(m.free_slots || 0,Math.floor((m.free_ram_mb || 0)/ram)))]));
   const views=new Map(),opted=new Map();
-  const view=(s)=>{const k=(s.kind==='desktop'?'desktop':'browser')+':'+bare(s.owner);if(!views.has(k))views.set(k,desks.hosts(bare(s.owner),s.kind==='desktop'?'desktop':'browser'));return views.get(k);};
+  // These reads run inside the tick that stops rentals at their deadline and cap, and each may wait out Bot's 35 s
+  // timeout: once Bot has failed to answer, or the pass has spent VIEW_BUDGET_MS on it, nobody else is asked this pass.
+  let botDown=false;
+  const view=(s)=>{
+   const kind=s.kind==='desktop'?'desktop':'browser',k=kind+':'+bare(s.owner);
+   if(!views.has(k)) {
+    if(botDown || now()-at>=VIEW_BUDGET_MS) return Promise.reject(Object.assign(new Error('not asked this pass'),{code:'run.compute.view_skipped'}));
+    views.set(k,desks.hosts(bare(s.owner),kind).catch(e=>{if(!e || e.retryable!==false) botDown=true;throw e;}));
+   }
+   return views.get(k);
+  };
   const chose=(owner)=>{const k=bare(owner);if(!opted.has(k))opted.set(k,placementChoices.get(k,{strict:true}).then(c=>Boolean(c && c.community)));return opted.get(k);};
   const items=[],unknown=new Set();
   for(const s of waiting) {
