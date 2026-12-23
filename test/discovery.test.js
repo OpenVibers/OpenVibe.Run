@@ -97,7 +97,8 @@ const KEY = require('crypto').randomBytes(16).toString('hex');
             assert.strictEqual(sent.length, 1);
             assert.strictEqual(sent[0].key, KEY);
             assert.strictEqual(sent[0].keyLocation, `https://run.test/${KEY}.txt`);
-            assert.deepStrictEqual(sent[0].urlList.slice(0, 3), ['https://run.test/', 'https://run.test/updates', 'https://run.test/terms']);
+            // The public pages in sitemap order, /workflows (plan new 337) among them.
+            assert.deepStrictEqual(sent[0].urlList.slice(0, 4), ['https://run.test/', 'https://run.test/workflows', 'https://run.test/updates', 'https://run.test/terms']);
             assert.ok(sent[0].urlList.every((u) => !/\/api\/|\/internal\//.test(u)));
         });
     } finally {
