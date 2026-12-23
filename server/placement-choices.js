@@ -13,12 +13,13 @@
  * /api/v1/me/placement); a job or session with no person behind it (a service's own work) never goes to one. Your own
  * machines (user-owned) are yours either way.
  *
- *   get(subject) → { community, updated_at }      allowsCommunity(subject) → boolean      set(subject, community)
+ *   get(subject, { strict, fresh }?) → { community, updated_at }      allowsCommunity(subject) → boolean      set(subject, community)
  *
- * A failed read is never an answer: get() throws (the person's own GET is an error, not "official only, never
- * chosen"), and nothing is cached, so the person's real choice is back on the next read. allowsCommunity() alone
- * turns a failed read into false: placement fails closed to official machines. A read that overlapped a save is
- * answered but never cached, so a slow read of the old choice cannot stand in for a newer one for 30 s.
+ * A failed read is never remembered as a choice: nothing is cached, so the person's real choice is back on the next
+ * read. get() answers it "official machines only" (placement fails closed); get(…, { strict: true }) throws instead,
+ * for a caller that must not take that as the person's answer (their own GET, a pinned job, the compute autoscaler).
+ * A read that overlapped a save is answered but never cached, so a slow read of the old choice cannot stand in for a
+ * newer one for 30 s.
  */
 const { createContributorChoices } = require('./contributor-choices');
 const SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -27,13 +28,20 @@ function createPlacementChoices({ db, now = () => Date.now(), ttlMs = 30_000 }) 
     const cache = new Map();
     let writes = 0;   // bumped as each save starts and ends: a read that overlapped one is answered, not cached
     const contributors = createContributorChoices({ db, now });
-    async function get(subject) {
+    // strict: a read that fails throws instead of answering "official machines only" (the compute autoscaler must not
+    // rent a machine because a choice could not be read); placement keeps the safe answer.
+    // fresh: past the cache, as the database has it now (the autoscaler's recount right before a purchase).
+    async function get(subject, { strict = false, fresh = false } = {}) {
         const s = String(subject || '').replace(/^user:/, '');
         if (!db || !SUBJECT.test(s)) return { community: false, updated_at: null };
         const hit = cache.get(s);
-        if (hit && hit.at > now() - ttlMs) return hit.v;
+        if (!fresh && hit && hit.at > now() - ttlMs) return hit.v;
         const seen = writes;
-        const row = await db.maybe('SELECT community, updated_at FROM run_placement_choices WHERE subject = $1', [s]);
+        let row;
+        try { row = await db.maybe('SELECT community, updated_at FROM run_placement_choices WHERE subject = $1', [s]); } catch (e) {
+            if (strict) throw e;
+            return { community: false, updated_at: null };   // not cached: a failed read is never remembered as a choice
+        }
         const v = { community: !!(row && row.community), updated_at: row && row.updated_at != null ? Number(row.updated_at) : null };
         // A save that started or ended while this read was out may be newer than what it read: answered, not cached.
         if (seen === writes) remember(s, v);
