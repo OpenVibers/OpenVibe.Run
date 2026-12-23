@@ -47,6 +47,13 @@ const { createPlacementChoices } = require('../server/placement-choices');
             views: { owner: [host(M, 'community')] }, rented: false },
         { name: 'a person\'s choice that cannot be read rents nothing', choiceFails: true,
             views: { owner: [host(M, 'community')], person: [host(M, 'community')] }, rented: false },
+        // Review point 3 (ae2289e6): a pool that rents at once (wait target 0) must not read an unread wait as overdue.
+        { name: 'a person\'s machines that cannot be read rent nothing at a zero wait target', hostsFail: true, target: 0,
+            views: { owner: [host(M, 'community')] }, rented: false },
+        { name: 'a person\'s choice that cannot be read rents nothing at a zero wait target', choiceFails: true, target: 0,
+            views: { owner: [host(M, 'community')], person: [host(M, 'community')] }, rented: false },
+        { name: 'control: a readable opted-out person at a zero wait target does ask for a rental', target: 0,
+            views: { owner: [host(M, 'community')], person: [host(M, 'community')] }, rented: true },
     ];
     const wrong = [];
     for (const s of scenarios) {
@@ -58,7 +65,7 @@ const { createPlacementChoices } = require('../server/placement-choices');
         const inventory = {};
         for (const h of views.owner) inventory[h.machine_id] = { pool: 'p', ram_mb: 4096, region: 'eu', hourly: 0.02, currency: 'USD' };
         const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, inventory,
-            pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2 } },
+            pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2, ...(s.target != null ? { target_wait_ms: s.target } : {}) } },
             providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
         const adapters = { hetzner: {
             quote: async () => [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: now + 60000 }],
@@ -89,6 +96,35 @@ const { createPlacementChoices } = require('../server/placement-choices');
             if (created.length !== (s.rented ? 1 : 0)) wrong.push(`${s.name}: rented ${created.length}`);
             else console.log('ok -', s.name);
         } finally { await t.close(); }
+    }
+
+    // Review point 4 (ae2289e6): the rental is bought for the wait it serves. An older EU wait takes the one free desk;
+    // the newer US wait is the one left waiting, so the rental must be a US machine, never one to the EU wait's needs.
+    {
+        const t = await testDb();
+        try {
+            const eu = ids.newId('user'), us = ids.newId('user');
+            const desk = host(OFFICIAL, 'first-party');
+            const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER,
+                inventory: { [OFFICIAL]: { pool: 'p', ram_mb: 4096, region: 'eu', hourly: 0.02, currency: 'USD' } },
+                pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 3 } },
+                providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+            const bought = [];
+            const quote = (id, region, hourly) => ({ provider: 'hetzner', id, hourly, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region, tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: now + 60000 });
+            const adapters = { hetzner: {
+                quote: async () => [quote('cx-eu', 'eu', 0.05), quote('cx-us', 'us', 0.1)],
+                provision: async (q) => { bought.push(q.region); return { id: 'remote-' + bought.length }; },
+                health: async () => ({ state: 'running' }), release: async () => {},
+            } };
+            const desks = { enabled: true, hosts: async () => [desk] };
+            const wait = (id, who, at, region) => t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool, requirements)
+                VALUES ($1, $2, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $3, $3, 'p', $4)`, [id, 'user:' + who, at, JSON.stringify({ region })]);
+            await wait('ses_eu', eu, now - 90000, 'eu');
+            await wait('ses_us', us, now - 60000, 'us');
+            await createBroker({ db: t.db, config, adapters, desks, choices: createPlacementChoices({ db: t.db, now: () => now }), now: () => now, log: { warn() {} } }).tick();
+            assert.deepEqual(bought, ['us'], 'one rental, in the region of the wait no free desk serves');
+            console.log('ok - the rental is bought to the needs of the wait left unserved, not of an older served one');
+        } catch (e) { wrong.push('purchase for the unserved wait: ' + e.message); } finally { await t.close(); }
     }
 
     // The choice read the autoscaler uses: a failed read throws when strict and is never remembered as a choice.

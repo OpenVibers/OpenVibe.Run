@@ -22,6 +22,13 @@ const { createPlacementChoices } = require('../server/placement-choices');
         { name: 'one person refused by Bot does not stop the others being asked', delay: 0, refuseFirst: true, maxCalls: 10, minCalls: 10, maxElapsed: 0, rents: true },
         // Control: a quick Bot is asked for every overdue person.
         { name: 'a quick Bot is asked for every overdue person', delay: 0, maxCalls: 10, minCalls: 10, maxElapsed: 0, rents: true },
+        // Review point 3 (ae2289e6): people not asked this pass are not overdue demand, even when the pool rents at once.
+        { name: 'people not asked this pass rent nothing at a zero wait target', delay: 35000, fail: true, target: 0, maxCalls: 1, maxElapsed: 35000, rents: false },
+        // Review point 5 (ae2289e6): the budget and Bot's failure hold for the whole pass, not per pool. Nine pools with
+        // one overdue person each must not wait out nine 35 s timeouts before the next deadline check.
+        { name: 'a Bot that does not answer is asked once a pass across nine pools', pools: 9, delay: 35000, fail: true, maxCalls: 1, maxElapsed: 35000, rents: false },
+        { name: 'a slow Bot is asked only until the pass, all pools together, has spent its time', pools: 9, delay: 20000, maxCalls: 2, maxElapsed: 40000, rents: true },
+        { name: 'control: a quick Bot is asked for the overdue person of each of nine pools', pools: 9, delay: 0, maxCalls: 9, minCalls: 9, maxElapsed: 0, rents: true },
     ];
     const wrong = [];
     for (const s of scenarios) {
@@ -29,9 +36,11 @@ const { createPlacementChoices } = require('../server/placement-choices');
         let clock = start;
         const now = () => clock;
         const created = [];
-        const people = Array.from({ length: 10 }, () => ids.newId('user'));
+        const people = Array.from({ length: s.pools ? s.pools : 10 }, () => ids.newId('user'));
+        const poolIds = s.pools ? people.map((_, i) => 'p' + i) : ['p'];
+        const pool = { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2, ...(s.target != null ? { target_wait_ms: s.target } : {}) };
         const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, inventory: {},
-            pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2 } },
+            pools: Object.fromEntries(poolIds.map((id) => [id, { ...pool }])),
             providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
         let n = 0;
         const adapters = { hetzner: {
@@ -52,7 +61,8 @@ const { createPlacementChoices } = require('../server/placement-choices');
             let i = 0;
             for (const person of people) {
                 await t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool)
-                    VALUES ($1, $2, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $3, $3, 'p')`, ['ses_wait' + i, 'user:' + person, start - 120000 + (i++)]);
+                    VALUES ($1, $2, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $3, $3, $4)`, ['ses_wait' + i, 'user:' + person, start - 120000 + i, poolIds[s.pools ? i : 0]]);
+                i++;
             }
             const broker = createBroker({ db: t.db, config, adapters, desks, choices: createPlacementChoices({ db: t.db, now }), now, log: { warn() {} } });
             await broker.tick();

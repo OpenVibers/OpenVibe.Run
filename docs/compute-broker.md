@@ -114,9 +114,11 @@ judged through the waiting person's own view of the machines from Bot, as placem
 compute owner's lent machine is community to them (usable only if they chose community machines and
 their requirements allow it), and their own lent machine is theirs whatever they chose. A queued job
 may use a machine the compute owner sees as community only if its person chose community machines.
-A person's machines or choice that cannot be read leave that wait out of the pass: an error never rents.
-The same tick stops rentals at their deadline and cap, so it reads people's machines from Bot for at most 30 s a
-pass and asks nobody else once Bot has failed to answer; a wait not asked about is left out of that pass too.
+A person's machines or choice that cannot be read leave that wait out of the pass: an error never rents, at any
+wait target (0 included). A rental is bought to the requirements and strategy of the oldest wait no free slot serves,
+never of an older wait a free slot already serves. The same tick stops rentals at their deadline and cap, so it reads
+people's machines from Bot for at most 30 s a pass, every pool together, and asks nobody else in any pool once Bot has
+failed to answer; a wait not asked about is left out of that pass too.
 
 Ordinary scale-down marks a host draining, excludes it from placement, waits for zero sessions,
 then requests deletion. At the runtime/budget limit, Run ends sessions before release. Unknown
