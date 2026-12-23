@@ -15,7 +15,8 @@
  *                                       then the same erase as account deletion (server/account-data.js)
  *
  * A session whose desk Bot may still be finishing (desk_cleanup_after) keeps its row until that cleanup has run: the
- * record names it under `held` and says `complete: false`, and the same request later finishes it. Desk time already
+ * record names it under `held` (reason `desk_cleanup`) and says `complete: false`, and the same request later finishes
+ * it. For `all`, a session opened after the deletion stopped the others is held the same way (reason `open`). Desk time already
  * queued for Billing stays, as with account deletion: it is the money record.
  *
  * Each request that passes the checks keeps a record in run_deletions before it starts, so a person who closed the
@@ -57,10 +58,10 @@ function parse(body) {
 }
 
 function createDeletion({ db, sessions, now = () => Date.now(), log = console }) {
-    // keepSessions: some of the person's sessions are held (their desk may still be on its machine), so the account
-    // erase leaves run_sessions alone and this module erases the rest of them itself. run_deletions is always kept:
-    // the record of this very deletion is in it (`all` erases the older ones itself).
-    const erasing = (keepSessions) => require('../account-data').create({ db, log, keep: keepSessions ? ['run_sessions', 'run_deletions'] : ['run_deletions'] });
+    // The account erase for `all` leaves run_sessions alone: this module erases the sessions it has stopped itself, and
+    // keeps the ones whose desk may still be on its machine (or that opened while it ran) until they are stopped.
+    // run_deletions is kept too: the record of this very deletion is in it (`all` erases the older ones itself).
+    const erasing = require('../account-data').create({ db, log, keep: ['run_sessions', 'run_deletions'] });
 
     function record(scope, target) {
         const erased = {};
@@ -148,21 +149,33 @@ function createDeletion({ db, sessions, now = () => Date.now(), log = console })
         } else if (scope === 'task') {
             await each(await sessionsWhere(owner, 'task_id', target.task_id), true);
         } else if (scope === 'workspace' || scope === 'agent') {
+            // The agent identity goes with its sessions: their shares go before its desk is stopped.
+            if (scope === 'agent') rec.revoked.shares += await db.exec('DELETE FROM run_session_control_guests WHERE session_id IN (SELECT id FROM run_sessions WHERE owner = $1 AND actor_id = $2)', [owner, target.actor_id]);
             const dropped = await sessions.dropProfile(owner, target.actor_id);
             rec.revoked.sessions_stopped += dropped.stopped;
             rec.add('run_actor_profiles', dropped.erased);
             if (scope === 'agent') await each(await sessionsWhere(owner, 'actor_id', target.actor_id), false);
+            else {
+                // A desk Bot did not confirm ending still holds the agent's live sign-ins until the cleanup ends it.
+                for (const { id } of await db.many('SELECT id FROM run_sessions WHERE owner = $1 AND actor_id = $2 AND desk_cleanup_after IS NOT NULL ORDER BY created_at', [owner, target.actor_id])) rec.held.push({ session_id: id, reason: 'desk_cleanup' });
+            }
         } else {
+            rec.revoked.shares += await db.exec('DELETE FROM run_session_control_guests WHERE session_id IN (SELECT id FROM run_sessions WHERE owner = $1)', [owner]);
             const open = await db.many("SELECT id FROM run_sessions WHERE owner = $1 AND state <> 'ended'", [owner]);
             for (const { id } of open) {
                 const ended = await sessions.finish(await sessions.get(id), 'ended', DELETED, { save: false, retryRelease: true });
                 if (ended && ended.state === 'ended') rec.revoked.sessions_stopped++;
             }
-            // A desk Bot may still be starting or holding keeps its session row (and with it the cleanup that ends the
-            // desk); what it left is erased now, the row when the same request comes again.
-            await each((await db.many('SELECT id FROM run_sessions WHERE owner = $1 AND desk_cleanup_after IS NOT NULL ORDER BY created_at', [owner])).map((r) => r.id), false);
-            if (rec.held.length) rec.add('run_sessions', await db.exec("DELETE FROM run_sessions WHERE owner = $1 AND state = 'ended' AND desk_cleanup_after IS NULL", [owner]));
-            const counts = await erasing(rec.held.length > 0).erase([person]);
+            // A session opened while those stopped is stopped now too; a desk Bot may still be starting or holding keeps
+            // its session row (and with it the cleanup that ends the desk): what it left is erased now, the row when the
+            // same request comes again.
+            await each((await db.many("SELECT id FROM run_sessions WHERE owner = $1 AND (state <> 'ended' OR desk_cleanup_after IS NOT NULL) ORDER BY created_at", [owner])).map((r) => r.id), false);
+            rec.add('run_sessions', await db.exec("DELETE FROM run_sessions WHERE owner = $1 AND state = 'ended' AND desk_cleanup_after IS NULL", [owner]));
+            // One opened after that is not erased under its running desk: it is held, and the same request stops it.
+            for (const { id } of await db.many("SELECT id FROM run_sessions WHERE owner = $1 AND state <> 'ended' ORDER BY created_at", [owner])) {
+                if (!rec.held.some((h) => h.session_id === id)) rec.held.push({ session_id: id, reason: 'open' });
+            }
+            const counts = await erasing.erase([person]);
             for (const [k, n] of Object.entries(counts.erased || {})) rec.add(k, n);
             Object.assign(rec.retained, counts.retained || {});
         }
