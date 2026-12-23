@@ -3,6 +3,7 @@ const { randomUUID }=require('node:crypto');
 const {choose,scale,micros,charge,createProviders,STRATEGIES}=require('openvibe-sdk/compute');
 const obj=v=>typeof v==='string'?JSON.parse(v):v;
 const bare=v=>String(v || '').replace(/^user:/,'');
+const {personOf,workerCapability,EXTERNAL_PROVIDERS}=require('../dispatch/placement');
 // The least memory a rented plan needs to be worth offering for each kind when the caller names none (12-05): a
 // browser under 2 GB thrashes, a desktop under 4 GB too, and a 128 MB box runs a function but not a coding agent.
 const PLAN_RAM_FLOOR_MB=Object.freeze({browser:2048,desktop:4096,code:512,linux:256,function:128,gpu:0});
@@ -12,7 +13,7 @@ const VIEW_BUDGET_MS=30000;
 // The trust classes Bot gives a desk host (OpenVibe.Bot server/api/desk-leases.js usable()). A host of any other class,
 // or none, is not one placement may choose: it is never a pool candidate, whatever label a fallback would give it.
 const BOT_TRUSTS=new Set(['user-owned','first-party','community']);
-function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,adapters,nodeOffers=null,log=console,choices=null}) {
+function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,adapters,nodeOffers=null,ownedOffers=null,log=console,choices=null}) {
  const cfg=config.compute || {pools:{},inventory:{},providers:{},operators:[],dry_run:true};
  const placementChoices=choices || require('../placement-choices').createPlacementChoices({db,now});
  const {createSandboxProviders,createPriceReader}=require('./sandbox-providers');
@@ -119,16 +120,25 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   // machines (first-party when Bot lists that owner among its first-party desk owners, community otherwise). That is read
   // from this person's own view of the compute owner's machines, which is Bot's own answer and wins. With none of them
   // in it (an empty pool), it is the trust the operator configured for the compute owner (RUN_COMPUTE_OWNER_FIRST_PARTY=1
-  // when Bot lists them in BOT_FIRST_PARTY_DESK_OWNERS), else Bot's default, community.
+  // when Bot lists them in BOT_FIRST_PARTY_DESK_OWNERS), else Bot's default, community. That setting names the owner it
+  // was made for; once the live owner setting names another, it says nothing about them, and a rental is community.
+  const firstPartyOwner=()=>{const o=bare(cfg.owner),f=typeof cfg.owner_first_party==='string'?bare(cfg.owner_first_party):'';return Boolean(o) && f===o;};
   const rentalTrust=(s,hosts)=>{
    if(bare(s.owner)===bare(cfg.owner)) return 'user-owned';
    const seen=new Set(hosts.filter(h=>h && ownerMachines.has(h.machine_id)).map(h=>h.trust));
-   if(!seen.size) return cfg.owner_first_party===true?'first-party':'community';
+   if(!seen.size) return firstPartyOwner()?'first-party':'community';
    return seen.size===1 && seen.has('first-party')?'first-party':'community';
   };
   // A person's choice, read once per count. The recount right before a purchase (pass.fresh) reads it afresh, past
   // placement's cache too: a person who chose community machines meanwhile may now be served by a free community slot.
   const chose=(owner)=>{const k=bare(owner);if(!opted.has(k))opted.set(k,placementChoices.get(k,{strict:true,fresh:pass.fresh===true}).then(c=>Boolean(c && c.community)));return opted.get(k);};
+  // The people's own machines as the job placer reads them (dispatch/placement.js ownedOffers(), Network's internal list,
+  // owner included), read once per count. A read that fails throws: that job's wait is unread, never "none of theirs".
+  // Without the job placer there are none, as the placer finds none without Run's registry secret.
+  let owned=null;
+  const ownOffers=()=>owned || (owned=Promise.resolve(typeof ownedOffers==='function'?ownedOffers():[]).then(l=>{
+   if(!Array.isArray(l)) throw Object.assign(new Error('the people\'s own machines could not be read'),{code:'run.compute.owned_unreadable'});
+   return l;}));
   const items=[],unknown=new Set(),unrentable=new Set();
   for(const s of waiting) {
    if(at-Number(s.created_at)<target)continue;
@@ -137,7 +147,16 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    try {
     if(s.job) {
      const community=(!named || named.includes('community')) && await chose(s.owner);
-     items.push({s,ids:usable(s,ready.filter(m=>m.tier!=='community' || community))});
+     // The requester's own lent worker, community to the compute owner: the job placer adds it for that person's job
+     // when the job names user-owned, whatever they chose, so its free slot serves the job and needs no rental.
+     const person=personOf(s.owner);
+     const want=workerCapability(p.kind);
+     const own=named && named.includes('user-owned') && person
+      ?new Map((await ownOffers()).filter(o=>o && o.trust==='user-owned' && o.kind==='node' && o.owner===person && typeof o.node_id==='string'
+        && !EXTERNAL_PROVIDERS.has(o.provider) && (o.capabilities || []).includes(want)).map(o=>[o.node_id,o]))
+      :new Map();
+     items.push({s,ids:usable(s,ready.filter(m=>(own.has(m.id) && !m.managed) || m.tier!=='community' || community)
+      .map(m=>own.has(m.id) && !m.managed?{...m,tier:'own',owner:person,hourly:0}:m))});
      continue;
     }
     const hosts=view(s);

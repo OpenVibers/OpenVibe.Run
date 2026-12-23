@@ -57,7 +57,8 @@ TierHive (`tierhive`, 12-05) quotes from its public price feed; `RUN_COMPUTE_TIE
   Dry run defaults on. Cleanup of already-created rentals continues when either switch is disabled.
 - `RUN_COMPUTE_OWNER` is the Network subject whose Bot host list the operator manages.
 - `RUN_COMPUTE_OWNER_FIRST_PARTY=1` says Bot lists that owner in `BOT_FIRST_PARTY_DESK_OWNERS` (default off:
-  community, Bot's default). Run reads it only while no machine of the owner is in a waiting person's view.
+  community, Bot's default). Run reads it only while no machine of the owner is in a waiting person's view. It names
+  the environment's `RUN_COMPUTE_OWNER`: while the live owner setting names anyone else, it is off for them.
 - `RUN_COMPUTE_OPERATORS` is a comma-separated allowlist of Network user subject ids.
 - For each provider prefix `RUN_COMPUTE_HETZNER_`, `RUN_COMPUTE_OVH_`, `RUN_COMPUTE_VAST_`,
   `RUN_COMPUTE_RUNPOD_`, set `KEY`, `MONTHLY_CAP`, `CURRENCY`, and `IMAGE`. Cap is a decimal
@@ -115,13 +116,15 @@ free slot counts only when an overdue session or job that may use it is matched 
 judged through the waiting person's own view of the machines from Bot, as placement judges it: the
 compute owner's lent machine is community to them (usable only if they chose community machines and
 their requirements allow it), and their own lent machine is theirs whatever they chose. A queued job
-may use a machine the compute owner sees as community only if its person chose community machines.
+may use a machine the compute owner sees as community only if its person chose community machines, or if the job
+names `user-owned` and Network's list of people's own machines (the one the job placer reads) says the machine is the
+requester's and runs the job's class; that list unreadable leaves the job out of the pass.
 A rental is bought only for a wait it could serve, judged as placement will judge it: it joins as the compute owner's
 own machine, so it is theirs to the compute owner and, to anyone else, what Bot calls the compute owner's lent machines:
 first-party when Bot lists that owner in `BOT_FIRST_PARTY_DESK_OWNERS`, community otherwise (Bot's default). Run reads
 that from the waiting person's own view of the compute owner's machines (its own ones and every bound rental), Bot's
-own answer; with none of them in view (an empty pool) it is first-party when `RUN_COMPUTE_OWNER_FIRST_PARTY=1`, else
-community. A session whose person did not choose community machines, or whose requirements
+own answer; with none of them in view (an empty pool) it is first-party when `RUN_COMPUTE_OWNER_FIRST_PARTY=1` was set
+beside that very owner, else community. A session whose person did not choose community machines, or whose requirements
 leave that class out, therefore never pays for a rental placement would refuse it, and a wait no free slot and no rental
 can serve is no demand: it neither rents nor keeps an idle rental from draining. A pool never places a desk on a host
 whose trust class is not one Bot gives (`user-owned`, `first-party`, `community`).

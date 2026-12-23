@@ -338,20 +338,32 @@ const { createDeskClient } = require('../server/sessions/desks');
     // person. With RUN_COMPUTE_OWNER_FIRST_PARTY=1 (Bot lists the compute owner as a first-party desk owner) a rental is
     // first-party to them and serves the wait; off (the default, Bot's default) it is community and buys nothing. Bot's
     // own view of the compute owner's machines, when there is one, wins over the setting.
+    // Review 856c1305 point 3: the setting is read from the environment beside RUN_COMPUTE_OWNER, but the live owner
+    // setting (server/compute/settings.js) can name another owner, whom Bot need not list as first-party. The setting
+    // then says nothing about the live owner: a rental is community to an opted-out person, and nothing is bought.
+    const { loadCompute } = require('../server/compute/config');
+    const PREVIOUS = ids.newId('user');
+    const on = { RUN_COMPUTE_OWNER: OWNER, RUN_COMPUTE_OWNER_FIRST_PARTY: '1' };
     for (const c of [
-        { name: 'an empty pool rents for an opted-out person when the compute owner is configured first-party', firstParty: true, rented: true },
-        { name: 'an empty pool rents nothing for an opted-out person with the setting off (Bot\'s default, community)', firstParty: false, rented: false },
-        { name: 'Bot showing the compute owner\'s machine as community wins over the setting', firstParty: true,
+        { name: 'an empty pool rents for an opted-out person when the compute owner is configured first-party', env: on, rented: true },
+        { name: 'an empty pool rents nothing for an opted-out person with the setting off (Bot\'s default, community)', env: { RUN_COMPUTE_OWNER: OWNER }, rented: false },
+        { name: 'Bot showing the compute owner\'s machine as community wins over the setting', env: on,
             owner: [busy('user-owned')], person: [busy('community')], rented: false },
-        { name: 'an empty pool rents nothing for a person whose requirements leave first-party out, setting on', firstParty: true, trust: ['community'], rented: false },
+        { name: 'an empty pool rents nothing for a person whose requirements leave first-party out, setting on', env: on, trust: ['community'], rented: false },
+        { name: 'after the live owner setting names another owner, the previous owner\'s first-party setting rents nothing for an opted-out person',
+            env: { RUN_COMPUTE_OWNER: PREVIOUS, RUN_COMPUTE_OWNER_FIRST_PARTY: '1' }, rented: false },
+        { name: 'the setting made beside no environment owner rents nothing for a live owner', env: { RUN_COMPUTE_OWNER_FIRST_PARTY: '1' }, rented: false },
+        { name: 'control: the live owner set back to the owner the setting was made for rents again', env: { RUN_COMPUTE_OWNER: 'user:' + OWNER, RUN_COMPUTE_OWNER_FIRST_PARTY: '1' }, rented: true },
     ]) {
         const t = await testDb();
         try {
             const person = ids.newId('user');
             const bought = [];
-            const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, owner_first_party: c.firstParty, inventory: {},
+            const config = { compute: { enabled: true, dry_run: false, owner_first_party: loadCompute(c.env).owner_first_party, inventory: {},
                 pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2 } },
                 providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+            // The live owner, as settings.js defines it: a getter over the owner store, here OWNER whatever the environment said.
+            Object.defineProperty(config.compute, 'owner', { enumerable: true, get: () => OWNER });
             const adapters = { hetzner: {
                 quote: async () => [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: now + 60000 }],
                 provision: async () => { bought.push('hetzner'); return { id: 'remote-1' }; },
@@ -366,13 +378,100 @@ const { createDeskClient } = require('../server/sessions/desks');
         } catch (e) { wrong.push(`${c.name}: ${e.message}`); } finally { await t.close(); }
     }
     {
-        const { loadCompute } = require('../server/compute/config');
         try {
-            assert.equal(loadCompute({}).owner_first_party, false, 'off by default');
-            assert.equal(loadCompute({ RUN_COMPUTE_OWNER_FIRST_PARTY: 'true' }).owner_first_party, false, 'only 1 turns it on');
-            assert.equal(loadCompute({ RUN_COMPUTE_OWNER_FIRST_PARTY: '1' }).owner_first_party, true);
-            console.log('ok - RUN_COMPUTE_OWNER_FIRST_PARTY is off unless set to 1');
+            assert.equal(loadCompute({ RUN_COMPUTE_OWNER: OWNER }).owner_first_party, '', 'off by default');
+            assert.equal(loadCompute({ RUN_COMPUTE_OWNER: OWNER, RUN_COMPUTE_OWNER_FIRST_PARTY: 'true' }).owner_first_party, '', 'only 1 turns it on');
+            assert.equal(loadCompute({ RUN_COMPUTE_OWNER: OWNER, RUN_COMPUTE_OWNER_FIRST_PARTY: '1' }).owner_first_party, OWNER, 'bound to the owner it was set beside');
+            assert.equal(loadCompute({ RUN_COMPUTE_OWNER_FIRST_PARTY: '1' }).owner_first_party, '', 'no owner, no first-party owner');
+            console.log('ok - RUN_COMPUTE_OWNER_FIRST_PARTY is off unless set to 1, and names the environment\'s owner');
         } catch (e) { wrong.push('owner trust switch: ' + e.message); }
+    }
+
+    // Review 856c1305 point 4: a queued job that names user-owned machines, whose requester lends one free worker. To
+    // the compute owner that worker is community, but the job placer adds the requester's own offer for that job
+    // (dispatch/placement.js ownedOffers(), owner === requester) whatever they chose, so its free slot serves the job
+    // and nothing is rented. A job that does not name user-owned, an offer of someone else, or one that does not run the
+    // class still rents; a list of people's own machines that cannot be read rents nothing.
+    {
+        const W = ids.newId('device');
+        const offer = (owner, extra = {}) => ({ offer_id: 'off_' + W, kind: 'node', node_id: W, trust: 'user-owned', owner, capabilities: ['worker:browser'],
+            health: { status: 'up' }, ...extra });
+        for (const c of [
+            { name: 'a job naming user-owned machines uses the requester\'s own lent worker: no rental', trust: ['user-owned', 'first-party'], owned: 'mine', rented: false },
+            { name: 'the requester\'s own worker serves without the person choosing community machines, objective cheapest', trust: ['user-owned', 'first-party'], objective: 'cheapest', owned: 'mine', rented: false },
+            { name: 'control: a job that does not name user-owned machines is not placed on the requester\'s worker: rental', trust: ['first-party'], owned: 'mine', rented: true },
+            { name: 'control: a worker someone else owns is still community to the requester: rental', trust: ['user-owned', 'first-party'], owned: 'theirs', rented: true },
+            { name: 'control: the requester\'s worker that does not run the class serves nothing: rental', trust: ['user-owned', 'first-party'], owned: 'other-class', rented: true },
+            { name: 'the people\'s own machines that cannot be read rent nothing for a job naming user-owned', trust: ['user-owned', 'first-party'], owned: 'fails', rented: false },
+        ]) {
+            const t = await testDb();
+            try {
+                const requester = ids.newId('user');
+                const bought = [];
+                const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, job_pool: 'p',
+                    inventory: { [W]: { pool: 'p', ram_mb: 4096, region: 'eu', hourly: 0.02, currency: 'USD' } },
+                    pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2 } },
+                    providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+                const adapters = { hetzner: {
+                    quote: async () => [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: now + 60000 }],
+                    provision: async () => { bought.push('hetzner'); return { id: 'remote-1' }; },
+                    health: async () => ({ state: 'running' }), release: async () => {},
+                } };
+                // The compute owner sees the requester's lent worker as community, with one free slot.
+                const desks = { enabled: true, hosts: async () => [{ ...host(W, 'community'), free_ram_mb: 4096 }, busy('user-owned')] };
+                const ownedOffers = async () => {
+                    if (c.owned === 'fails') throw Object.assign(new Error('Network answered HTTP 503'), { code: 'run.dispatch.no_offers' });
+                    if (c.owned === 'theirs') return [offer(ids.newId('user'))];
+                    if (c.owned === 'other-class') return [offer(requester, { capabilities: ['worker:code'] })];
+                    return [offer(requester)];
+                };
+                await t.db.query(`INSERT INTO run_jobs (id, project_id, requester, idempotency_key, class, job, ttl_ms, state, created_at, updated_at)
+                    VALUES ($1, 'proj_1', $2, 'idem-own', 'browser', $3, 3600000, 'queued', $4, $4)`,
+                [ids.newId('job'), 'user:' + requester, JSON.stringify({ requirements: { kind: 'run.browser', mobility: 'job', latency_class: 'background', objective: c.objective || 'balanced', trust: c.trust } }), now - 60000]);
+                await createBroker({ db: t.db, config, adapters, desks, ownedOffers, choices: createPlacementChoices({ db: t.db, now: () => now }), now: () => now, log: { warn() {} } }).tick();
+                if (bought.length !== (c.rented ? 1 : 0)) wrong.push(`${c.name}: rented ${bought.length}`);
+                else console.log('ok -', c.name);
+            } catch (e) { wrong.push(`${c.name}: ${e.message}`); } finally { await t.close(); }
+        }
+    }
+
+    // The same job through the real job placer: its list of people's own machines (Network's internal read) is what
+    // the broker counts, and the placer does place the job on the requester's worker the broker left unrented for.
+    {
+        const t = await testDb();
+        try {
+            const { createPlacement } = require('../server/dispatch/placement');
+            const W = ids.newId('device'), requester = ids.newId('user');
+            const own = { offer_id: 'node:' + W, node_id: W, kind: 'node', region: 'eu', trust: 'user-owned', owner: requester, capabilities: ['worker:browser'],
+                health: { status: 'up', checked_at: new Date(now).toISOString() }, pricing: { model: 'prepaid' }, updated_at: new Date(now).toISOString() };
+            const fetchImpl = async (url) => {
+                if (String(url).endsWith('/oauth/token')) return { ok: true, status: 200, json: async () => ({ access_token: 't', expires_in: 300, token_type: 'Bearer' }) };
+                if (String(url).includes('trust=user-owned')) return { ok: true, status: 200, json: async () => ({ offers: [own] }) };
+                return { ok: true, status: 200, json: async () => ({ offers: [] }) };
+            };
+            const placer = createPlacement({ config: { network: { url: 'https://network.invalid', internalUrl: 'http://network.invalid' }, oauth: { clientId: 'run', clientSecret: 'secret-not-real' },
+                dispatch: { offersTtlMs: 0, timeoutMs: 1000 }, compute: {} }, now: () => now, fetchImpl, choices: createPlacementChoices({ db: t.db, now: () => now }), log: { warn() {}, debug() {} } });
+            const requirements = { kind: 'run.browser', mobility: 'job', latency_class: 'background', objective: 'balanced', trust: ['user-owned', 'first-party'] };
+            const bought = [];
+            const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, job_pool: 'p',
+                inventory: { [W]: { pool: 'p', ram_mb: 4096, region: 'eu', hourly: 0.02, currency: 'USD' } },
+                pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2 } },
+                providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+            const adapters = { hetzner: {
+                quote: async () => [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: now + 60000 }],
+                provision: async () => { bought.push('hetzner'); return { id: 'remote-1' }; },
+                health: async () => ({ state: 'running' }), release: async () => {},
+            } };
+            const desks = { enabled: true, hosts: async () => [{ ...host(W, 'community'), free_ram_mb: 4096 }, busy('user-owned')] };
+            const job = ids.newId('job');
+            await t.db.query(`INSERT INTO run_jobs (id, project_id, requester, idempotency_key, class, job, ttl_ms, state, created_at, updated_at)
+                VALUES ($1, 'proj_1', $2, 'idem-own', 'browser', $3, 3600000, 'queued', $4, $4)`, [job, 'user:' + requester, JSON.stringify({ requirements }), now - 60000]);
+            await createBroker({ db: t.db, config, adapters, desks, ownedOffers: () => placer.ownedOffers(), choices: createPlacementChoices({ db: t.db, now: () => now }), now: () => now, log: { warn() {} } }).tick();
+            assert.deepEqual(bought, [], 'the requester\'s own worker serves the job: no rental');
+            const chosen = await placer.choose({ id: job, class: 'browser', requester: 'user:' + requester, job: { requirements } });
+            assert.equal(chosen && chosen.node_id, W, 'the job placer places the job on that worker');
+            console.log('ok - the broker counts the requester\'s own worker from the job placer\'s own list, where the placer places the job');
+        } catch (e) { wrong.push('own worker through the job placer: ' + e.message); } finally { await t.close(); }
     }
 
     assert.deepEqual(wrong, [], 'every scenario rents exactly when the waiting person could use the rental');
