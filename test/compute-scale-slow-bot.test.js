@@ -13,8 +13,8 @@ const { createPlacementChoices } = require('../server/placement-choices');
 (async () => {
     const start = Date.UTC(2026, 11, 22);
     const OWNER = ids.newId('user');
-    // The waiting people chose community machines: a rental joins as the compute owner's machine, which Bot shows them as
-    // community by default, so only then can it serve them (compute-scale-person-choice.test.js covers the choice).
+    // The waiting people chose community machines, so a free community desk may serve them too; a rental (official, so
+    // first-party to them) serves them either way (compute-scale-person-choice.test.js covers the choice).
     const optIn = (db, ...who) => Promise.all(who.map((p) => db.query('INSERT INTO run_placement_choices (subject, community, updated_at) VALUES ($1, true, $2)', [p, start])));
     const scenarios = [
         // Bot does not answer: every call ends at the client's 35 s timeout with a retryable error.

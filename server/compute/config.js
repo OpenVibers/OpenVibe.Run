@@ -25,12 +25,7 @@ function loadCompute(env) {
     }
     return { enabled:env.RUN_COMPUTE_ENABLED==='1', dry_run:env.RUN_COMPUTE_DRY_RUN!=='0', pools, inventory, providers,
         operators:(env.RUN_COMPUTE_OPERATORS || '').split(',').map(s=>s.trim()).filter(Boolean),
-        owner:env.RUN_COMPUTE_OWNER || '',
-        // Bot lists RUN_COMPUTE_OWNER in BOT_FIRST_PARTY_DESK_OWNERS, so its lent machines (rentals too) are first-party
-        // to other people. Read only while none of that owner's machines is in a waiting person's view; off: community.
-        // It is bound to the owner it was set beside (the environment's RUN_COMPUTE_OWNER): the live owner setting can
-        // name someone else, whom Bot need not list, and then a rental is community to other people again.
-        owner_first_party:env.RUN_COMPUTE_OWNER_FIRST_PARTY==='1'?String(env.RUN_COMPUTE_OWNER || '').replace(/^user:/,''):'', job_pool:env.RUN_COMPUTE_JOB_POOL || '', tick_ms:30000,
+        owner:env.RUN_COMPUTE_OWNER || '', job_pool:env.RUN_COMPUTE_JOB_POOL || '', tick_ms:30000,
         eur_usd:Number(env.RUN_COMPUTE_EUR_USD) || 1.08 };
 }
 module.exports={loadCompute};

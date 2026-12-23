@@ -56,9 +56,6 @@ TierHive (`tierhive`, 12-05) quotes from its public price feed; `RUN_COMPUTE_TIE
 - `RUN_COMPUTE_ENABLED=1` enables pool reconciliation; `RUN_COMPUTE_DRY_RUN=0` permits provision.
   Dry run defaults on. Cleanup of already-created rentals continues when either switch is disabled.
 - `RUN_COMPUTE_OWNER` is the Network subject whose Bot host list the operator manages.
-- `RUN_COMPUTE_OWNER_FIRST_PARTY=1` says Bot lists that owner in `BOT_FIRST_PARTY_DESK_OWNERS` (default off:
-  community, Bot's default). Run reads it only while no machine of the owner is in a waiting person's view. It names
-  the environment's `RUN_COMPUTE_OWNER`: while the live owner setting names anyone else, it is off for them.
 - `RUN_COMPUTE_OPERATORS` is a comma-separated allowlist of Network user subject ids.
 - For each provider prefix `RUN_COMPUTE_HETZNER_`, `RUN_COMPUTE_OVH_`, `RUN_COMPUTE_VAST_`,
   `RUN_COMPUTE_RUNPOD_`, set `KEY`, `MONTHLY_CAP`, `CURRENCY`, and `IMAGE`. Cap is a decimal
@@ -119,20 +116,19 @@ their requirements allow it), and their own lent machine is theirs whatever they
 may use a machine the compute owner sees as community only if its person chose community machines, or if the job
 names `user-owned` and Network's list of people's own machines (the one the job placer reads) says the machine is the
 requester's and runs the job's class; that list unreadable leaves the job out of the pass.
-A rental is bought only for a wait it could serve, judged as placement will judge it: it joins as the compute owner's
-own machine, so it is theirs to the compute owner and, to anyone else, what Bot calls the compute owner's lent machines:
-first-party when Bot lists that owner in `BOT_FIRST_PARTY_DESK_OWNERS`, community otherwise (Bot's default). Run reads
-that from the waiting person's own view of the compute owner's machines (the ones the compute owner's view calls its own,
-its bound rentals among them; a rental bound under a former owner is not one), Bot's
-own answer; with none of them in view (an empty pool) it is first-party when `RUN_COMPUTE_OWNER_FIRST_PARTY=1` was set
-beside that very owner, else community. A session whose person did not choose community machines, or whose requirements
-leave that class out, therefore never pays for a rental placement would refuse it, and a wait no free slot and no rental
+A rental is bought only for a wait it could serve, judged as placement will judge it: Bot pairs a rental for the
+compute owner and marks it official from its first minute, and Bot gives a lent machine its trust from that mark alone,
+so a rental is the compute owner's own machine to them and first-party to anyone else, whatever the compute owner's
+other machines (or a rental bound under a former owner) look like in that person's view. A person who did not choose
+community machines is therefore served by a rental; a session whose requirements leave first-party out (or, for the
+compute owner, user-owned) never pays for one, and a wait no free slot and no rental
 can serve is no demand: it neither rents nor keeps an idle rental from draining. A pool never places a desk on a host
 whose trust class is not one Bot gives (`user-owned`, `first-party`, `community`).
 A slot serves a wait only if placement could choose it for that wait: its region, price ceiling, strategy and
 owner count, so a free desk outside a wait's region never stands in for the rental that wait needs. A job's
-worker (its own one or any other) is in the region its node offer from Network states, as the job placer reads it;
-those offers unreadable leave a job that names a region out of the pass.
+worker (its own one or any other) is in the region and has the free memory its node offer from Network states
+(`capacity.memory.available_mb`; the inventory note only where it states none), as the job placer reads it; those offers
+unreadable leave every job out of the pass.
 A person's machines or choice that cannot be read leave that wait out of the pass: an error never rents, at any
 wait target (0 included). Bot's 404, a reply without a host list, or a host entry Run cannot read (a machine id that
 is not Bot's `dev_…` id, such as a blank or padded one, a machine listed twice, an unknown trust class, no free count)
