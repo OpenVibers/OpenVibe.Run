@@ -168,9 +168,11 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         return row && row.actor_id ? profiles.lock(row.owner, row.actor_id, async () => finishLocked(await store.get(db, row.id), reason, detail, options)) : finishLocked(row, reason, detail, options);
     }
     /** Close the session's desk now. → false when Bot did not confirm it; an ended row then keeps the desk for the
-     *  bounded cleanup lane, so the failed close is retried and shows in the session's status until it is done. */
+     *  bounded cleanup lane, so the failed close is retried and shows in the session's status until it is done.
+     *  Only Bot's own bot.lease_not_found counts as closed (exactAbsence, as in the lane): a host whose Link is not
+     *  connected answers 404 bot.device_not_found and keeps its lease, so that is a close still to do. */
     async function releaseDesk(row) {
-        try { await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id }); return true; }
+        try { await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id, exactAbsence: true }); return true; }
         catch (e) {
             log.warn(`[Run] session ${row.id}: the desk did not end cleanly (${e.code || e.message})`);
             await store.retainDeskCleanup(db, row, now() + DESK_CLEANUP_RETRY_MS).catch(() => {});

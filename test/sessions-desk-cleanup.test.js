@@ -4,12 +4,29 @@
 const assert = require('node:assert/strict');
 const { ids } = require('openvibe-contracts');
 const { boot, check, done } = require('./helpers/app');
-const { DeskError } = require('../server/sessions/desks');
+const { createDeskClient, DeskError } = require('../server/sessions/desks');
 
 (async () => {
     const machine = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2D';
     const leases = new Map(), endCalls = [];
-    let botDown = false;
+    let botDown = false, viaBot = false, hostOffline = false;
+    // Bot's own desk-lease routes (OpenVibe.Bot server/api/desk-leases.js leaseFor) over the real desk client: a host
+    // whose Link is not connected is no machine for the person (404 bot.device_not_found), and its lease stays.
+    const bot = createDeskClient({
+        config: { oauth: { clientId: 'run', clientSecret: 'fixture-only' }, network: { internalUrl: 'https://net.test' },
+            dispatch: { botUrl: 'https://bot.test', botAudience: 'openvibe.bot', timeoutMs: 1000 } },
+        fetchImpl: async (url, init = {}) => {
+            if (url.endsWith('/oauth/token')) return Response.json({ access_token: 'fixture-token', token_type: 'Bearer', expires_in: 3600 });
+            const m = /\/api\/v1\/machines\/[^/]+\/desk-leases\/([^/?]+)$/.exec(url);
+            if (!m) return Response.json({ code: 'not_found' }, { status: 404 });
+            if (hostOffline) return Response.json({ code: 'bot.device_not_found', detail: 'no such machine for you' }, { status: 404 });
+            const desk = decodeURIComponent(m[1]);
+            const lease = leases.get(desk);
+            if (!lease) return Response.json({ code: 'bot.lease_not_found', detail: 'no such desk lease for you' }, { status: 404 });
+            if (init.method === 'DELETE') { leases.delete(desk); return Response.json({ machine_id: machine, desk, ended: true, stopped: true }); }
+            return Response.json({ ...lease, machine_id: machine, shared: false });
+        },
+    });
     const desks = {
         enabled: true, fencesDispatch: true, status: () => ({ enabled: true }),
         async hosts() { return [{ machine_id: machine, trust: 'first-party', shared: true, online: true, free: 3 }]; },
@@ -18,8 +35,9 @@ const { DeskError } = require('../server/sessions/desks');
             return options?.dispatch ? (await options.dispatch(send)).response : send();
         },
         async get(host, desk) { return leases.get(desk) || null; },
-        async end(host, desk) {
+        async end(host, desk, subject, options) {
             endCalls.push(desk);
+            if (viaBot) return bot.end(host, desk, subject, options);
             if (botDown) throw new DeskError(503, 'run.session.bot_unavailable', 'Bot did not answer', { retryable: true });
             return leases.delete(desk) ? { ended: true, stopped: true } : null;
         },
@@ -97,6 +115,26 @@ const { DeskError } = require('../server/sessions/desks');
         assert.ok(t.logs.some(l => l.includes(id) && l.includes('did not close after 6 tries')));
         botDown = false;
         leases.delete(desk);
+    });
+
+    await check('a desk whose host is offline at Stop is not taken for closed: it is kept and closed once the host is back', async () => {
+        const { id, status, end } = await running();
+        const desk = (await sessions.get(id)).desk;
+        viaBot = true; hostOffline = true;
+        try {
+            const stopped = await end();
+            assert.equal(stopped.status, 200, stopped.text);
+            assert.equal(stopped.json.state, 'ended');
+            assert.ok(leases.has(desk), 'Bot still holds the lease: nothing deleted it');
+            assert.match(stopped.json.end.detail, /still being closed/, 'a machine Bot cannot reach did not confirm the close');
+            assert.ok((await sessions.get(id)).desk_cleanup_after > 0, 'the desk is kept for the cleanup lane');
+
+            hostOffline = false;
+            await pass(id);
+            assert.ok(!leases.has(desk), 'the lane closed the desk once its host was back');
+            assert.doesNotMatch(String((await status()).end.detail), /closed/);
+            assert.equal((await sessions.get(id)).desk_cleanup_after, null);
+        } finally { viaBot = false; hostOffline = false; }
     });
 
     await t.close();
