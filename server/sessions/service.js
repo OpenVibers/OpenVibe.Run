@@ -49,6 +49,19 @@ const SOURCE = 'openvibe-run.session';
 const STILL_MIN_MS = 1000;
 const STILL_WIDTH = 640;
 
+// Plan 282: a machine is picked by its id, but a person tells their machines apart by name. When the asked machine's
+// name (case and extra spaces ignored) is also another of the person's machines' name, Run refuses instead of
+// guessing, the same as OpenVibe.Computer's start card, so a caller of the API gets the same protection.
+const nameKey = (n) => (typeof n === 'string' ? n.trim().replace(/\s+/g, ' ').toLowerCase() : '');
+function sharedName(hosts, machine) {
+    const own = (hosts || []).filter((h) => h && h.trust === 'user-owned' && !h.shared && typeof h.machine_id === 'string');
+    const asked = own.find((h) => h.machine_id === machine);
+    const key = asked && nameKey(asked.name);
+    if (!key) return null;
+    return own.some((h) => h.machine_id !== machine && nameKey(h.name) === key) ? asked.name.trim().replace(/\s+/g, ' ').slice(0, 80) : null;
+}
+const AMBIGUOUS = (name) => `Two of your machines are named "${name}". Rename one in OpenVibe.Link, then ask again.`;
+
 class SessionError extends Error {
     constructor(status, code, detail) { super(detail || code); this.status = status; this.code = code; this.detail = detail; }
 }
@@ -139,6 +152,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
                 if (earlier.request_digest !== digest) throw new SessionError(409, 'run.idempotency.conflict', 'that idempotency key was used with another request');
                 return { row: await store.get(db, earlier.id), created: false };
             }
+        }
+        if (body.machine && desks.enabled) {
+            // Bot not answering is no refusal here: placement asks again and checks the same thing before any lease.
+            const hosts = await hostsFor(bare(owner), kind).catch(() => null);
+            const name = hosts && sharedName(hosts, body.machine);
+            if (name) throw new SessionError(409, 'run.session.machine_ambiguous', AMBIGUOUS(name));
         }
         if ((await store.openCount(db, owner)) >= maxOpen) throw new SessionError(429, 'run.session.limit', `at most ${maxOpen} sessions at once: end one first`);
         const at = now();
@@ -644,6 +663,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (now() - row.created_at >= row.ttl_s * 1000) return finish(row, 'unplaceable', 'no machine had room before the session\'s time ran out', { release: false });
         let hosts;
         try { hosts = await hostsFor(bare(row.owner), row.kind); } catch (e) { if (!e.retryable) log.warn(`[Run] session ${row.id}: desk hosts: ${e.code}`); return row; }
+        const ambiguous = row.machine_asked && sharedName(hosts, row.machine_asked);
+        if (ambiguous) return finish(row, 'unplaceable', AMBIGUOUS(ambiguous), { release: false });
         hosts = hosts.filter((h) => isolated(row, h));
         if (broker) hosts = await broker.available(hosts);
         let list = candidates(row, hosts, await placementChoices.allowsCommunity(bare(row.owner)));

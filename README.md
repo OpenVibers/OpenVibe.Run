@@ -153,7 +153,9 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
 - **Placement.** The request's own `machine`, or nowhere. Otherwise the hosts Bot lists for the person: online with
   room, in the trust classes the requirements allow (first-party, then community, by default; user-owned only when
   the requirements name it), most free desks first. A full host is skipped; with none, the session waits `placing`
-  until its `ttl_s`, then ends `unplaceable`.
+  until its `ttl_s`, then ends `unplaceable`. A `machine` whose name (case and extra spaces ignored) another of the
+  person's own machines also has is refused `409 run.session.machine_ambiguous` rather than guessed; a placing
+  session that meets such a clash ends `unplaceable` before any desk is leased (plan 282).
 - **Its life.** `ttl_s` (default 3600) bounds it. `idle_s` (default 900) without a command ends it. Every
   `RUN_SESSION_LEASE_CHECK_MS` (30 s) Run asks Bot whether the desk is still leased: a host that dropped it ends the
   session `host_lost`. A person holds `RUN_SESSIONS_PER_PERSON` (3) at once.
