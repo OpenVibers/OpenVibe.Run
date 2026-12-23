@@ -839,6 +839,30 @@ async function main() {
             assert.strictEqual(bot.callsOf('POST', '/api/v1/jobs').length, posted + 2, 'the held job is sent once a slot frees');
         });
 
+        await check('a job already running when the offer was reported is not subtracted from free slots again', async () => {
+            await t.db.exec("UPDATE run_jobs SET state = 'succeeded' WHERE state IN ('placed', 'running')");
+            const project = PROJECT();
+            t.setOffers([offer({ offer_id: 'off_before_report', capacity: { workers: { function: 2 } }, updated_at: new Date(Date.now() - 60_000).toISOString() })]);
+            const first = await submit({}, { project });
+            await t.dispatch.poll();
+            const placedAt = Number(await t.db.value("SELECT (job->>'placed_at')::bigint FROM run_jobs WHERE id = $1", [first.id]));
+            assert.ok(Number.isFinite(placedAt) && placedAt > 0, 'first job has a stable placed_at');
+            await new Promise((r) => setTimeout(r, 20));
+            const reportAt = placedAt + 5;
+            // A fresh report already reflects the running job: one of its two slots is free, not zero.
+            t.setOffers([offer({ offer_id: 'off_after_report', capacity: { workers: { function: 1 } }, updated_at: new Date(reportAt).toISOString() })]);
+            await t.dispatch.poll();                       // mirroring bumps run_jobs.updated_at, not placed_at
+            const second = await submit({}, { project });
+            const polled = await t.dispatch.poll();
+            const placed = polled.find((a) => a.job_id === second.id);
+            assert.strictEqual(placed.state, 'placed', 'the pre-report running job does not eat the freshly reported free slot');
+            assert.strictEqual(placed.node_id, DEVICE);
+            const row = await t.db.maybe("SELECT state, node_id, (job->>'placed_at')::bigint AS placed_at FROM run_jobs WHERE id = $1", [second.id]);
+            assert.strictEqual(row.state, 'placed');
+            assert.ok(Number(row.placed_at) >= reportAt);
+            await t.db.exec("UPDATE run_jobs SET state = 'succeeded' WHERE state IN ('placed', 'running')");
+        });
+
         await check('a full pinned machine queues the next pinned job until its slot frees', async () => {
             await t.db.exec("UPDATE run_jobs SET state = 'succeeded' WHERE state IN ('placed', 'running')");
             const ada = ids.newId('user');

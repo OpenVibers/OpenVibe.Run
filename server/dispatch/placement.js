@@ -222,21 +222,22 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
     /**
      * Adjust candidate offers' free worker slots against the jobs Run has placed since the offer was reported.
      * platform.resource-offer@1 defines capacity.workers as free slots at updated_at; jobs already active when the
-     * machine reported are reflected in that number, so only Run's placed/running jobs at or after updated_at are
-     * subtracted (and offers without updated_at count all active jobs, the older total-slots assumption).
+     * machine reported are reflected in that number. Compare the offer's report time with the job's stable
+     * placed_at (never updated_at, which mirroring bumps on every poll), so only jobs Run placed at or after the
+     * report are subtracted (an offer without updated_at counts all active jobs).
      */
     async function withCapacity(list, row) {
         if (!db) return list;
         const capped = list.some((o) => o && o.kind === 'node' && o.capacity && o.capacity.workers && Number.isInteger(o.capacity.workers[row.class]));
         if (!capped) return list;
-        const active = await db.many("SELECT node_id, class, updated_at FROM run_jobs WHERE state IN ('placed', 'running') AND node_id IS NOT NULL");
+        const active = await db.many("SELECT node_id, class, COALESCE((job->>'placed_at')::bigint, 0) AS placed_at FROM run_jobs WHERE state IN ('placed', 'running') AND node_id IS NOT NULL");
         return list.map((o) => {
             if (!o || o.kind !== 'node' || !o.capacity || !o.capacity.workers) return o;
             const slots = o.capacity.workers[row.class];
             if (!Number.isInteger(slots)) return o;
             const reportedAt = Date.parse(o.updated_at || '');
             const used = active.filter((r) => r.node_id === o.node_id && r.class === row.class
-                && (!Number.isFinite(reportedAt) || Number(r.updated_at) >= reportedAt)).length;
+                && (!Number.isFinite(reportedAt) || Number(r.placed_at) >= reportedAt)).length;
             const free = Math.max(0, slots - used);
             if (free === slots) return o;
             return { ...o, capacity: { ...o.capacity, workers: { ...o.capacity.workers, [row.class]: free } } };
