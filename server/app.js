@@ -213,6 +213,16 @@ function createApp(opts = {}) {
         res.setHeader('Link', agentLinks('/updates'));
         res.type('html').send(home.renderUpdates({ config }));
     });
+    // The workflows Run runs (plan new 337): built from the plays it lists, each with whether this deployment can run
+    // it now (the job loop, the dispatcher, the matchmaker), what it needs, and how it is billed.
+    app.get('/workflows', (req, res, next) => {
+        res.vary('Accept');
+        if (wantsTwin(req)) return next();
+        res.setHeader('Content-Security-Policy', home.HOME_CSP);
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        res.setHeader('Link', agentLinks('/workflows'));
+        res.type('html').send(require('./web/workflows').renderWorkflows({ config, dispatch }));
+    });
     { const legal = require('openvibe-shared/legal');
       // Shared's legal template starts the navbar without links, so /terms and /privacy showed its fallback
       // (Home, My Account, Themes) instead of Run's own pages. Add Run's list to that init call.
@@ -239,7 +249,7 @@ function createApp(opts = {}) {
     // twin) and only a twin request reaches this renderer; before the fallback, so an unknown .md is a 404.
     require('openvibe-shared/agent-layer').mount(app, {
         descriptor: require('./agent-descriptor'),
-        render: require('./agent-pages').createAgentPages({ config }).renderPublicPage,
+        render: require('./agent-pages').createAgentPages({ config, dispatch }).renderPublicPage,
     });
     app.get('/llms.txt', (req, res) => res.type('text/plain').set('Cache-Control', 'public, max-age=3600').send(discovery.llmsTxt(config)));
     app.get('/llms-full.txt', (req, res) => res.type('text/plain').set('Cache-Control', 'public, max-age=3600').send(discovery.llmsFull(config)));
