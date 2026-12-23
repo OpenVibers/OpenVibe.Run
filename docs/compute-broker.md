@@ -56,6 +56,8 @@ TierHive (`tierhive`, 12-05) quotes from its public price feed; `RUN_COMPUTE_TIE
 - `RUN_COMPUTE_ENABLED=1` enables pool reconciliation; `RUN_COMPUTE_DRY_RUN=0` permits provision.
   Dry run defaults on. Cleanup of already-created rentals continues when either switch is disabled.
 - `RUN_COMPUTE_OWNER` is the Network subject whose Bot host list the operator manages.
+- `RUN_COMPUTE_OWNER_FIRST_PARTY=1` says Bot lists that owner in `BOT_FIRST_PARTY_DESK_OWNERS` (default off:
+  community, Bot's default). Run reads it only while no machine of the owner is in a waiting person's view.
 - `RUN_COMPUTE_OPERATORS` is a comma-separated allowlist of Network user subject ids.
 - For each provider prefix `RUN_COMPUTE_HETZNER_`, `RUN_COMPUTE_OVH_`, `RUN_COMPUTE_VAST_`,
   `RUN_COMPUTE_RUNPOD_`, set `KEY`, `MONTHLY_CAP`, `CURRENCY`, and `IMAGE`. Cap is a decimal
@@ -117,8 +119,9 @@ may use a machine the compute owner sees as community only if its person chose c
 A rental is bought only for a wait it could serve, judged as placement will judge it: it joins as the compute owner's
 own machine, so it is theirs to the compute owner and, to anyone else, what Bot calls the compute owner's lent machines:
 first-party when Bot lists that owner in `BOT_FIRST_PARTY_DESK_OWNERS`, community otherwise (Bot's default). Run reads
-that from the waiting person's own view of the compute owner's machines (its own ones and every bound rental); with
-none of them in view it is community. A session whose person did not choose community machines, or whose requirements
+that from the waiting person's own view of the compute owner's machines (its own ones and every bound rental), Bot's
+own answer; with none of them in view (an empty pool) it is first-party when `RUN_COMPUTE_OWNER_FIRST_PARTY=1`, else
+community. A session whose person did not choose community machines, or whose requirements
 leave that class out, therefore never pays for a rental placement would refuse it, and a wait no free slot and no rental
 can serve is no demand: it neither rents nor keeps an idle rental from draining. A pool never places a desk on a host
 whose trust class is not one Bot gives (`user-owned`, `first-party`, `community`).
@@ -129,8 +132,9 @@ wait target (0 included). Bot's 404, a reply without a host list, or a host entr
 is not Bot's `dev_…` id, such as a blank or padded one, a machine listed twice, an unknown trust class, no free count)
 is such an error, never "no machines", and a compute owner's view that cannot be read skips the pass's scaling. Each
 pool's waits are read again when that pool is counted, after the pass has read people's machines, and the pool is
-counted again right before the purchase: a rental is bought only while the wait it is for is still the oldest one no
-free slot serves. A wait cancelled, ended or placed meanwhile buys nothing, nor does a wait an older wait's ended
+counted again right before the purchase, every waiting person's choice read afresh (never the pass's earlier answer or
+a cached one): a rental is bought only while the wait it is for is still the oldest one no free slot serves, so a person
+who chose community machines meanwhile is matched to a free community slot instead. A wait cancelled, ended or placed meanwhile buys nothing, nor does a wait an older wait's ended
 request has left a free slot to. A rental is bought to the requirements and strategy
 of the oldest wait no free slot serves, never of an older wait a free slot already serves. The same tick stops rentals
 at their deadline and cap, so it reads people's machines from Bot for at most 30 s a pass, every pool together, and

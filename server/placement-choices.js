@@ -13,7 +13,7 @@
  * /api/v1/me/placement); a job or session with no person behind it (a service's own work) never goes to one. Your own
  * machines (user-owned) are yours either way.
  *
- *   get(subject, { strict }?) → { community, updated_at }      allowsCommunity(subject) → boolean      set(subject, community)
+ *   get(subject, { strict, fresh }?) → { community, updated_at }      allowsCommunity(subject) → boolean      set(subject, community)
  */
 const { createContributorChoices } = require('./contributor-choices');
 const SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -23,11 +23,12 @@ function createPlacementChoices({ db, now = () => Date.now(), ttlMs = 30_000 }) 
     const contributors = createContributorChoices({ db, now });
     // strict: a read that fails throws instead of answering "official machines only" (the compute autoscaler must not
     // rent a machine because a choice could not be read); placement keeps the safe answer.
-    async function get(subject, { strict = false } = {}) {
+    // fresh: past the cache, as the database has it now (the autoscaler's recount right before a purchase).
+    async function get(subject, { strict = false, fresh = false } = {}) {
         const s = String(subject || '').replace(/^user:/, '');
         if (!db || !SUBJECT.test(s)) return { community: false, updated_at: null };
         const hit = cache.get(s);
-        if (hit && hit.at > now() - ttlMs) return hit.v;
+        if (!fresh && hit && hit.at > now() - ttlMs) return hit.v;
         let row;
         try { row = await db.maybe('SELECT community, updated_at FROM run_placement_choices WHERE subject = $1', [s]); } catch (e) {
             if (strict) throw e;

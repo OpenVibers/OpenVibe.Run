@@ -117,13 +117,18 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   // How a rental would look to this waiting person, once it serves: it joins as the compute owner's own machine (docs
   // compute-broker.md), so it is theirs to the compute owner, and to anyone else what Bot calls the compute owner's lent
   // machines (first-party when Bot lists that owner among its first-party desk owners, community otherwise). That is read
-  // from this person's own view of the compute owner's machines; with none of them in it, Bot's default, community.
+  // from this person's own view of the compute owner's machines, which is Bot's own answer and wins. With none of them
+  // in it (an empty pool), it is the trust the operator configured for the compute owner (RUN_COMPUTE_OWNER_FIRST_PARTY=1
+  // when Bot lists them in BOT_FIRST_PARTY_DESK_OWNERS), else Bot's default, community.
   const rentalTrust=(s,hosts)=>{
    if(bare(s.owner)===bare(cfg.owner)) return 'user-owned';
    const seen=new Set(hosts.filter(h=>h && ownerMachines.has(h.machine_id)).map(h=>h.trust));
+   if(!seen.size) return cfg.owner_first_party===true?'first-party':'community';
    return seen.size===1 && seen.has('first-party')?'first-party':'community';
   };
-  const chose=(owner)=>{const k=bare(owner);if(!opted.has(k))opted.set(k,placementChoices.get(k,{strict:true}).then(c=>Boolean(c && c.community)));return opted.get(k);};
+  // A person's choice, read once per count. The recount right before a purchase (pass.fresh) reads it afresh, past
+  // placement's cache too: a person who chose community machines meanwhile may now be served by a free community slot.
+  const chose=(owner)=>{const k=bare(owner);if(!opted.has(k))opted.set(k,placementChoices.get(k,{strict:true,fresh:pass.fresh===true}).then(c=>Boolean(c && c.community)));return opted.get(k);};
   const items=[],unknown=new Set(),unrentable=new Set();
   for(const s of waiting) {
    if(at-Number(s.created_at)<target)continue;
@@ -366,12 +371,13 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    const at=pass.at;
    // The pool's machines, its demand now and what scale() makes of them. Counted here and again right before any
    // purchase: the quotes take time, and a wait that ends meanwhile can free a slot for the wait a rental was for.
-   const count=async()=>{
+   // fresh (the recount before a purchase): every waiting person's choice is read again, never the pass's earlier answer.
+   const count=async(fresh=false)=>{
     const all=await inventory(hosts,cfg.owner);
     const rows=(await live()).filter(r=>r.pool===id);
     const ms=all.filter(m=>m.pool===id || rows.some(r=>r.machine===m.id));
     for(const r of rows) if(!ms.some(m=>m.id===r.machine)) ms.push({id:r.id,state:'provisioning',health:'starting',sessions:null});
-    const counted=await eligibleCapacity({...p,id},ms,await waitingIn(id,p),at,pass);
+    const counted=await eligibleCapacity({...p,id},ms,await waitingIn(id,p),at,fresh?{...pass,opted:new Map(),fresh:true}:pass);
     return {rows,ms,counted,desired:scale(p,counted.machines,counted.waiting,{now:at})};
    };
    const {rows,ms,counted,desired}=await count();
@@ -386,7 +392,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    const lead=counted.lead;
    const need=obj(lead?.requirements) || {};
    const stillShort=async(w)=>{
-    const again=await count();
+    const again=await count(true);
     const l=again.counted.lead;
     return Boolean(l && l.job===w.job && l.id===w.id) && again.desired.actions.some(x=>x.action==='provision' && x.reason!=='minimum warm pool');
    };

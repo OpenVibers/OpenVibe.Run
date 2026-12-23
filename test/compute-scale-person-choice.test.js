@@ -299,6 +299,82 @@ const { createDeskClient } = require('../server/sessions/desks');
             console.log('ok - a choice that cannot be read is an error to the autoscaler and is never cached');
         } catch (e) { wrong.push('strict choice read: ' + e.message); } finally { await t.close(); }
     }
+    // Review 178f5bc5 point 2: a person who chooses community machines while the quotes are read is matched, in the
+    // recount right before the purchase, to the free community desk: that recount reads the choice afresh, never the
+    // pass's earlier answer nor placement's 30 s cache, so nothing is bought. Opting in through Run (the cache cleared)
+    // and through another Run process (only the database changed) alike.
+    for (const via of ['run', 'another process']) {
+        const t = await testDb();
+        try {
+            const person = ids.newId('user');
+            const bought = [];
+            const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER,
+                inventory: { [M]: { pool: 'p', ram_mb: 4096, region: 'eu', hourly: 0.02, currency: 'USD' } },
+                pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2 } },
+                providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+            const choices = createPlacementChoices({ db: t.db, now: () => now });
+            const adapters = { hetzner: {
+                quote: async () => {
+                    if (via === 'run') await choices.set(person, true);
+                    else await t.db.query('INSERT INTO run_placement_choices (subject, community, updated_at) VALUES ($1, true, $2)', [person, now]);
+                    return [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: now + 60000 }];
+                },
+                provision: async () => { bought.push('hetzner'); return { id: 'remote-1' }; },
+                health: async () => ({ state: 'running' }), release: async () => {},
+            } };
+            const desks = { enabled: true, hosts: async (subject) => String(subject).replace(/^user:/, '') === OWNER
+                ? [host(M, 'community'), busy('user-owned')] : [host(M, 'community'), busy('first-party')] };
+            await t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool)
+                VALUES ('ses_wait', $1, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $2, $2, 'p')`, ['user:' + person, now - 60000]);
+            await createBroker({ db: t.db, config, adapters, desks, choices, now: () => now, log: { warn() {} } }).tick();
+            assert.deepEqual(bought, [], 'the late opt-in lets the free community desk serve the wait; nothing is bought');
+            const why = await t.db.many("SELECT detail FROM run_compute_journal WHERE event='scale.decision'");
+            assert.ok(why.some((r) => (typeof r.detail === 'string' ? JSON.parse(r.detail) : r.detail).result.reason === 'the shortfall ended before the purchase'), 'the recount saw the shortfall end');
+            console.log(`ok - a person who opts in (through ${via}) while quotes are read buys no rental: the recount reads the choice afresh`);
+        } catch (e) { wrong.push(`late opt-in through ${via}: ` + e.message); } finally { await t.close(); }
+    }
+
+    // Review 178f5bc5 point 3: an empty pool (no machine of the compute owner in anyone's view), min_warm 0, an opted-out
+    // person. With RUN_COMPUTE_OWNER_FIRST_PARTY=1 (Bot lists the compute owner as a first-party desk owner) a rental is
+    // first-party to them and serves the wait; off (the default, Bot's default) it is community and buys nothing. Bot's
+    // own view of the compute owner's machines, when there is one, wins over the setting.
+    for (const c of [
+        { name: 'an empty pool rents for an opted-out person when the compute owner is configured first-party', firstParty: true, rented: true },
+        { name: 'an empty pool rents nothing for an opted-out person with the setting off (Bot\'s default, community)', firstParty: false, rented: false },
+        { name: 'Bot showing the compute owner\'s machine as community wins over the setting', firstParty: true,
+            owner: [busy('user-owned')], person: [busy('community')], rented: false },
+        { name: 'an empty pool rents nothing for a person whose requirements leave first-party out, setting on', firstParty: true, trust: ['community'], rented: false },
+    ]) {
+        const t = await testDb();
+        try {
+            const person = ids.newId('user');
+            const bought = [];
+            const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, owner_first_party: c.firstParty, inventory: {},
+                pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2 } },
+                providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+            const adapters = { hetzner: {
+                quote: async () => [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: now + 60000 }],
+                provision: async () => { bought.push('hetzner'); return { id: 'remote-1' }; },
+                health: async () => ({ state: 'running' }), release: async () => {},
+            } };
+            const desks = { enabled: true, hosts: async (subject) => (String(subject).replace(/^user:/, '') === OWNER ? c.owner : c.person) || [] };
+            await t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool, requirements)
+                VALUES ('ses_wait', $1, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $2, $2, 'p', $3)`, ['user:' + person, now - 60000, c.trust ? JSON.stringify({ trust: c.trust }) : null]);
+            await createBroker({ db: t.db, config, adapters, desks, choices: createPlacementChoices({ db: t.db, now: () => now }), now: () => now, log: { warn() {} } }).tick();
+            if (bought.length !== (c.rented ? 1 : 0)) wrong.push(`${c.name}: rented ${bought.length}`);
+            else console.log('ok -', c.name);
+        } catch (e) { wrong.push(`${c.name}: ${e.message}`); } finally { await t.close(); }
+    }
+    {
+        const { loadCompute } = require('../server/compute/config');
+        try {
+            assert.equal(loadCompute({}).owner_first_party, false, 'off by default');
+            assert.equal(loadCompute({ RUN_COMPUTE_OWNER_FIRST_PARTY: 'true' }).owner_first_party, false, 'only 1 turns it on');
+            assert.equal(loadCompute({ RUN_COMPUTE_OWNER_FIRST_PARTY: '1' }).owner_first_party, true);
+            console.log('ok - RUN_COMPUTE_OWNER_FIRST_PARTY is off unless set to 1');
+        } catch (e) { wrong.push('owner trust switch: ' + e.message); }
+    }
+
     assert.deepEqual(wrong, [], 'every scenario rents exactly when the waiting person could use the rental');
     console.log('autoscaler counts only demand and capacity the waiting person can use: passed');
 })().catch((e) => { console.error(e); process.exitCode = 1; });
