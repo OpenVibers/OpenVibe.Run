@@ -121,6 +121,75 @@ const { createPlacementChoices } = require('../server/placement-choices');
             console.log('ok - slow reads in one pool do not starve another pool\'s overdue person');
         } catch (e) { wrong.push('starvation across pools: ' + e.message); } finally { await t.close(); }
     }
+    // Review (275de232), new spending regression: a pool's demand is what waits when that pool is counted and when its
+    // rental is bought, not what waited before the pass read anyone's machines. The later (job) pool's only queued job is
+    // cancelled while Bot is read for the earlier pool's person, or while the job pool's quotes are fetched: neither
+    // may buy a rental at min_warm=0. Controls: the same passes with the job still queued do rent for it.
+    for (const c of [
+        { name: 'a job cancelled while an earlier pool\'s person is read rents nothing for it', cancel: 'read', jobRents: false },
+        { name: 'a job cancelled while its pool\'s quotes are fetched rents nothing for it', cancel: 'quote', jobRents: false },
+        { name: 'a session ended while its pool\'s quotes are fetched rents nothing for it', cancel: 'quote-session', jobRents: false, sessionPool: true },
+        { name: 'control: a job still queued after the reads does rent', cancel: null, jobRents: true },
+        // One free machine in the job pool and two queued jobs: the older holds the machine, the newer is the one a rental
+        // is for. The older is cancelled during the read, so the machine serves the newer and nothing is bought for it.
+        { name: 'a job cancelled during the read frees its machine for the next job: no rental', cancel: 'read', freeDesk: true, jobRents: false },
+        { name: 'control: with both jobs still queued the second gets a rental', cancel: null, freeDesk: true, jobRents: true },
+        { name: 'control: a session still waiting after the quotes does rent', cancel: null, jobRents: true, sessionPool: true },
+    ]) {
+        const t = await testDb();
+        const clock = start;
+        const now = () => clock;
+        const person = ids.newId('user'), requester = ids.newId('user');
+        const pool = { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2 };
+        const desk = ids.newId('device');
+        const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, job_pool: 'b', pools: { a: { ...pool }, b: { ...pool } },
+            inventory: c.freeDesk ? { [desk]: { pool: 'b', ram_mb: 4096, region: 'eu', hourly: 0.02, currency: 'USD' } } : {},
+            providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+        const bought = [];
+        let quoting = null;
+        const adapters = { hetzner: {
+            quote: async () => {
+                if (quoting) await quoting();
+                return [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: clock + 3600000 }];
+            },
+            provision: async (q, { label }) => { bought.push(label); return { id: 'remote-' + bought.length }; },
+            health: async () => ({ state: 'running' }), release: async () => {},
+        } };
+        const job = ids.newId('job');
+        const cancelJob = () => t.db.query("UPDATE run_jobs SET state='cancelled' WHERE id=$1", [job]);
+        const desks = { enabled: true, hosts: async (subject) => {
+            const who = String(subject).replace(/^user:/, '');
+            if (who === OWNER) return c.freeDesk ? [{ machine_id: desk, trust: 'first-party', shared: true, online: true, free: 1, max_browser_desks: 2 }] : [];
+            if (who === person && c.cancel === 'read') await cancelJob();
+            return [];
+        } };
+        try {
+            await t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool)
+                VALUES ('ses_early', $1, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $2, $2, 'a')`, ['user:' + person, start - 120000]);
+            if (c.sessionPool) {
+                // The later pool holds a session instead of a job.
+                await t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool)
+                    VALUES ('ses_late', $1, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $2, $2, 'b')`, ['user:' + requester, start - 100000]);
+            } else {
+                await t.db.query(`INSERT INTO run_jobs (id, project_id, requester, idempotency_key, class, job, ttl_ms, state, created_at, updated_at)
+                    VALUES ($3, 'proj_1', $1, 'idem-late', 'browser', '{}', 3600000, 'queued', $2, $2)`, ['user:' + requester, start - 100000, job]);
+                if (c.freeDesk) await t.db.query(`INSERT INTO run_jobs (id, project_id, requester, idempotency_key, class, job, ttl_ms, state, created_at, updated_at)
+                    VALUES ($3, 'proj_1', $1, 'idem-next', 'browser', '{}', 3600000, 'queued', $2, $2)`, ['user:' + requester, start - 90000, ids.newId('job')]);
+            }
+            let quotes = 0;
+            // The second quote request is the later pool's (the earlier pool rents first).
+            quoting = async () => {
+                if (++quotes !== 2) return;
+                if (c.cancel === 'quote') await cancelJob();
+                if (c.cancel === 'quote-session') await t.db.query("UPDATE run_sessions SET state='ended' WHERE id='ses_late'");
+            };
+            const broker = createBroker({ db: t.db, config, adapters, desks, choices: createPlacementChoices({ db: t.db, now }), now, log: { warn() {} } });
+            await broker.tick();
+            const pools = (await t.db.many('SELECT pool FROM run_compute_rentals ORDER BY pool')).map((r) => r.pool);
+            assert.deepEqual(pools, c.jobRents ? ['a', 'b'] : ['a'], `rentals by pool (provider asked ${bought.length} times)`);
+            console.log('ok -', c.name);
+        } catch (e) { wrong.push(`${c.name}: ${e.message}`); } finally { await t.close(); }
+    }
     assert.deepEqual(wrong, [], 'a slow or silent Bot costs the compute tick about one call');
     console.log('the autoscaler bounds its Bot reads per pass: passed');
 })().catch((e) => { console.error(e); process.exitCode = 1; });

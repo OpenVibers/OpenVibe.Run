@@ -17,6 +17,9 @@ const { createDeskClient } = require('../server/sessions/desks');
     const OWNER = ids.newId('user');
     const M = ids.newId('device');
     const OFFICIAL = ids.newId('device');
+    // One entry as Bot writes it (OpenVibe.Bot server/api/desk-leases.js GET /desk-hosts).
+    const botHost = (trust) => ({ machine_id: ids.newId('device'), trust, shared: trust !== 'user-owned', online: true, region: null, kinds: ['browser'],
+        max_browser_desks: 2, used: 0, free: 2, limits: null });
     const host = (machine_id, trust, shared = true) => ({ machine_id, trust, shared, online: true, free: 1, max_browser_desks: 2 });
     // views[subject] is the host list Bot gives that subject; 'owner' is the compute owner, 'person' (and 'other') waiters.
     const scenarios = [
@@ -166,6 +169,14 @@ const { createDeskClient } = require('../server/sessions/desks');
         { name: 'Bot\'s reply without a host list for a waiting person rents nothing', person: 'nolist', rented: false },
         { name: 'Bot\'s 404 for the compute owner\'s machines rents nothing', owner: 'missing', rented: false },
         { name: 'control: Bot\'s empty host list for a waiting person does rent', rented: true },
+        // Review point 3 (275de232): a list whose entries Run cannot read is a failed read too, never "no usable machine".
+        { name: 'Bot\'s host list with an empty entry for a waiting person rents nothing', person: { hosts: [{}] }, rented: false },
+        { name: 'Bot\'s host list with a null entry for a waiting person rents nothing', person: { hosts: [null] }, rented: false },
+        { name: 'Bot\'s host entry with an unknown trust class rents nothing', person: { hosts: [{ ...botHost('community'), trust: 'nearby' }] }, rented: false },
+        { name: 'Bot\'s host entry without a free count rents nothing', person: { hosts: [{ ...botHost('community'), free: undefined }] }, rented: false },
+        { name: 'Bot\'s host entry without a machine id rents nothing', person: { hosts: [{ ...botHost('community'), machine_id: '' }] }, rented: false },
+        { name: 'Bot\'s host list with an empty entry for the compute owner rents nothing', owner: { hosts: [{}] }, rented: false },
+        { name: 'control: Bot\'s full community host entry, for a person who did not choose community, does rent', person: { hosts: [botHost('community')] }, rented: true },
     ]) {
         const t = await testDb();
         try {
@@ -179,7 +190,8 @@ const { createDeskClient } = require('../server/sessions/desks');
                 provision: async () => { created.push('hetzner'); return { id: 'remote-1' }; },
                 health: async () => ({ state: 'running' }), release: async () => {},
             } };
-            const reply = (mode) => mode === 'missing' ? new Response(JSON.stringify({ code: 'not_found' }), { status: 404 })
+            const reply = (mode) => mode && typeof mode === 'object' ? new Response(JSON.stringify(mode), { status: 200 })
+                : mode === 'missing' ? new Response(JSON.stringify({ code: 'not_found' }), { status: 404 })
                 : mode === 'malformed' ? new Response('<html>gateway</html>', { status: 200 })
                     : mode === 'nolist' ? new Response(JSON.stringify({ ok: true }), { status: 200 })
                         : new Response(JSON.stringify({ hosts: [] }), { status: 200 });

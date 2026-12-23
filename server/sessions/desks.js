@@ -31,6 +31,18 @@ class DeskError extends Error {
     }
 }
 
+// One entry of Bot's GET /api/v1/desk-hosts as Bot writes it (OpenVibe.Bot server/api/desk-leases.js): the fields the
+// autoscaler weighs, each of its type, and a trust class Run knows.
+const TRUSTS = new Set(['user-owned', 'first-party', 'community']);
+const count = (v) => Number.isInteger(v) && v >= 0;
+function hostEntry(h) {
+    return Boolean(h) && typeof h === 'object' && !Array.isArray(h)
+        && typeof h.machine_id === 'string' && h.machine_id.length > 0 && TRUSTS.has(h.trust)
+        && typeof h.shared === 'boolean' && typeof h.online === 'boolean' && count(h.free)
+        && (h.max_browser_desks === undefined || count(h.max_browser_desks))
+        && (h.free_ram_mb === undefined || (Number.isFinite(h.free_ram_mb) && h.free_ram_mb >= 0));
+}
+
 function createDeskClient({ config, fetchImpl = globalThis.fetch, now = () => Date.now() } = {}) {
     const { botUrl, botAudience, timeoutMs } = config.dispatch;
     const { clientId, clientSecret } = config.oauth;
@@ -93,6 +105,11 @@ function createDeskClient({ config, fetchImpl = globalThis.fetch, now = () => Da
             // machine): a 404 or a reply without that list is a failed read, never "no machines"; placement keeps [].
             if (strict && !(out && Array.isArray(out.hosts))) {
                 throw new DeskError(502, 'run.session.bad_hosts_reply', out ? 'Bot answered without a host list' : 'Bot answered HTTP 404 for desk hosts', { retryable: true });
+            }
+            // strict also reads every entry: one Run cannot read (no machine id, an unknown trust, no free count) would be
+            // counted as no usable machine and could pay for a rental, so the whole reply is a failed read instead.
+            if (strict && !out.hosts.every(hostEntry)) {
+                throw new DeskError(502, 'run.session.bad_hosts_reply', 'Bot answered a host entry Run cannot read', { retryable: true });
             }
             const hosts = out && Array.isArray(out.hosts) ? out.hosts : [];
             // sandboxed (Bot, 12-13): the person's own machine that is also a desk host for others runs every desk in a sandbox

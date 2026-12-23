@@ -285,6 +285,15 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    await journal('release.confirmed',{spent_micros:spent.toString(),over_reservation:spent>BigInt(r.reserved_micros)},r);
   } catch {await db.query("UPDATE run_compute_rentals SET last_error='release unconfirmed; billing reservation retained' WHERE id=$1",[r.id]);}
  }
+ // A pool's rental demand now: its sessions waiting for a machine and, for the job pool, its queued jobs. Rental demand
+ // is only what a rental could serve. A session with an origin list runs only on the person's own unshared desk
+ // (sessions/service.js candidates()), never on a pool machine, so it never pays for one.
+ async function waitingIn(id,p) {
+  const waiting=(await db.many("SELECT id,owner,kind,created_at,ttl_s,compute_strategy,requirements FROM run_sessions WHERE compute_pool=$1 AND state='placing' AND machine_asked IS NULL AND task_origins IS NULL AND (compute_strategy IS NULL OR compute_strategy <> 'own') ORDER BY created_at",[id])).map(s=>({...s,job:false}));
+  if(cfg.job_pool===id) waiting.push(...await db.many("SELECT id,requester AS owner,true AS job,created_at,job->'requirements' AS requirements FROM run_jobs WHERE state='queued' AND class=$1 AND job->>'node' IS NULL AND COALESCE(job->'requirements'->>'objective','') NOT IN ('private','first-party-only')",[p.kind]));
+  return waiting.sort((a,b)=>Number(a.created_at)-Number(b.created_at));
+ }
+ const stillWaits=async(id,p,w)=>(await waitingIn(id,p)).some(x=>x.job===w.job && x.id===w.id);
  async function tickOnce() {
   const rentals=await live();
   for(const r of rentals) {
@@ -324,18 +333,15 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   // One moment for the whole pass: who is overdue is decided once, so a wait that turns overdue while Bot is read is
   // neither counted unread nor counted as demand no free slot was matched against.
   const pass={at:now(),spent:0,botDown:false,views:new Map(),opted:new Map()};
+  // This list only says whose machines to read: each pool's demand is read again after the reads (and after the pools
+  // before it rented), so a wait ended, cancelled or placed meanwhile is no longer demand.
   const plans=[];
   for(const id of Object.keys(cfg.pools)) {
    const p=await poolConfig(id);
-   // Rental demand is only what a rental could serve. A session with an origin list runs only on the person's own
-   // unshared desk (sessions/service.js candidates()), never on a pool machine, so it never pays for one.
-   const waiting=await db.many("SELECT owner,kind,created_at,ttl_s,compute_strategy,requirements FROM run_sessions WHERE compute_pool=$1 AND state='placing' AND machine_asked IS NULL AND task_origins IS NULL AND (compute_strategy IS NULL OR compute_strategy <> 'own') ORDER BY created_at",[id]);
-   if(cfg.job_pool===id) waiting.push(...await db.many("SELECT requester AS owner,true AS job,created_at,job->'requirements' AS requirements FROM run_jobs WHERE state='queued' AND class=$1 AND job->>'node' IS NULL AND COALESCE(job->'requirements'->>'objective','') NOT IN ('private','first-party-only')",[p.kind]));
-   waiting.sort((a,b)=>Number(a.created_at)-Number(b.created_at));
-   plans.push({id,p,waiting});
+   plans.push({id,p,waiting:await waitingIn(id,p)});
   }
   await readViews(plans,pass);
-  for(const {id,p,waiting} of plans) {
+  for(const {id,p} of plans) {
    const all=await inventory(hosts,cfg.owner);
    const rows=(await live()).filter(r=>r.pool===id);
    const ms=all.filter(m=>m.pool===id || rows.some(r=>r.machine===m.id));
@@ -347,6 +353,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
     } else ms.push({id:r.id,state:'provisioning',health:'starting',sessions:null});
    }
    const at=pass.at;
+   const waiting=await waitingIn(id,p);
    const counted=await eligibleCapacity({...p,id},ms,waiting,at,pass);
    // A rental is bought to the needs of the wait it is for, not of an older one a free slot already serves.
    const lead=counted.lead;
@@ -395,6 +402,9 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
       const d=choose({kind:p.kind,strategy:lead?.compute_strategy || ({private:'private','first-party-only':'private','lowest-latency':'fastest',cheapest:'cheapest'}[need.objective]) || p.strategy,region:p.region,gpu_mb:p.gpu_mb},candidates,p,{now:now()});
       const q=qs.find(q=>q.provider+':'+q.id===d.selected);
       if(!q){await journal('scale.decision',{reason:a.reason,decision:d,result:{reason:'no eligible rental quote'}},{pool:id});break;}
+      // The quotes took time: a rental for a wait is bought only while that wait still waits, read again right here
+      // (a minimum warm pool is the operator's standing choice, bought for nobody's wait).
+      if(a.reason!=='minimum warm pool' && !(lead && await stillWaits(id,p,lead))){await journal('scale.decision',{reason:a.reason,decision:d,result:{reason:'the wait ended before the purchase'}},{pool:id});break;}
       const result=await provision(id,q);
       await journal('scale.decision',{reason:a.reason,decision:d,result},{pool:id});
       if(result.rental || result.dry_run || /unknown/.test(result.reason || ''))break;

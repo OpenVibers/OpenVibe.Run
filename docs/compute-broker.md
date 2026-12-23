@@ -117,8 +117,11 @@ may use a machine the compute owner sees as community only if its person chose c
 A slot serves a wait only if placement could choose it for that wait: its region, price ceiling, strategy and
 owner count, so a free desk outside a wait's region never stands in for the rental that wait needs.
 A person's machines or choice that cannot be read leave that wait out of the pass: an error never rents, at any
-wait target (0 included). Bot's 404 or a reply without a host list is such an error, never "no machines", and a
-compute owner's view that cannot be read skips the pass's scaling. A rental is bought to the requirements and strategy
+wait target (0 included). Bot's 404, a reply without a host list, or a host entry Run cannot read (no machine id,
+an unknown trust class, no free count) is such an error, never "no machines", and a compute owner's view that cannot
+be read skips the pass's scaling. Each pool's waits are read again when that pool is counted, after the pass has read
+people's machines, and the wait a rental is for is read again right before the purchase: a wait cancelled, ended or
+placed meanwhile buys nothing. A rental is bought to the requirements and strategy
 of the oldest wait no free slot serves, never of an older wait a free slot already serves. The same tick stops rentals
 at their deadline and cap, so it reads people's machines from Bot for at most 30 s a pass, every pool together, and
 asks nobody else in any pool once Bot has failed to answer; a wait not asked about is left out of that pass too. The
