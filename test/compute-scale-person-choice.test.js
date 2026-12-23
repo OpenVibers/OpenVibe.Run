@@ -474,6 +474,113 @@ const { createDeskClient } = require('../server/sessions/desks');
         } catch (e) { wrong.push('own worker through the job placer: ' + e.message); } finally { await t.close(); }
     }
 
+    // Review bb1d7a9b point 2: after the compute owner is rotated, a rental bound under the former owner is still live and
+    // busy. Bot shows it first-party (it lists the former owner as a first-party desk owner), but a rental bought now
+    // joins as the live owner's machine, community to an opted-out person: it would serve nobody. Counted as one of the
+    // owner's machines it said "first-party" and bought that rental; only the live owner's own machines tell the trust.
+    for (const c of [
+        { name: 'a former owner\'s still-bound rental, first-party to an opted-out person, buys them no rental the live owner\'s machines would make community', former: true, rented: false },
+        { name: 'control: the live owner\'s own bound rental, first-party to an opted-out person, does buy them one', former: false, rented: true },
+    ]) {
+        const t = await testDb();
+        try {
+            const person = ids.newId('user');
+            const OLD = ids.newId('device');
+            const bought = [];
+            const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, owner_first_party: '',
+                inventory: { [M]: { pool: 'p', ram_mb: 4096, region: 'eu', hourly: 0.02, currency: 'USD' } },
+                pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 3 } },
+                providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+            const adapters = { hetzner: {
+                quote: async () => [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: now + 60000 }],
+                provision: async () => { bought.push('hetzner'); return { id: 'remote-' + (bought.length + 1) }; },
+                health: async () => ({ state: 'running' }), release: async () => {},
+            } };
+            await t.db.query(`INSERT INTO run_compute_rentals (id, pool, provider, remote_id, machine, state, month, currency, hourly_micros, reserved_micros, quote, created_at, deadline)
+                VALUES ('ov-old', 'p', 'hetzner', 'remote-1', $1, 'running', '2026-12', 'USD', 100000, 200000, $2, $3, $4)`,
+            [OLD, JSON.stringify({ tier: 'dedicated', ram_mb: 8192, region: 'eu', billing_seconds: 3600 }), now - 900000, now + 3600000]);
+            await t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool)
+                VALUES ('ses_wait', $1, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $2, $2, 'p')`, ['user:' + person, now - 60000]);
+            const desks = { enabled: true, hosts: async (subject) => {
+                const live = String(subject).replace(/^user:/, '') === OWNER;
+                // The rental, busy: the former owner's machine (first-party to everyone else), or the live owner's own.
+                const old = { ...host(OLD, live && !c.former ? 'user-owned' : 'first-party', !(live && !c.former)), free: 0 };
+                return [old, host(M, 'community')];
+            } };
+            await createBroker({ db: t.db, config, adapters, desks, choices: createPlacementChoices({ db: t.db, now: () => now }), now: () => now, log: { warn() {} } }).tick();
+            if (bought.length !== (c.rented ? 1 : 0)) wrong.push(`${c.name}: rented ${bought.length}`);
+            else console.log('ok -', c.name);
+        } catch (e) { wrong.push(`${c.name}: ${e.message}`); } finally { await t.close(); }
+    }
+
+    // Review bb1d7a9b point 3: a job that names user-owned machines and a region. Network advertises the requester's free
+    // worker in that region and the operator's inventory says nothing of its region: the job placer places the job there
+    // (dispatch/placement.js reads the offer's region), so its slot serves the job and nothing is rented. Reading the
+    // region from the inventory alone found the worker outside the job's region and bought an EU rental nobody needed.
+    for (const c of [
+        { name: 'the requester\'s own worker in the job\'s region by its offer serves the job, the inventory silent on region: no rental', region: 'eu', rented: false },
+        { name: 'control: the requester\'s own worker outside the job\'s region by its offer does not serve it: rental', region: 'us', rented: true },
+    ]) {
+        const t = await testDb();
+        try {
+            const W = ids.newId('device'), requester = ids.newId('user');
+            const bought = [];
+            const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, job_pool: 'p',
+                inventory: { [W]: { pool: 'p', ram_mb: 4096, hourly: 0.02, currency: 'USD' } },
+                pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2 } },
+                providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+            const adapters = { hetzner: {
+                quote: async () => [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: now + 60000 }],
+                provision: async () => { bought.push('hetzner'); return { id: 'remote-1' }; },
+                health: async () => ({ state: 'running' }), release: async () => {},
+            } };
+            const desks = { enabled: true, hosts: async () => [{ ...host(W, 'community'), free_ram_mb: 4096 }, busy('user-owned')] };
+            const ownedOffers = async () => [{ offer_id: 'off_' + W, kind: 'node', node_id: W, trust: 'user-owned', owner: requester, region: c.region,
+                capabilities: ['worker:browser'], health: { status: 'up' } }];
+            await t.db.query(`INSERT INTO run_jobs (id, project_id, requester, idempotency_key, class, job, ttl_ms, state, created_at, updated_at)
+                VALUES ($1, 'proj_1', $2, 'idem-own', 'browser', $3, 3600000, 'queued', $4, $4)`,
+            [ids.newId('job'), 'user:' + requester, JSON.stringify({ requirements: { kind: 'run.browser', mobility: 'job', latency_class: 'background', objective: 'balanced', region: 'eu', trust: ['user-owned', 'first-party'] } }), now - 60000]);
+            await createBroker({ db: t.db, config, adapters, desks, ownedOffers, choices: createPlacementChoices({ db: t.db, now: () => now }), now: () => now, log: { warn() {} } }).tick();
+            if (bought.length !== (c.rented ? 1 : 0)) wrong.push(`${c.name}: rented ${bought.length}`);
+            else console.log('ok -', c.name);
+        } catch (e) { wrong.push(`${c.name}: ${e.message}`); } finally { await t.close(); }
+    }
+
+    // The twin of that: the job placer reads every worker's region from its node offer, not only the requester's own
+    // one. An official worker Network lists in the job's region serves it, the inventory silent on region; the offers
+    // unreadable rent nothing.
+    for (const c of [
+        { name: 'an official worker in the job\'s region by its node offer serves the job, the inventory silent on region: no rental', region: 'eu', rented: false },
+        { name: 'control: an official worker outside the job\'s region by its node offer does not serve it: rental', region: 'us', rented: true },
+        { name: 'node offers that cannot be read rent nothing for a job naming a region', fails: true, rented: false },
+    ]) {
+        const t = await testDb();
+        try {
+            const W = ids.newId('device'), requester = ids.newId('user');
+            const bought = [];
+            const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, job_pool: 'p',
+                inventory: { [W]: { pool: 'p', ram_mb: 4096, hourly: 0.02, currency: 'USD' } },
+                pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2 } },
+                providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+            const adapters = { hetzner: {
+                quote: async () => [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: now + 60000 }],
+                provision: async () => { bought.push('hetzner'); return { id: 'remote-1' }; },
+                health: async () => ({ state: 'running' }), release: async () => {},
+            } };
+            const desks = { enabled: true, hosts: async () => [{ ...host(W, 'first-party'), free_ram_mb: 4096 }] };
+            const nodeOffers = async () => {
+                if (c.fails) throw Object.assign(new Error('Network answered HTTP 503'), { code: 'run.dispatch.no_offers', retryable: true });
+                return [{ offer_id: 'off_' + W, kind: 'node', node_id: W, trust: 'first-party', region: c.region, capabilities: ['worker:browser'], health: { status: 'up' } }];
+            };
+            await t.db.query(`INSERT INTO run_jobs (id, project_id, requester, idempotency_key, class, job, ttl_ms, state, created_at, updated_at)
+                VALUES ($1, 'proj_1', $2, 'idem-official', 'browser', $3, 3600000, 'queued', $4, $4)`,
+            [ids.newId('job'), 'user:' + requester, JSON.stringify({ requirements: { kind: 'run.browser', mobility: 'job', latency_class: 'background', objective: 'balanced', region: 'eu', trust: ['first-party'] } }), now - 60000]);
+            await createBroker({ db: t.db, config, adapters, desks, nodeOffers, choices: createPlacementChoices({ db: t.db, now: () => now }), now: () => now, log: { warn() {} } }).tick();
+            if (bought.length !== (c.rented ? 1 : 0)) wrong.push(`${c.name}: rented ${bought.length}`);
+            else console.log('ok -', c.name);
+        } catch (e) { wrong.push(`${c.name}: ${e.message}`); } finally { await t.close(); }
+    }
+
     assert.deepEqual(wrong, [], 'every scenario rents exactly when the waiting person could use the rental');
     console.log('autoscaler counts only demand and capacity the waiting person can use: passed');
 })().catch((e) => { console.error(e); process.exitCode = 1; });

@@ -139,6 +139,13 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   const ownOffers=()=>owned || (owned=Promise.resolve(typeof ownedOffers==='function'?ownedOffers():[]).then(l=>{
    if(!Array.isArray(l)) throw Object.assign(new Error('the people\'s own machines could not be read'),{code:'run.compute.owned_unreadable'});
    return l;}));
+  // Where each machine is as the job placer reads it: the region its node offer from Network states (dispatch/placement.js
+  // choose() places a job by that, never by the operator's inventory note), read once per count and only for a job that
+  // names a region. A read that fails throws: that job's wait is unread, never "outside the region".
+  let regions=null;
+  const offerRegions=()=>regions || (regions=Promise.resolve(typeof nodeOffers==='function'?nodeOffers():[]).then(l=>{
+   if(!Array.isArray(l)) throw Object.assign(new Error('the node offers could not be read'),{code:'run.compute.offers_unreadable'});
+   return new Map(l.filter(o=>o && o.kind==='node' && typeof o.node_id==='string' && o.node_id).map(o=>[o.node_id,o.region]));}));
   const items=[],unknown=new Set(),unrentable=new Set();
   for(const s of waiting) {
    if(at-Number(s.created_at)<target)continue;
@@ -148,15 +155,20 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
     if(s.job) {
      const community=(!named || named.includes('community')) && await chose(s.owner);
      // The requester's own lent worker, community to the compute owner: the job placer adds it for that person's job
-     // when the job names user-owned, whatever they chose, so its free slot serves the job and needs no rental.
+     // when the job names user-owned, whatever they chose, so its free slot serves the job and needs no rental. Its region
+     // is the offer's, as the job placer reads it (dispatch/placement.js choose()), never the operator's inventory note;
+     // so is any other worker's that Network lists.
      const person=personOf(s.owner);
      const want=workerCapability(p.kind);
      const own=named && named.includes('user-owned') && person
       ?new Map((await ownOffers()).filter(o=>o && o.trust==='user-owned' && o.kind==='node' && o.owner===person && typeof o.node_id==='string'
         && !EXTERNAL_PROVIDERS.has(o.provider) && (o.capabilities || []).includes(want)).map(o=>[o.node_id,o]))
       :new Map();
+     const region=obj(s.requirements)?.region;
+     const listed=region && region!=='nearest'?await offerRegions():new Map();
      items.push({s,ids:usable(s,ready.filter(m=>(own.has(m.id) && !m.managed) || m.tier!=='community' || community)
-      .map(m=>own.has(m.id) && !m.managed?{...m,tier:'own',owner:person,hourly:0}:m))});
+      .map(m=>own.has(m.id) && !m.managed?{...m,tier:'own',owner:person,hourly:0,region:own.get(m.id).region}
+       :listed.has(m.id)?{...m,region:listed.get(m.id)}:m))});
      continue;
     }
     const hosts=view(s);
@@ -374,10 +386,12 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
 
   // One moment for the whole pass: who is overdue is decided once, so a wait that turns overdue while Bot is read is
   // neither counted unread nor counted as demand no free slot was matched against.
-  // ownerMachines: the compute owner's own machines (its view's own ones and every bound rental), to read how a waiting
-  // person sees them.
+  // ownerMachines: the compute owner's own machines, the ones its own view from Bot calls its own, to read how a waiting
+  // person sees them. Its bound rentals are among them (a rental binds only to a machine that view calls its own); a
+  // rental bound under a former owner is not: it shows how Bot labels that former owner, not how a rental bought now,
+  // which joins as the live owner's machine, would look.
   const pass={at:now(),spent:0,botDown:false,views:new Map(),opted:new Map(),
-   ownerMachines:new Set([...hosts.filter(h=>h && h.trust==='user-owned').map(h=>h.machine_id),...(await live()).map(r=>r.machine).filter(Boolean)])};
+   ownerMachines:new Set(hosts.filter(h=>h && h.trust==='user-owned').map(h=>h.machine_id))};
   // This list only says whose machines to read: each pool's demand is read again after the reads (and after the pools
   // before it rented), so a wait ended, cancelled or placed meanwhile is no longer demand.
   const plans=[];
