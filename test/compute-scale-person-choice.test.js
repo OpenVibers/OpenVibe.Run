@@ -21,22 +21,35 @@ const { createDeskClient } = require('../server/sessions/desks');
     const botHost = (trust) => ({ machine_id: ids.newId('device'), trust, shared: trust !== 'user-owned', online: true, region: null, kinds: ['browser'],
         max_browser_desks: 2, used: 0, free: 2, limits: null });
     const host = (machine_id, trust, shared = true) => ({ machine_id, trust, shared, online: true, free: 1, max_browser_desks: 2 });
+    // The compute owner's own machine, busy: it shows the waiting person how Bot labels the compute owner's machines for
+    // them (first-party when Bot lists that owner as a first-party desk owner), so it tells how a rental would look.
+    const OWNED = ids.newId('device');
+    const busy = (trust) => ({ ...host(OWNED, trust, trust !== 'user-owned'), free: 0 });
     // views[subject] is the host list Bot gives that subject; 'owner' is the compute owner, 'person' (and 'other') waiters.
     const scenarios = [
         { name: 'an overdue session with an origin list asks for no rental', origins: ['https://example.org'], rented: false },
-        { name: 'the same session without an origin list does ask for one', rented: true },
+        { name: 'the same session without an origin list does ask for one', optedIn: true, rented: true },
         { name: 'a free community slot does not stand in for an official rental for an opted-out person',
-            views: { owner: [host(M, 'community')], person: [host(M, 'community')] }, rented: true },
+            views: { owner: [host(M, 'community'), busy('user-owned')], person: [host(M, 'community'), busy('first-party')] }, rented: true },
         { name: 'a free community slot serves a person who chose community machines', optedIn: true,
             views: { owner: [host(M, 'community')], person: [host(M, 'community')] }, rented: false },
         { name: 'a free community slot does not serve a session whose requirements leave community out', optedIn: true, trust: ['first-party', 'partner'],
-            views: { owner: [host(M, 'community')], person: [host(M, 'community')] }, rented: true },
-        // Review point 3: the compute owner's own machine, lent, is community to the waiting person.
-        { name: 'the compute owner\'s lent machine does not stand in for a rental for an opted-out person who sees it as community',
-            views: { owner: [host(M, 'user-owned')], person: [host(M, 'community')] }, rented: true },
+            views: { owner: [host(M, 'community'), busy('user-owned')], person: [host(M, 'community'), busy('first-party')] }, rented: true },
+        // Review point 3: the compute owner's own machine, lent, is community to the waiting person. A rental joins as
+        // the compute owner's machine too, so it would be community to them as well: placement would never lease it to
+        // an opted-out person, and buying it only burns money (review 4f66e49f point 1).
+        { name: 'the compute owner\'s lent machine, community to an opted-out person, buys them no rental that would be community too',
+            views: { owner: [host(M, 'user-owned')], person: [host(M, 'community')] }, rented: false },
+        { name: 'a person whose requirements leave community out gets no rental the compute owner\'s machines show as community', optedIn: true, trust: ['first-party'],
+            views: { owner: [host(M, 'user-owned')], person: [host(M, 'community')] }, rented: false },
+        { name: 'with none of the compute owner\'s machines in view, a rental is community to an opted-out person: no rental',
+            views: { owner: [host(M, 'community')], person: [host(M, 'community')] }, rented: false },
+        { name: 'control: the compute owner\'s machines first-party to an opted-out person, a rental serves them',
+            views: { owner: [busy('user-owned')], person: [busy('first-party')] }, rented: true },
+        { name: 'control: the compute owner\'s own wait rents, a rental being their own machine', self: true, rented: true },
         { name: 'the compute owner\'s lent machine serves a person who chose community machines', optedIn: true,
             views: { owner: [host(M, 'user-owned')], person: [host(M, 'community')] }, rented: false },
-        { name: 'the compute owner\'s unlent machine, absent from the person\'s view, does not stand in for a rental',
+        { name: 'the compute owner\'s unlent machine, absent from the person\'s view, does not stand in for a rental', optedIn: true,
             views: { owner: [host(M, 'user-owned', false)], person: [] }, rented: true },
         // Review point 4: the waiting person's own lent machine is community to the compute owner, but theirs.
         { name: 'the person\'s own lent machine serves them although they did not choose community machines',
@@ -57,17 +70,18 @@ const { createDeskClient } = require('../server/sessions/desks');
         { name: 'a person\'s choice that cannot be read rents nothing at a zero wait target', choiceFails: true, target: 0,
             views: { owner: [host(M, 'community')], person: [host(M, 'community')] }, rented: false },
         { name: 'control: a readable opted-out person at a zero wait target does ask for a rental', target: 0,
-            views: { owner: [host(M, 'community')], person: [host(M, 'community')] }, rented: true },
+            views: { owner: [host(M, 'community'), busy('user-owned')], person: [host(M, 'community'), busy('first-party')] }, rented: true },
     ];
     const wrong = [];
     for (const s of scenarios) {
         const t = await testDb();
         const created = [];
-        const person = ids.newId('user');
+        const person = s.self ? OWNER : ids.newId('user');
         const other = ids.newId('user');
         const views = s.views || { owner: [] };
         const inventory = {};
-        for (const h of views.owner) inventory[h.machine_id] = { pool: 'p', ram_mb: 4096, region: 'eu', hourly: 0.02, currency: 'USD' };
+        // The busy marker machine is the compute owner's, outside the pool: it only shows how Bot labels that owner.
+        for (const h of views.owner.filter((x) => x.machine_id !== OWNED)) inventory[h.machine_id] = { pool: 'p', ram_mb: 4096, region: 'eu', hourly: 0.02, currency: 'USD' };
         const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, inventory,
             pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2, ...(s.target != null ? { target_wait_ms: s.target } : {}) } },
             providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
@@ -120,7 +134,7 @@ const { createDeskClient } = require('../server/sessions/desks');
                 provision: async (q) => { bought.push(q.region); return { id: 'remote-' + bought.length }; },
                 health: async () => ({ state: 'running' }), release: async () => {},
             } };
-            const desks = { enabled: true, hosts: async () => [desk] };
+            const desks = { enabled: true, hosts: async (subject) => [desk, busy(String(subject).replace(/^user:/, '') === OWNER ? 'user-owned' : 'first-party')] };
             const wait = (id, who, at, region) => t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool, requirements)
                 VALUES ($1, $2, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $3, $3, 'p', $4)`, [id, 'user:' + who, at, JSON.stringify({ region })]);
             await wait('ses_eu', eu, now - 90000, 'eu');
@@ -150,7 +164,7 @@ const { createDeskClient } = require('../server/sessions/desks');
                 provision: async (q) => { bought.push(q.region); return { id: 'remote-' + bought.length }; },
                 health: async () => ({ state: 'running' }), release: async () => {},
             } };
-            const desks = { enabled: true, hosts: async () => [desk] };
+            const desks = { enabled: true, hosts: async (subject) => [desk, busy(String(subject).replace(/^user:/, '') === OWNER ? 'user-owned' : 'first-party')] };
             const wait = (id, who, at, region) => t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool, requirements)
                 VALUES ($1, $2, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $3, $3, 'p', $4)`, [id, 'user:' + who, at, JSON.stringify({ region })]);
             await wait('ses_us', us, now - 90000, 'us');
@@ -161,14 +175,51 @@ const { createDeskClient } = require('../server/sessions/desks');
         } catch (e) { wrong.push('region-aware matching: ' + e.message); } finally { await t.close(); }
     }
 
+    // Review 4f66e49f point 1: a bound rental, idle past its grace, that Bot shows an opted-out waiting person as community
+    // (the compute owner's machine) cannot serve that wait. The wait neither buys another rental nor keeps this one from
+    // draining; counted as demand it re-bought to the pool limit and held every rental open.
+    {
+        const t = await testDb();
+        try {
+            const person = ids.newId('user');
+            const bought = [];
+            const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, inventory: {},
+                pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 3 } },
+                providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+            const adapters = { hetzner: {
+                quote: async () => [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: now + 60000 }],
+                provision: async () => { bought.push('hetzner'); return { id: 'remote-' + (bought.length + 1) }; },
+                health: async () => ({ state: 'running' }), release: async () => {},
+            } };
+            await t.db.query(`INSERT INTO run_compute_rentals (id, pool, provider, remote_id, machine, state, month, currency, hourly_micros, reserved_micros, quote, created_at, deadline, idle_since)
+                VALUES ('ov-idle', 'p', 'hetzner', 'remote-1', $1, 'running', '2026-12', 'USD', 100000, 200000, $2, $3, $4, $5)`,
+            [M, JSON.stringify({ tier: 'dedicated', ram_mb: 8192, region: 'eu', billing_seconds: 3600 }), now - 900000, now + 3600000, now - 700000]);
+            await t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool)
+                VALUES ('ses_wait', $1, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $2, $2, 'p')`, ['user:' + person, now - 60000]);
+            const desks = { enabled: true, hosts: async (subject) => {
+                const mine = String(subject).replace(/^user:/, '') === OWNER;
+                return [{ ...host(M, mine ? 'user-owned' : 'community', !mine), free: 2 }];   // idle: both desks free
+            } };
+            await createBroker({ db: t.db, config, adapters, desks, choices: createPlacementChoices({ db: t.db, now: () => now }), now: () => now, log: { warn() {} } }).tick();
+            assert.deepEqual(bought, [], 'no rental bought for a wait a rental cannot serve');
+            assert.equal((await t.db.maybe("SELECT state FROM run_compute_rentals WHERE id='ov-idle'")).state, 'draining', 'the idle rental drains');
+            console.log('ok - a wait no rental can serve neither buys one nor holds an idle rental open');
+        } catch (e) { wrong.push('idle rental and an unrentable wait: ' + e.message); } finally { await t.close(); }
+    }
+
     // Review point 3 (5456888b): through the real desk client, Bot's 404 or a reply that is not a host list is a failed
     // read, never "this person has no machine", for the waiting person and for the compute owner alike.
+    // The compute owner's own busy machine, as Bot lists it to the compute owner and, first-party, to the waiting person:
+    // a rental would be first-party to them too, so the controls below may rent for an opted-out person.
+    const OWN_ID = ids.newId('device');
+    const ownerOwn = { ...botHost('user-owned'), machine_id: OWN_ID, free: 0, name: 'busy' };
+    const firstParty = { ...botHost('first-party'), machine_id: OWN_ID, free: 0 };
     for (const c of [
         { name: 'Bot\'s 404 for a waiting person\'s machines rents nothing', person: 'missing', rented: false },
         { name: 'Bot\'s malformed reply for a waiting person\'s machines rents nothing', person: 'malformed', rented: false },
         { name: 'Bot\'s reply without a host list for a waiting person rents nothing', person: 'nolist', rented: false },
         { name: 'Bot\'s 404 for the compute owner\'s machines rents nothing', owner: 'missing', rented: false },
-        { name: 'control: Bot\'s empty host list for a waiting person does rent', rented: true },
+        { name: 'control: Bot\'s host list with no free machine for a waiting person does rent', person: { hosts: [firstParty] }, rented: true },
         // Review point 3 (275de232): a list whose entries Run cannot read is a failed read too, never "no usable machine".
         { name: 'Bot\'s host list with an empty entry for a waiting person rents nothing', person: { hosts: [{}] }, rented: false },
         { name: 'Bot\'s host list with a null entry for a waiting person rents nothing', person: { hosts: [null] }, rented: false },
@@ -183,7 +234,11 @@ const { createDeskClient } = require('../server/sessions/desks');
         { name: 'Bot\'s host entry with a machine id of another shape rents nothing', person: { hosts: [{ ...botHost('community'), machine_id: 'machine-1' }] }, rented: false },
         { name: 'Bot\'s host list naming one machine twice rents nothing', person: { hosts: [{ ...botHost('community'), machine_id: M }, { ...botHost('user-owned'), machine_id: M }] }, rented: false },
         { name: 'Bot\'s compute owner list with a blank machine id rents nothing', owner: { hosts: [{ ...botHost('first-party'), machine_id: ' ' }] }, rented: false },
-        { name: 'control: Bot\'s full community host entry, for a person who did not choose community, does rent', person: { hosts: [botHost('community')] }, rented: true },
+        { name: 'control: Bot\'s full community host entry, for a person who did not choose community, does rent', person: { hosts: [botHost('community'), firstParty] }, rented: true },
+        // Review 4f66e49f point 1: Bot's own default, the compute owner's lent machines community to everyone else, so a
+        // rental would be community to this opted-out person and placement would never lease it to them.
+        { name: 'Bot showing the compute owner\'s machine as community to an opted-out person rents nothing', person: { hosts: [{ ...firstParty, trust: 'community' }] }, rented: false },
+        { name: 'Bot\'s empty host list for an opted-out person rents nothing: a rental would be community to them', person: { hosts: [] }, rented: false },
     ]) {
         const t = await testDb();
         try {
@@ -206,7 +261,7 @@ const { createDeskClient } = require('../server/sessions/desks');
                 dispatch: { botUrl: 'https://bot.test', botAudience: 'openvibe.bot', timeoutMs: 1000 } }, now: () => now, fetchImpl: async (url, options) => {
                 if (url.endsWith('/oauth/token')) return new Response(JSON.stringify({ access_token: 'test-only', token_type: 'Bearer', expires_in: 3600 }), { status: 200 });
                 const subject = String(options.headers['X-OV-Subject']).replace(/^user:/, '');
-                return reply(subject === OWNER ? c.owner : c.person);
+                return reply(subject === OWNER ? (c.owner ?? { hosts: [ownerOwn] }) : c.person);
             } });
             await t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool)
                 VALUES ('ses_wait', $1, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $2, $2, 'p')`, ['user:' + person, now - 60000]);

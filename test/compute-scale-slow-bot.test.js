@@ -13,6 +13,9 @@ const { createPlacementChoices } = require('../server/placement-choices');
 (async () => {
     const start = Date.UTC(2026, 11, 22);
     const OWNER = ids.newId('user');
+    // The waiting people chose community machines: a rental joins as the compute owner's machine, which Bot shows them as
+    // community by default, so only then can it serve them (compute-scale-person-choice.test.js covers the choice).
+    const optIn = (db, ...who) => Promise.all(who.map((p) => db.query('INSERT INTO run_placement_choices (subject, community, updated_at) VALUES ($1, true, $2)', [p, start])));
     const scenarios = [
         // Bot does not answer: every call ends at the client's 35 s timeout with a retryable error.
         { name: 'a Bot that does not answer is asked once a pass, not once per waiting person', delay: 35000, fail: true, maxCalls: 1, maxElapsed: 35000, rents: false },
@@ -58,6 +61,7 @@ const { createPlacementChoices } = require('../server/placement-choices');
             return [];
         } };
         try {
+            await optIn(t.db, ...people);
             let i = 0;
             for (const person of people) {
                 await t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool)
@@ -105,6 +109,7 @@ const { createPlacementChoices } = require('../server/placement-choices');
         try {
             const wait = (id, who, at, poolId) => t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool)
                 VALUES ($1, $2, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $3, $3, $4)`, [id, 'user:' + who, at, poolId]);
+            await optIn(t.db, ...slow, late);
             await wait('ses_slow0', slow[0], start - 120000, 'a');
             await wait('ses_slow1', slow[1], start - 110000, 'a');
             await wait('ses_late', late, start - 100000, 'b');
@@ -167,6 +172,7 @@ const { createPlacementChoices } = require('../server/placement-choices');
             return [];
         } };
         try {
+            await optIn(t.db, person, requester);
             await t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool)
                 VALUES ('ses_early', $1, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $2, $2, 'a')`, ['user:' + person, start - 120000]);
             if (c.sessionPool) {

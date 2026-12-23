@@ -114,6 +114,14 @@ judged through the waiting person's own view of the machines from Bot, as placem
 compute owner's lent machine is community to them (usable only if they chose community machines and
 their requirements allow it), and their own lent machine is theirs whatever they chose. A queued job
 may use a machine the compute owner sees as community only if its person chose community machines.
+A rental is bought only for a wait it could serve, judged as placement will judge it: it joins as the compute owner's
+own machine, so it is theirs to the compute owner and, to anyone else, what Bot calls the compute owner's lent machines:
+first-party when Bot lists that owner in `BOT_FIRST_PARTY_DESK_OWNERS`, community otherwise (Bot's default). Run reads
+that from the waiting person's own view of the compute owner's machines (its own ones and every bound rental); with
+none of them in view it is community. A session whose person did not choose community machines, or whose requirements
+leave that class out, therefore never pays for a rental placement would refuse it, and a wait no free slot and no rental
+can serve is no demand: it neither rents nor keeps an idle rental from draining. A pool never places a desk on a host
+whose trust class is not one Bot gives (`user-owned`, `first-party`, `community`).
 A slot serves a wait only if placement could choose it for that wait: its region, price ceiling, strategy and
 owner count, so a free desk outside a wait's region never stands in for the rental that wait needs.
 A person's machines or choice that cannot be read leave that wait out of the pass: an error never rents, at any
