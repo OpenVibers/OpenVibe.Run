@@ -207,8 +207,16 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
             const person = personOf(requester);
             if (!person || offer.owner !== person) return { ok: false, code: 'run.job.node_offline', detail: `machine ${nodeId} is not one of yours` };
         }
-        if (offer.trust === 'community' && !(await placementChoices.allowsCommunity(personOf(requester)))) {
-            return { ok: false, code: 'run.job.community_off', detail: `machine ${nodeId} is a community machine; turn on community machines to use it` };
+        if (offer.trust === 'community') {
+            // A failed read of the person's choice is not "community off": nothing is decided, it is a retry.
+            const person = personOf(requester);
+            let community = false;
+            if (person) {
+                try { community = (await placementChoices.get(person)).community; } catch (e) {
+                    throw new PlacementError('run.placement.unavailable', 'Run could not read the person\'s choice of machines');
+                }
+            }
+            if (!community) return { ok: false, code: 'run.job.community_off', detail: `machine ${nodeId} is a community machine; turn on community machines to use it` };
         }
         if (!(offer.capabilities || []).includes(want)) return { ok: false, code: 'run.job.worker_failed', detail: `machine ${nodeId} does not run ${runtimeClass} jobs` };
         if (!offer.health || offer.health.status !== 'up') return { ok: false, code: 'run.job.node_offline', detail: `machine ${nodeId} is not connected` };

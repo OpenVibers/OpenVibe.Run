@@ -17,21 +17,27 @@
  *
  * A failed read is never an answer: get() throws (the person's own GET is an error, not "official only, never
  * chosen"), and nothing is cached, so the person's real choice is back on the next read. allowsCommunity() alone
- * turns a failed read into false: placement fails closed to official machines.
+ * turns a failed read into false: placement fails closed to official machines. A read that overlapped a save is
+ * answered but never cached, so a slow read of the old choice cannot stand in for a newer one for 30 s.
  */
 const { createContributorChoices } = require('./contributor-choices');
 const SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 function createPlacementChoices({ db, now = () => Date.now(), ttlMs = 30_000 }) {
     const cache = new Map();
+    let writes = 0;   // bumped as each save starts and ends: a read that overlapped one is answered, not cached
     const contributors = createContributorChoices({ db, now });
     async function get(subject) {
         const s = String(subject || '').replace(/^user:/, '');
         if (!db || !SUBJECT.test(s)) return { community: false, updated_at: null };
         const hit = cache.get(s);
         if (hit && hit.at > now() - ttlMs) return hit.v;
+        const seen = writes;
         const row = await db.maybe('SELECT community, updated_at FROM run_placement_choices WHERE subject = $1', [s]);
-        return remember(s, { community: !!(row && row.community), updated_at: row && row.updated_at != null ? Number(row.updated_at) : null });
+        const v = { community: !!(row && row.community), updated_at: row && row.updated_at != null ? Number(row.updated_at) : null };
+        // A save that started or ended while this read was out may be newer than what it read: answered, not cached.
+        if (seen === writes) remember(s, v);
+        return v;
     }
     function remember(s, v) {
         cache.set(s, { v, at: now() });
@@ -42,11 +48,18 @@ function createPlacementChoices({ db, now = () => Date.now(), ttlMs = 30_000 }) 
         const s = String(subject || '').replace(/^user:/, '');
         if (!SUBJECT.test(s)) throw Object.assign(new Error('a person chooses for themselves'), { status: 403, code: 'run.placement.person_only' });
         cache.delete(s);
+        writes++;
         const at = now();
-        await db.query(`INSERT INTO run_placement_choices (subject, community, updated_at) VALUES ($1, $2, $3)
-            ON CONFLICT (subject) DO UPDATE SET community = EXCLUDED.community, updated_at = EXCLUDED.updated_at`, [s, !!community, at]);
+        try {
+            await db.query(`INSERT INTO run_placement_choices (subject, community, updated_at) VALUES ($1, $2, $3)
+                ON CONFLICT (subject) DO UPDATE SET community = EXCLUDED.community, updated_at = EXCLUDED.updated_at`, [s, !!community, at]);
+        } finally {
+            writes++;
+            // Two saves at once may land in either order: the next read asks the database, never this save's guess.
+            cache.delete(s);
+        }
         // What was written is the answer: a read failing right after the write must not report the old choice.
-        return remember(s, { community: !!community, updated_at: at });
+        return { community: !!community, updated_at: at };
     }
     const allowsCommunity = async (subject) => {
         try { return (await get(subject)).community; } catch { return false; }
