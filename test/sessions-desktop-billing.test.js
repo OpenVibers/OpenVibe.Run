@@ -27,7 +27,7 @@ function fakeBilling(clock) {
     const calls = [];
     const holds = new Map();     // hold id → { key, fingerprint, max, status, lease, settled }
     const byKey = new Map();     // idempotency key → hold id
-    const state = { broke: new Set(), closed: new Set(), down: false, leaseMs: 300_000, price: new Map(), lose: new Set(), short: false, extendDown: false, settleDown: new Set(), settleAnswer: null };
+    const state = { broke: new Set(), closed: new Set(), down: false, leaseMs: 300_000, price: new Map(), lose: new Set(), cut: new Set(), short: false, extendDown: false, settleDown: new Set(), settleAnswer: null };
     const at = () => Date.now() + clock.offset;
     const lapse = (h) => { if ((h.status === 'active' || h.status === 'extended') && h.lease <= at()) h.status = 'expired'; return h; };
     const server = http.createServer((req, res) => {
@@ -41,7 +41,14 @@ function fakeBilling(clock) {
                 // A lost reply: Billing did the work, the answer never arrives.
                 const op = req.method === 'POST' ? (req.url.split('/').pop() === 'holds' ? 'create' : req.url.split('/').pop()) : 'price';
                 if (state.lose.has(op)) { state.lose.delete(op); return req.socket.destroy(); }
-                res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(doc));
+                const text = JSON.stringify(doc);
+                // A reply cut off on the way: Billing did the work and its status arrived, but its body never did.
+                if (state.cut.has(op)) {
+                    state.cut.delete(op);
+                    res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) });
+                    return res.write(text.slice(0, 8), () => req.socket.destroy());
+                }
+                res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(text);
             };
             if (state.down) return send(503, { code: 'billing.frozen' });
             const price = /^\/internal\/credits\/prices\/(usr_[0-9A-Z]+)$/.exec(req.url);
@@ -229,6 +236,22 @@ function fakeDesks(order) {
         await sessions.finish(after, 'ended', 'done');
     });
 
+    await check('quote-hold-replay: a hold reply cut off after its status is no answer: the desktop waits and the same request is asked again', async () => {
+        const dora = ids.newId('user');
+        billing.state.cut.add('create');
+        order.length = 0;
+        const s = await open(dora, { ttl_s: 600 });
+        assert.deepStrictEqual([s.state, s.end_reason, s.billing_state, order], ['placing', null, 'quoted', []], 'a reply that never arrived does not end the desktop, and no desk starts on it');
+        assert.strictEqual(holdsFor(dora).length, 1, 'Billing took the hold; its reply was cut off');
+        t.clock.offset += 5_100;
+        await sessions.tick();
+        const after = await sessions.get(s.id);
+        assert.deepStrictEqual([after.state, after.billing_state, holdsFor(dora).length, holdOf(after).status], ['running', 'held', 1, 'active'], 'the same hold, once');
+        const asks = billed(s.id).filter((c) => c.path === '/internal/credits/holds');
+        assert.deepStrictEqual([asks.length, asks[0].body], [2, asks[1].body], 'the very same request both times');
+        await sessions.finish(after, 'ended', 'done');
+    });
+
     await check('quote-hold-replay: a hold whose local write failed is recovered from Billing, not taken twice', async () => {
         const el = ids.newId('user');
         const maybe = t.db.maybe;
@@ -406,6 +429,24 @@ function fakeDesks(order) {
         await sessions.finish(await sessions.get(o.id), 'ended', 'done');
         billing.state.settleAnswer = null;
         assert.strictEqual((await sessions.get(o.id)).billing_state, 'unresolved', 'a charge above what was asked is not taken as a receipt');
+    });
+
+    await check('settlement-and-fairness: a settle reply cut off after its status is asked again in its turn, and Billing\'s receipt is kept', async () => {
+        const nell = ids.newId('user');
+        const s = await open(nell, { ttl_s: 600 });
+        t.clock.offset += 60_000;
+        billing.state.cut.add('settle');
+        await sessions.finish(await sessions.get(s.id), 'ended', 'done');
+        const waiting = await sessions.get(s.id);
+        assert.deepStrictEqual([waiting.billing_state, waiting.billing_charged_nano, waiting.billing_attempts], ['held', null, 1], 'no receipt arrived: not unresolved, tried again');
+        assert.strictEqual(holdOf(waiting).status, 'settled', 'Billing did settle it');
+        t.clock.offset += 5_100;
+        await sessions.tick();
+        const row = await sessions.get(s.id);
+        const answer = holdOf(row).settled.answer;
+        assert.deepStrictEqual([row.billing_state, String(row.billing_charged_nano), row.billing_receipt.journal_id], ['settled', answer.charge_nano_usd, answer.journal_id], 'Billing\'s one receipt, replayed by its key');
+        const settles = billed(s.id).filter((c) => c.path.endsWith('/settle'));
+        assert.deepStrictEqual([settles.length, settles[0].body], [2, settles[1].body], 'the retry is the same request');
     });
 
     await check('settlement-and-fairness: a hold already closed at the settle is unresolved, not "nothing charged"', async () => {

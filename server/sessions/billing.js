@@ -110,7 +110,13 @@ function createDesktopBilling({ config, db, fetchImpl = globalThis.fetch, now = 
             res = await fetchImpl(`${url}${path}`, { method, headers: { ...(await tokens.authHeaders({ audience })), Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
                 ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(timeoutMs) });
         } catch { const err = new Error('Billing could not be reached'); err.status = 503; err.code = 'billing.unreachable'; throw err; }
-        const data = await res.json().catch(() => null);
+        let data = null;
+        try { data = await res.json(); }
+        catch {
+            // A success whose body never arrived (cut off, or past the timeout) or is not JSON is no answer at all, not
+            // Billing's answer: it is asked again with the same key, which gets Billing's one hold or receipt back.
+            if (res.ok) { const err = new Error('Billing\'s reply did not arrive'); err.status = 503; err.code = 'billing.reply_lost'; throw err; }
+        }
         if (res.status === 401) tokens.invalidate({ audience });
         if (!res.ok) { const err = new Error(`Billing answered ${res.status}`); err.status = res.status; err.code = (data && typeof data.code === 'string' ? data.code.slice(0, 80) : 'billing.error'); throw err; }
         return data;
