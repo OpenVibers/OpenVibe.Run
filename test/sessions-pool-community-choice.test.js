@@ -1,0 +1,50 @@
+'use strict';
+// A session that names a compute pool still keeps to the person's choice of machines: a community machine (someone
+// else's computer, even sandboxed) only for a person who chose community machines (12-13, server/placement-choices.js).
+const assert = require('node:assert/strict');
+const { ids } = require('openvibe-contracts');
+const { boot, check, done } = require('./helpers/app');
+
+(async () => {
+    const COMM = ids.newId('device');
+    const leases = [];
+    const desks = {
+        enabled: true,
+        async hosts() { return [{ machine_id: COMM, trust: 'community', shared: true, online: true, free: 2, max_browser_desks: 2 }]; },
+        async lease(machine, _subject, body) { leases.push({ machine, ...body }); return { machine_id: machine, ...body, shared: true }; },
+        async get(machine, desk) { return leases.find((l) => l.machine === machine && l.desk === desk) || null; },
+        async end() { return { ended: true }; },
+        async act() { return null; },
+    };
+    const t = await boot({ appOpts: { desks }, env: {
+        RUN_COMPUTE_POOLS: JSON.stringify({ browser: { strategy: 'automatic', currency: 'USD' } }),
+        RUN_COMPUTE_INVENTORY: JSON.stringify({ [COMM]: { pool: 'browser', ram_mb: 4096, region: 'eu', hourly: 0.02, currency: 'USD' } }),
+    } });
+    const { sessions } = t.app.locals;
+    const ada = ids.newId('user');
+    const as = { token: t.network.signUser({ subject: ada }) };
+    const open = async () => {
+        const r = await t.call('POST', '/api/v1/sessions?pool=browser', { ...as, body: { kind: 'browser' } });
+        assert.equal(r.status, 201, r.text);
+        return r.json.id;
+    };
+    const read = async (id) => (await t.call('GET', '/api/v1/sessions/' + id, as)).json;
+
+    try {
+        let first;
+        await check('a pool session never lands on a community machine for a person who did not choose them', async () => {
+            first = await open();
+            await sessions.tick();
+            assert.equal((await read(first)).state, 'placing');
+            assert.deepEqual(leases, [], 'no desk was leased on the community machine');
+        });
+
+        await check('once the person chooses community machines, the same pool places there', async () => {
+            assert.equal((await t.call('PUT', '/api/v1/me/placement', { ...as, body: { community: true } })).status, 200);
+            t.clock.offset += 6000;
+            await sessions.tick();
+            const s = await read(first);
+            assert.deepEqual([s.state, s.placement.machine], ['running', COMM]);
+        });
+    } finally { await t.close(); }
+})().then(done).catch((e) => { console.error(e); process.exit(1); });
