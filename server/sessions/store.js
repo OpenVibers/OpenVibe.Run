@@ -99,6 +99,17 @@ async function dueDeskCleanup(db, now) {
 async function advanceDeskCleanup(db, id, previous, next) {
     return Boolean(await db.maybe("UPDATE run_sessions SET desk_cleanup_after = $3 WHERE id = $1 AND state = 'ended' AND desk_cleanup_after = $2 RETURNING id", [id, previous, next]));
 }
+/** A session its person deleted while its desk cleanup was due (server/sessions/deletion.js marks it erase_after_cleanup):
+ *  once that cleanup has run, what it left and the row go together, and only while it is still ended, still marked and
+ *  no cleanup is due again. → whether it was erased */
+async function eraseAfterCleanup(db, id) {
+    return db.tx(async (t) => {
+        const row = await t.maybe("SELECT id FROM run_sessions WHERE id = $1 AND state = 'ended' AND desk_cleanup_after IS NULL AND erase_after_cleanup IS NOT NULL FOR UPDATE", [id]);
+        if (!row) return false;
+        for (const table of ['run_session_control_guests', 'run_session_actions', 'run_session_fill_requests']) await t.exec(`DELETE FROM ${table} WHERE session_id = $1`, [id]);
+        return await t.exec('DELETE FROM run_sessions WHERE id = $1', [id]) > 0;
+    });
+}
 
 
 /** The owner's sessions, newest first: state running (placing, starting or running; the default), ended, or all. */
@@ -179,6 +190,6 @@ async function update(t, id, fields, expected = null) {
     return fromDb(row);
 }
 
-module.exports = { present, insert, get, lock, listOf, open, openCount, dueDeskCleanup, advanceDeskCleanup, update, noteCommand, newSessionId, deskOf, digestOf, deskSeconds };
+module.exports = { present, insert, get, lock, listOf, open, openCount, dueDeskCleanup, advanceDeskCleanup, eraseAfterCleanup, update, noteCommand, newSessionId, deskOf, digestOf, deskSeconds };
 
 module.exports.maintenance = { ttlDeadline, idleDeadline, deskDeadline, dueExpiry, dueLease, noteLeaseCheck };

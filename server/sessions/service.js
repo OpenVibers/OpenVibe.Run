@@ -789,7 +789,11 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             if (!await store.advanceDeskCleanup(db, row.id, row.desk_cleanup_after, retry)) continue;
             void (async () => {
                 await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id, exactAbsence: true });
-                await store.advanceDeskCleanup(db, row.id, retry, null);
+                if (!await store.advanceDeskCleanup(db, row.id, retry, null)) return;
+                // The desk is gone: a deletion that held this session for it finishes now. The mark is read fresh here,
+                // since the deletion may have come while Bot was answering.
+                await store.eraseAfterCleanup(db, row.id)
+                    .catch((e) => log.warn(`[Run] session ${row.id}: its deletion waits for the same request again (${e.code || e.message})`));
             })().catch((e) => log.warn(`[Run] session ${row.id}: desk cleanup will retry (${e.code || e.message})`));
         }
     }

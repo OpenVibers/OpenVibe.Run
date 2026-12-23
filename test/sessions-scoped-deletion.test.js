@@ -189,12 +189,14 @@ function fakeDesks() {
             const row = await t.db.one('SELECT machine, desk, desk_cleanup_after FROM run_sessions WHERE id = $1', [s.id]);
             assert.ok(row.machine && row.desk && row.desk_cleanup_after != null, 'Run still knows the desk and will end it');
             assert.equal(await count('run_session_actions', s.id), 0, 'the timeline is erased already');
-            // The cleanup sweep ends the desk; the same request then finishes.
+            // The cleanup sweep ends the desk and then erases the held session itself (test/sessions-deletion-sweep.test.js);
+            // the same request sent again finds nothing left, as after any finished session deletion.
             await t.db.exec('UPDATE run_sessions SET desk_cleanup_after = 0 WHERE id = $1', [s.id]);
             await t.app.locals.sessions.tick();
             assert.ok(!desks.desktops.has(desk), 'the sweep ended the desk');
-            await t.db.exec('UPDATE run_sessions SET desk_cleanup_after = NULL WHERE id = $1', [s.id]);
-            assert.equal((await remove({ scope: 'session', session_id: s.id })).complete, true);
+            for (let i = 0; i < 200 && await count('run_sessions', s.id); i++) await new Promise((r) => setTimeout(r, 10));
+            assert.equal(await count('run_sessions', s.id), 0, 'the sweep erased the held session');
+            await remove({ scope: 'session', session_id: s.id }, { status: 404 });
         });
 
         await check('all: a desk Bot may still be starting is held, not erased with its cleanup', async () => {

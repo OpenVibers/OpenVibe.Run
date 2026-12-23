@@ -15,7 +15,8 @@
  *                                       then the same erase as account deletion (server/account-data.js)
  *
  * A session whose desk Bot may still be finishing (desk_cleanup_after) keeps its row until that cleanup has run: the
- * record names it under `held` and says `complete: false`, and the same request later finishes it. Desk time already
+ * record names it under `held` and says `complete: false`. The row is marked erase_after_cleanup, so the cleanup sweep
+ * (server/sessions/service.js) erases it once the desk is gone; sending the same request again also finishes it. Desk time already
  * queued for Billing stays, as with account deletion: it is the money record.
  */
 const crypto = require('crypto');
@@ -72,6 +73,8 @@ function createDeletion({ db, sessions, accountData = null, now = () => Date.now
         }
         rec.add('run_session_actions', await db.exec('DELETE FROM run_session_actions WHERE session_id = $1', [row.id]));
         rec.add('run_session_fill_requests', await db.exec('DELETE FROM run_session_fill_requests WHERE session_id = $1', [row.id]));
+        // Marked before the erase is tried: a cleanup that ends between the two still finds the mark and erases the row.
+        await db.exec('UPDATE run_sessions SET erase_after_cleanup = $3 WHERE id = $1 AND owner = $2 AND erase_after_cleanup IS NULL', [row.id, row.owner, now()]);
         const gone = await db.exec("DELETE FROM run_sessions WHERE id = $1 AND owner = $2 AND state = 'ended' AND desk_cleanup_after IS NULL", [row.id, row.owner]);
         if (gone) rec.add('run_sessions', gone);
         // Not erased: held while its desk cleanup is due, unless another request erased it meanwhile.
