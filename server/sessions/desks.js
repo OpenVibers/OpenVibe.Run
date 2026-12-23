@@ -5,7 +5,7 @@
  * machines and their desks; Run asks it, as the session's person (X-OV-Subject), where a desk may go, leases one,
  * acts on it and ends it:
  *
- *   hosts(subject, kind?)                       GET    /api/v1/desk-hosts[?kind=desktop]           → [{ machine_id, trust, … }]
+ *   hosts(subject, kind?, { strict }?)          GET    /api/v1/desk-hosts[?kind=desktop]           → [{ machine_id, trust, … }]
  *   lease(machine, subject, body)               POST   /api/v1/machines/:id/desk-leases            → bot.desk-lease@1
  *   get(machine, desk, subject)                 GET    /api/v1/machines/:id/desk-leases/:desk      → the lease | null (404)
  *   act(machine, desk, subject, { id, kind, value })  POST …/desk-leases/:desk/commands           → bot.command-result@1 fields
@@ -86,9 +86,14 @@ function createDeskClient({ config, fetchImpl = globalThis.fetch, now = () => Da
             return out && out.pairing && typeof out.pairing.code === 'string' ? out.pairing : null;
         },
         note,
-        async hosts(subject, kind = 'browser') {
+        async hosts(subject, kind = 'browser', { strict = false } = {}) {
             // A whole desktop's hosts are only those that lend desktops (Bot, contracts 0.433.0).
             const out = await call('GET', kind === 'desktop' ? '/api/v1/desk-hosts?kind=desktop' : '/api/v1/desk-hosts', subject);
+            // Bot always answers { hosts: [...] }. strict (the compute autoscaler, which rents when a person has no free
+            // machine): a 404 or a reply without that list is a failed read, never "no machines"; placement keeps [].
+            if (strict && !(out && Array.isArray(out.hosts))) {
+                throw new DeskError(502, 'run.session.bad_hosts_reply', out ? 'Bot answered without a host list' : 'Bot answered HTTP 404 for desk hosts', { retryable: true });
+            }
             const hosts = out && Array.isArray(out.hosts) ? out.hosts : [];
             // sandboxed (Bot, 12-13): the person's own machine that is also a desk host for others runs every desk in a sandbox
             // whose browser needs Network's egress plan, so it is prepared there too (the owner's ov-node-01 drew no frame).

@@ -10,6 +10,7 @@ const { ids } = require('openvibe-contracts');
 const { testDb } = require('./helpers/db');
 const { createBroker } = require('../server/compute/broker');
 const { createPlacementChoices } = require('../server/placement-choices');
+const { createDeskClient } = require('../server/sessions/desks');
 
 (async () => {
     const now = Date.UTC(2026, 11, 22);
@@ -125,6 +126,87 @@ const { createPlacementChoices } = require('../server/placement-choices');
             assert.deepEqual(bought, ['us'], 'one rental, in the region of the wait no free desk serves');
             console.log('ok - the rental is bought to the needs of the wait left unserved, not of an older served one');
         } catch (e) { wrong.push('purchase for the unserved wait: ' + e.message); } finally { await t.close(); }
+    }
+
+    // Review point 4 (5456888b): arrival order reversed. The older US wait cannot use the one free EU desk (placement's
+    // choose() refuses it outside the wait's region), so the desk serves the newer EU wait and the rental is for the US
+    // wait. Matching that ignored region gave the EU desk to the US wait and bought an EU machine nobody lacked.
+    {
+        const t = await testDb();
+        try {
+            const eu = ids.newId('user'), us = ids.newId('user');
+            const desk = host(OFFICIAL, 'first-party');
+            const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER,
+                inventory: { [OFFICIAL]: { pool: 'p', ram_mb: 4096, region: 'eu', hourly: 0.02, currency: 'USD' } },
+                pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 3 } },
+                providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+            const bought = [];
+            const quote = (id, region, hourly) => ({ provider: 'hetzner', id, hourly, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region, tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: now + 60000 });
+            const adapters = { hetzner: {
+                quote: async () => [quote('cx-eu', 'eu', 0.05), quote('cx-us', 'us', 0.1)],
+                provision: async (q) => { bought.push(q.region); return { id: 'remote-' + bought.length }; },
+                health: async () => ({ state: 'running' }), release: async () => {},
+            } };
+            const desks = { enabled: true, hosts: async () => [desk] };
+            const wait = (id, who, at, region) => t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool, requirements)
+                VALUES ($1, $2, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $3, $3, 'p', $4)`, [id, 'user:' + who, at, JSON.stringify({ region })]);
+            await wait('ses_us', us, now - 90000, 'us');
+            await wait('ses_eu', eu, now - 60000, 'eu');
+            await createBroker({ db: t.db, config, adapters, desks, choices: createPlacementChoices({ db: t.db, now: () => now }), now: () => now, log: { warn() {} } }).tick();
+            assert.deepEqual(bought, ['us'], 'the free EU desk serves the EU wait; the US wait gets a US rental');
+            console.log('ok - a free desk outside a wait\'s region does not stand in for that wait\'s rental');
+        } catch (e) { wrong.push('region-aware matching: ' + e.message); } finally { await t.close(); }
+    }
+
+    // Review point 3 (5456888b): through the real desk client, Bot's 404 or a reply that is not a host list is a failed
+    // read, never "this person has no machine", for the waiting person and for the compute owner alike.
+    for (const c of [
+        { name: 'Bot\'s 404 for a waiting person\'s machines rents nothing', person: 'missing', rented: false },
+        { name: 'Bot\'s malformed reply for a waiting person\'s machines rents nothing', person: 'malformed', rented: false },
+        { name: 'Bot\'s reply without a host list for a waiting person rents nothing', person: 'nolist', rented: false },
+        { name: 'Bot\'s 404 for the compute owner\'s machines rents nothing', owner: 'missing', rented: false },
+        { name: 'control: Bot\'s empty host list for a waiting person does rent', rented: true },
+    ]) {
+        const t = await testDb();
+        try {
+            const person = ids.newId('user');
+            const created = [];
+            const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, inventory: {},
+                pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2 } },
+                providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+            const adapters = { hetzner: {
+                quote: async () => [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: now + 60000 }],
+                provision: async () => { created.push('hetzner'); return { id: 'remote-1' }; },
+                health: async () => ({ state: 'running' }), release: async () => {},
+            } };
+            const reply = (mode) => mode === 'missing' ? new Response(JSON.stringify({ code: 'not_found' }), { status: 404 })
+                : mode === 'malformed' ? new Response('<html>gateway</html>', { status: 200 })
+                    : mode === 'nolist' ? new Response(JSON.stringify({ ok: true }), { status: 200 })
+                        : new Response(JSON.stringify({ hosts: [] }), { status: 200 });
+            const desks = createDeskClient({ config: { oauth: { clientId: 'run', clientSecret: 'test-only' }, network: { internalUrl: 'https://network.test' },
+                dispatch: { botUrl: 'https://bot.test', botAudience: 'openvibe.bot', timeoutMs: 1000 } }, now: () => now, fetchImpl: async (url, options) => {
+                if (url.endsWith('/oauth/token')) return new Response(JSON.stringify({ access_token: 'test-only', token_type: 'Bearer', expires_in: 3600 }), { status: 200 });
+                const subject = String(options.headers['X-OV-Subject']).replace(/^user:/, '');
+                return reply(subject === OWNER ? c.owner : c.person);
+            } });
+            await t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool)
+                VALUES ('ses_wait', $1, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $2, $2, 'p')`, ['user:' + person, now - 60000]);
+            await createBroker({ db: t.db, config, adapters, desks, choices: createPlacementChoices({ db: t.db, now: () => now }), now: () => now, log: { warn() {} } }).tick();
+            if (created.length !== (c.rented ? 1 : 0)) wrong.push(`${c.name}: rented ${created.length}`);
+            else console.log('ok -', c.name);
+        } catch (e) { wrong.push(`${c.name}: ${e.message}`); } finally { await t.close(); }
+    }
+    {
+        // Placement keeps its answer: a 404 there is still "nowhere to place yet", so the session waits.
+        const client = createDeskClient({ config: { oauth: { clientId: 'run', clientSecret: 'test-only' }, network: { internalUrl: 'https://network.test' },
+            dispatch: { botUrl: 'https://bot.test', botAudience: 'openvibe.bot', timeoutMs: 1000 } }, now: () => now, fetchImpl: async (url) => url.endsWith('/oauth/token')
+            ? new Response(JSON.stringify({ access_token: 'test-only', token_type: 'Bearer', expires_in: 3600 }), { status: 200 })
+            : new Response('{}', { status: 404 }) });
+        try {
+            assert.deepEqual(await client.hosts(ids.newId('user')), [], 'placement reads a 404 as no host, as before');
+            await assert.rejects(client.hosts(ids.newId('user'), 'browser', { strict: true }), { code: 'run.session.bad_hosts_reply', retryable: true });
+            console.log('ok - a strict host read refuses a 404; placement\'s read is unchanged');
+        } catch (e) { wrong.push('strict host read: ' + e.message); }
     }
 
     // The choice read the autoscaler uses: a failed read throws when strict and is never remembered as a choice.

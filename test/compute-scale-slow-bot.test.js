@@ -75,6 +75,52 @@ const { createPlacementChoices } = require('../server/placement-choices');
             else console.log('ok -', s.name);
         } finally { await t.close(); }
     }
+
+    // Review point 5 (5456888b): two people in the first pool whose machines take 20 s each to read use up every pass's
+    // budget if the pass always asks in pool order; the later pool's overdue person is then never asked and never gets
+    // the rental its quote offers. Whoever was asked least recently goes first, so the later pool's person is asked on
+    // the next pass, and the slow pool's people are still asked too.
+    {
+        const t = await testDb();
+        let clock = start;
+        const now = () => clock;
+        const slow = [ids.newId('user'), ids.newId('user')], late = ids.newId('user');
+        const pool = { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 5 };
+        const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, inventory: {}, pools: { a: { ...pool }, b: { ...pool } },
+            providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+        let n = 0;
+        const adapters = { hetzner: {
+            quote: async () => [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: clock + 3600000 }],
+            provision: async () => ({ id: 'remote-' + (++n) }),
+            health: async () => ({ state: 'running' }), release: async () => {},
+        } };
+        const asked = [];
+        const desks = { enabled: true, hosts: async (subject) => {
+            const who = String(subject).replace(/^user:/, '');
+            if (who === OWNER) return [];
+            asked.push(who);
+            if (slow.includes(who)) clock += 20000;
+            return [];
+        } };
+        try {
+            const wait = (id, who, at, poolId) => t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, compute_pool)
+                VALUES ($1, $2, 'browser', 'placing', 1280, 720, 900, 60, 'wait', $3, $3, $4)`, [id, 'user:' + who, at, poolId]);
+            await wait('ses_slow0', slow[0], start - 120000, 'a');
+            await wait('ses_slow1', slow[1], start - 110000, 'a');
+            await wait('ses_late', late, start - 100000, 'b');
+            const broker = createBroker({ db: t.db, config, adapters, desks, choices: createPlacementChoices({ db: t.db, now }), now, log: { warn() {} } });
+            await broker.tick();
+            const first = asked.length;
+            await broker.tick();
+            await broker.tick();
+            const pools = (await t.db.many('SELECT pool FROM run_compute_rentals')).map((r) => r.pool);
+            assert.ok(asked.includes(late), `the later pool's person is asked within three passes (asked: ${asked.length})`);
+            assert.ok(pools.includes('b'), `the later pool rents for its overdue person (rentals in: ${pools.join(',') || 'none'})`);
+            assert.ok(asked.lastIndexOf(slow[0]) >= first && asked.lastIndexOf(slow[1]) >= first, 'the slow pool\'s people are asked again too');
+            assert.ok(clock - start <= 3 * 40000, 'each pass still stops asking once it has spent its time');
+            console.log('ok - slow reads in one pool do not starve another pool\'s overdue person');
+        } catch (e) { wrong.push('starvation across pools: ' + e.message); } finally { await t.close(); }
+    }
     assert.deepEqual(wrong, [], 'a slow or silent Bot costs the compute tick about one call');
     console.log('the autoscaler bounds its Bot reads per pass: passed');
 })().catch((e) => { console.error(e); process.exitCode = 1; });
