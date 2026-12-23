@@ -162,19 +162,23 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     async function finish(row, reason, detail = null, options = {}) {
         return row && row.actor_id ? profiles.lock(row.owner, row.actor_id, async () => finishLocked(await store.get(db, row.id), reason, detail, options)) : finishLocked(row, reason, detail, options);
     }
+    /** → true once Bot no longer holds this session's desk (ended, or another session's lease is there now). */
     async function releaseDesk(row) {
-        try { await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id }); }
-        catch (e) { log.warn(`[Run] session ${row.id}: the desk did not end cleanly (${e.code || e.message})`); }
+        try { await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id }); return true; }
+        catch (e) { log.warn(`[Run] session ${row.id}: the desk did not end cleanly (${e.code || e.message})`); return e.code === 'run.session.other_lease'; }
     }
-    async function finishLocked(row, reason, detail = null, { release = true, save = true, expectedLease = null, expectedPlacement = null } = {}) {
+    // retryRelease (scoped deletion): a running desk Bot did not confirm ending is queued for the durable desk cleanup
+    // (desk_cleanup_after, due now), so Run keeps the tuple and ends it later instead of forgetting it.
+    async function finishLocked(row, reason, detail = null, { release = true, save = true, retryRelease = false, expectedLease = null, expectedPlacement = null } = {}) {
         if (!row || row.state === 'ended') return row;
         if (expectedPlacement && (!samePlacement(row, expectedPlacement) || row.state !== expectedPlacement.state)) return row;
         const running = row.state === 'running';
+        let unreleased = false;
         if (release && running && row.machine && row.desk && desks.enabled) {
             if (row.actor_id && save) {
                 try { await saveProfile(row, true); } catch { detail = 'The last sign-in changes could not be saved; the earlier saved copy is kept.'; }
             }
-            await releaseDesk(row);
+            unreleased = !await releaseDesk(row);
         }
         const stopped = await db.tx(async (t) => {
             const fresh = await store.lock(t, row.id);
@@ -185,7 +189,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             const metered = await meter(t, ended, { final: true });
             // Stop may not have seen a POST which Bot has accepted but not answered. Preserve the
             // terminal tuple and arrange a delayed, durable cleanup as well as the immediate attempt.
-            const cleanupAt = release && fresh.state === 'starting' && fresh.machine && fresh.desk ? ended.ended_at + STARTING_STALE_MS : null;
+            const cleanupAt = release && fresh.state === 'starting' && fresh.machine && fresh.desk ? ended.ended_at + STARTING_STALE_MS
+                : retryRelease && unreleased && fresh.desk && samePlacement(fresh, row) ? ended.ended_at : null;
             const saved = await store.update(t, row.id, { state: 'ended', ended_at: ended.ended_at, end_reason: reason, end_detail: ended.end_detail, metered_minutes: metered, desk_cleanup_after: cleanupAt, updated_at: now() });
             stills.delete(row.id);
             await emit(t, saved, 'run.session.ended');
@@ -396,7 +401,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     async function dropProfile(owner, actorId) {
         return profiles.lock(owner, actorId, async (t) => {
             const open = await t.maybe("SELECT id FROM run_sessions WHERE owner=$1 AND actor_id=$2 AND state<>'ended'", [owner, actorId]);
-            const ended = open ? await finishLocked(await store.get(db, open.id), 'ended', 'deleted by its person', { save: false }) : null;
+            const ended = open ? await finishLocked(await store.get(db, open.id), 'ended', 'deleted by its person', { save: false, retryRelease: true }) : null;
             const gone = await t.many('DELETE FROM run_actor_profiles WHERE owner=$1 AND actor_id=$2 RETURNING sealed', [owner, actorId]);
             return { stopped: ended && ended.state === 'ended' ? 1 : 0, erased: gone.filter((r) => r.sealed).length };
         });

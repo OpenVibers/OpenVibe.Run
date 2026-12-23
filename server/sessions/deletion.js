@@ -36,7 +36,7 @@ class DeletionError extends Error {
 /** The request's scope and target, or a DeletionError: an unknown scope or field is refused, never ignored. */
 function parse(body) {
     const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
-    const need = SCOPES[b.scope];
+    const need = typeof b.scope === 'string' && Object.hasOwn(SCOPES, b.scope) ? SCOPES[b.scope] : null;
     if (!need) throw new DeletionError(422, 'run.deletion.scope', `scope is one of ${Object.keys(SCOPES).join(', ')}`);
     const extra = Object.keys(b).find((k) => k !== 'scope' && !need.includes(k));
     if (extra) throw new DeletionError(422, 'run.deletion.invalid', `${b.scope} does not take ${extra}`.slice(0, 120));
@@ -49,7 +49,10 @@ function parse(body) {
 }
 
 function createDeletion({ db, sessions, accountData = null, now = () => Date.now() }) {
-    const erasing = () => accountData || require('../account-data').create({ db });
+    // keepSessions: some of the person's sessions are held (their desk may still be on its machine), so the account
+    // erase leaves run_sessions alone and this module erases the rest of them itself.
+    const erasing = (keepSessions) => keepSessions ? require('../account-data').create({ db, keep: ['run_sessions'] })
+        : accountData || require('../account-data').create({ db });
 
     function record(scope, target) {
         const erased = {};
@@ -64,14 +67,15 @@ function createDeletion({ db, sessions, accountData = null, now = () => Date.now
     async function eraseSession(row, rec, save) {
         rec.revoked.shares += await db.exec('DELETE FROM run_session_control_guests WHERE session_id = $1', [row.id]);
         if (row.state !== 'ended') {
-            const ended = await sessions.finish(row, 'ended', DELETED, { save });
+            const ended = await sessions.finish(row, 'ended', DELETED, { save, retryRelease: true });
             if (ended && ended.state === 'ended') rec.revoked.sessions_stopped++;
         }
         rec.add('run_session_actions', await db.exec('DELETE FROM run_session_actions WHERE session_id = $1', [row.id]));
         rec.add('run_session_fill_requests', await db.exec('DELETE FROM run_session_fill_requests WHERE session_id = $1', [row.id]));
         const gone = await db.exec("DELETE FROM run_sessions WHERE id = $1 AND owner = $2 AND state = 'ended' AND desk_cleanup_after IS NULL", [row.id, row.owner]);
         if (gone) rec.add('run_sessions', gone);
-        else rec.held.push({ session_id: row.id, reason: 'desk_cleanup' });
+        // Not erased: held while its desk cleanup is due, unless another request erased it meanwhile.
+        else if (await db.maybe('SELECT id FROM run_sessions WHERE id = $1', [row.id])) rec.held.push({ session_id: row.id, reason: 'desk_cleanup' });
     }
 
     async function sessionsWhere(owner, column, value) {
@@ -107,10 +111,14 @@ function createDeletion({ db, sessions, accountData = null, now = () => Date.now
         } else {
             const open = await db.many("SELECT id FROM run_sessions WHERE owner = $1 AND state <> 'ended'", [owner]);
             for (const { id } of open) {
-                const ended = await sessions.finish(await sessions.get(id), 'ended', DELETED, { save: false });
+                const ended = await sessions.finish(await sessions.get(id), 'ended', DELETED, { save: false, retryRelease: true });
                 if (ended && ended.state === 'ended') rec.revoked.sessions_stopped++;
             }
-            const counts = await erasing().erase([person]);
+            // A desk Bot may still be starting or holding keeps its session row (and with it the cleanup that ends the
+            // desk); what it left is erased now, the row when the same request comes again.
+            await each((await db.many('SELECT id FROM run_sessions WHERE owner = $1 AND desk_cleanup_after IS NOT NULL ORDER BY created_at', [owner])).map((r) => r.id), false);
+            if (rec.held.length) rec.add('run_sessions', await db.exec("DELETE FROM run_sessions WHERE owner = $1 AND state = 'ended' AND desk_cleanup_after IS NULL", [owner]));
+            const counts = await erasing(rec.held.length > 0).erase([person]);
             for (const [k, n] of Object.entries(counts.erased || {})) rec.add(k, n);
             Object.assign(rec.retained, counts.retained || {});
         }

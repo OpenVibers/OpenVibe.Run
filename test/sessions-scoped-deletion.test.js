@@ -8,13 +8,19 @@ const { boot, check, done } = require('./helpers/app');
 function fakeDesks() {
     const desktops = new Map();
     const exports = [];
-    return {
-        desktops, exports,
+    const out = {
+        desktops, exports, failEnd: 0, gate: null, entered: null,
         enabled: true,
         async hosts() { return [{ machine_id: 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2C', trust: 'first-party', shared: true, online: true, free: 9 }]; },
         async lease(_host, subject, body) { desktops.set(body.desk, { subject, profile: { cookies: [], origins: [] } }); return body; },
         async get(_host, desk) { return desktops.get(desk) || null; },
-        async end(_host, desk) { return desktops.delete(desk) ? { ended: true } : null; },
+        async end(_host, desk) {
+            // failEnd: Bot answers the next ends with a 503, and the desk keeps running.
+            // gate: the end waits until the test opens it (Bot slow to answer); entered() fires as it starts waiting.
+            if (out.gate) { if (out.entered) out.entered(); await out.gate; }
+            if (out.failEnd > 0) { out.failEnd--; throw Object.assign(new Error('Bot answered HTTP 503'), { status: 503, code: 'run.session.bot_refused' }); }
+            return desktops.delete(desk) ? { ended: true } : null;
+        },
         async act(_host, desk, _subject, command) {
             const local = desktops.get(desk);
             const { action } = command.value || {};
@@ -23,6 +29,7 @@ function fakeDesks() {
             return { id: command.id, result: 'ack', data: { done: true } };
         },
     };
+    return out;
 }
 
 (async () => {
@@ -149,6 +156,60 @@ function fakeDesks() {
             assert.ok(rec.complete);
             assert.equal(desks.desktops.size, 0);
             assert.equal(await count('run_sessions', s.id), 0);
+            assert.equal(Number((await t.db.one('SELECT count(*)::int AS n FROM run_sessions WHERE owner = $1', ['user:' + subject])).n), 0);
+        });
+        await check('a scope named after an inherited object key is refused with 422, not a 500', async () => {
+            for (const scope of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) await remove({ scope }, { status: 422 });
+        });
+
+        await check('two deletions of one session at once: neither reports a hold that is not there', async () => {
+            const s = await open();
+            let open_; desks.gate = new Promise((r) => { open_ = r; });
+            const first = new Promise((r) => { desks.entered = r; });
+            const a = t.call('POST', '/api/v1/deletions', { ...owner, body: { scope: 'session', session_id: s.id } });
+            await first;   // the first is stopping the desk, and Bot has not answered yet
+            const second = new Promise((r) => { desks.entered = r; });
+            const b = t.call('POST', '/api/v1/deletions', { ...owner, body: { scope: 'session', session_id: s.id } });
+            await second;  // the second read the session before the first erased it
+            desks.entered = null; desks.gate = null; open_();
+            for (const r of await Promise.all([a, b])) {
+                assert.equal(r.status, 200, r.text);
+                assert.deepEqual([r.json.complete, r.json.held], [true, []]);
+            }
+            assert.equal(await count('run_sessions', s.id), 0);
+        });
+
+        await check('Bot answers 503 to the desk end: the session is held and its cleanup queued, not erased as done', async () => {
+            const s = await open();
+            const desk = (await request('GET', '/sessions/' + s.id)).placement.desk;
+            desks.failEnd = 1;
+            const rec = await remove({ scope: 'session', session_id: s.id });
+            assert.deepEqual([rec.complete, rec.held], [false, [{ session_id: s.id, reason: 'desk_cleanup' }]]);
+            assert.ok(desks.desktops.has(desk), 'the desk is still running on its machine');
+            const row = await t.db.one('SELECT machine, desk, desk_cleanup_after FROM run_sessions WHERE id = $1', [s.id]);
+            assert.ok(row.machine && row.desk && row.desk_cleanup_after != null, 'Run still knows the desk and will end it');
+            assert.equal(await count('run_session_actions', s.id), 0, 'the timeline is erased already');
+            // The cleanup sweep ends the desk; the same request then finishes.
+            await t.db.exec('UPDATE run_sessions SET desk_cleanup_after = 0 WHERE id = $1', [s.id]);
+            await t.app.locals.sessions.tick();
+            assert.ok(!desks.desktops.has(desk), 'the sweep ended the desk');
+            await t.db.exec('UPDATE run_sessions SET desk_cleanup_after = NULL WHERE id = $1', [s.id]);
+            assert.equal((await remove({ scope: 'session', session_id: s.id })).complete, true);
+        });
+
+        await check('all: a desk Bot may still be starting is held, not erased with its cleanup', async () => {
+            const s = await open();
+            const other = await open();
+            await t.db.exec("UPDATE run_sessions SET state = 'starting' WHERE id = $1", [s.id]);
+            const rec = await remove({ scope: 'all' });
+            assert.deepEqual([rec.complete, rec.held], [false, [{ session_id: s.id, reason: 'desk_cleanup' }]]);
+            const kept = await t.db.one('SELECT machine, desk, desk_cleanup_after FROM run_sessions WHERE id = $1', [s.id]);
+            assert.ok(kept.machine && kept.desk && kept.desk_cleanup_after != null, 'the delayed desk cleanup is still queued');
+            assert.equal(await count('run_session_actions', s.id), 0);
+            assert.equal(await count('run_sessions', other.id), 0, 'everything else is erased now');
+            await t.db.exec('UPDATE run_sessions SET desk_cleanup_after = NULL WHERE id = $1', [s.id]);
+            const again = await remove({ scope: 'all' });
+            assert.equal(again.complete, true);
             assert.equal(Number((await t.db.one('SELECT count(*)::int AS n FROM run_sessions WHERE owner = $1', ['user:' + subject])).n), 0);
         });
     } finally { await t.close(); }

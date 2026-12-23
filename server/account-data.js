@@ -46,8 +46,10 @@ async function extraErase(t, subjects, counts) {
     counts.add(counts.retained, 'run_jobs_tombstoned', await t.exec(`UPDATE run_jobs SET requester = 'user:deleted' WHERE requester = ANY($1::text[])`, [forms]));
 }
 
-function create({ db, log = console } = {}) {
-    return createAccountData({ db, service: 'run', tables: TABLES, extraExport, extraErase, log });
+// keep: tables this instance leaves alone (scoped deletion's `all` erases the sessions it may erase itself, and keeps
+// the ones whose desk Bot may still hold).
+function create({ db, log = console, keep = [] } = {}) {
+    return createAccountData({ db, service: 'run', tables: TABLES.filter((e) => !keep.includes(e.table)), extraExport, extraErase, log });
 }
 
 module.exports = { create, TABLES, TOPICS, extraExport, extraErase };
