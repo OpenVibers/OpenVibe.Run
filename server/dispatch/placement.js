@@ -220,6 +220,30 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
     }
 
     /**
+     * Adjust candidate offers' free worker slots against the jobs Run has placed since the offer was reported.
+     * platform.resource-offer@1 defines capacity.workers as free slots at updated_at; jobs already active when the
+     * machine reported are reflected in that number, so only Run's placed/running jobs at or after updated_at are
+     * subtracted (and offers without updated_at count all active jobs, the older total-slots assumption).
+     */
+    async function withCapacity(list, row) {
+        if (!db) return list;
+        const capped = list.some((o) => o && o.kind === 'node' && o.capacity && o.capacity.workers && Number.isInteger(o.capacity.workers[row.class]));
+        if (!capped) return list;
+        const active = await db.many("SELECT node_id, class, updated_at FROM run_jobs WHERE state IN ('placed', 'running') AND node_id IS NOT NULL");
+        return list.map((o) => {
+            if (!o || o.kind !== 'node' || !o.capacity || !o.capacity.workers) return o;
+            const slots = o.capacity.workers[row.class];
+            if (!Number.isInteger(slots)) return o;
+            const reportedAt = Date.parse(o.updated_at || '');
+            const used = active.filter((r) => r.node_id === o.node_id && r.class === row.class
+                && (!Number.isFinite(reportedAt) || Number(r.updated_at) >= reportedAt)).length;
+            const free = Math.max(0, slots - used);
+            if (free === slots) return o;
+            return { ...o, capacity: { ...o.capacity, workers: { ...o.capacity.workers, [row.class]: free } } };
+        });
+    }
+
+    /**
      * The node to run this job on, or null when no offer is eligible. The requirements are the job's own
      * (the contract's default was filled in at submit), plus the class it runs. A job that names a machine
      * (Codes C9c) is placed only there: the placer is not asked, and a machine that is not usable is an error,
@@ -231,12 +255,15 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         if (pinned) {
             const status = await pinStatus(pinned, row.class, row.requester);
             if (!status.ok) throw new PlacementError(status.code, status.detail, { retryable: status.code === 'run.job.node_offline' });
-            const o = status.offer;
+            const o = (await withCapacity([status.offer], row))[0];
+            const pinnedSlots = o.capacity?.workers?.[row.class];
+            if (Number.isInteger(pinnedSlots) && pinnedSlots <= 0) return null;   // pinned machine full: wait queued, never move
+            const placedOffer = o;
             return {
-                node_id: o.node_id, provider: o.provider ?? null, region: o.region ?? null, kind: o.kind,
-                offer_id: o.offer_id, trust: o.trust, reasons: [`pinned to ${o.node_id}`],
-                option_key: optionKey(o), step_kind: row.class,
-                explain: publicExplain({ line: `On ${displayNameOf(o, personOf(row.requester))}: this job was pinned there.`, ranked: [], rejected: [] }),
+                node_id: placedOffer.node_id, provider: placedOffer.provider ?? null, region: placedOffer.region ?? null, kind: placedOffer.kind,
+                offer_id: placedOffer.offer_id, trust: placedOffer.trust, reasons: [`pinned to ${placedOffer.node_id}`],
+                option_key: optionKey(placedOffer), step_kind: row.class,
+                explain: publicExplain({ line: `On ${displayNameOf(placedOffer, personOf(row.requester))}: this job was pinned there.`, ranked: [], rejected: [] }),
             };
         }
         const requirements = { ...obj(row.job).requirements || requirementsDefault(row.class) };
@@ -282,22 +309,9 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
                 || (pc.promotion_expires && !(Date.parse(pc.promotion_expires) > now()))) return [];
             return [{ ...o, trust: 'partner', owner: undefined }];
         });
-        // A machine's offer carries the worker slots it has (capacity.workers from the internal list); subtract
-        // the placed/running jobs Run already has on that machine and class, so plan()'s free-slot check holds
-        // the rest queued instead of sending more than the worker can take.
-        if (db && candidates.some((o) => o.kind === 'node' && o.capacity && o.capacity.workers)) {
-            const rows = await db.many(`SELECT node_id, class, COUNT(*)::int AS n FROM run_jobs WHERE state IN ('placed', 'running') AND node_id IS NOT NULL GROUP BY node_id, class`);
-            const activeCount = new Map(rows.map((r) => [`${r.node_id}\0${r.class}`, Number(r.n) || 0]));
-            candidates = candidates.map((o) => {
-                if (o.kind !== 'node' || !o.capacity || !o.capacity.workers) return o;
-                const slots = o.capacity.workers[row.class];
-                if (!Number.isInteger(slots)) return o;
-                const used = activeCount.get(`${o.node_id}\0${row.class}`) || 0;
-                const free = Math.max(0, slots - used);
-                if (free === slots) return o;
-                return { ...o, capacity: { ...o.capacity, workers: { ...o.capacity.workers, [row.class]: free } } };
-            });
-        }
+        // A machine's offer carries its free worker slots at updated_at (contract capacity.workers); subtract only
+        // the placed/running jobs Run added since that report so plan() holds overflow queued.
+        candidates = await withCapacity(candidates, row);
         const poolId = config.compute && config.compute.job_pool;
         const pool = poolId && config.compute.pools[poolId];
         if (pool) {

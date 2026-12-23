@@ -839,6 +839,41 @@ async function main() {
             assert.strictEqual(bot.callsOf('POST', '/api/v1/jobs').length, posted + 2, 'the held job is sent once a slot frees');
         });
 
+        await check('a full pinned machine queues the next pinned job until its slot frees', async () => {
+            await t.db.exec("UPDATE run_jobs SET state = 'succeeded' WHERE state IN ('placed', 'running')");
+            const ada = ids.newId('user');
+            const P = PROJECT();
+            const PIN = `dev_${ids.ulid()}`;
+            t.network.members.set(`${P} ${ada}`, { role: 'owner' });
+            bot.devices.set(PIN, { classes: ['function'] });
+            t.setOffers([offer({ offer_id: `off_${PIN}`, node_id: PIN, trust: 'user-owned', owner: ada, capacity: { workers: { function: 1 } } })]);
+            const asAda = async (over = {}) => t.call('POST', '/api/v1/jobs', {
+                body: t.request(over),
+                token: t.network.signService({ sub: 'svc:codes', cap: ['run.job.submit', 'run.job.read'] }),
+                headers: { 'X-OV-Subject': ada, 'X-OV-Project': P },
+            });
+            const posted = bot.callsOf('POST', '/api/v1/jobs').length;
+            const first = await asAda({ node: PIN });
+            const second = await asAda({ node: PIN });
+            assert.strictEqual(first.status, 201, first.text);
+            assert.strictEqual(second.status, 201, second.text);
+            const firstPoll = await t.dispatch.poll();
+            assert.strictEqual(firstPoll.find((a) => a.job_id === first.json.job.id).state, 'placed');
+            assert.strictEqual(firstPoll.find((a) => a.job_id === second.json.job.id).state, 'queued', 'full pinned machine keeps the second pinned job queued');
+            assert.strictEqual(bot.callsOf('POST', '/api/v1/jobs').length, posted + 1, 'only one pinned job reaches Bot');
+            bot.start(first.json.job.id, Date.now());
+            const running = await t.dispatch.poll();
+            assert.strictEqual(running.find((a) => a.job_id === second.json.job.id).state, 'queued', 'the running pinned job holds the only slot');
+            bot.exit(first.json.job.id, { reason: 'exited', code: 0, wallMs: 1000 });
+            await t.dispatch.poll();
+            const nextTick = await t.dispatch.poll();
+            const placed = nextTick.find((a) => a.job_id === second.json.job.id);
+            assert.strictEqual(placed.state, 'placed');
+            assert.strictEqual(placed.node_id, PIN, 'still placed only on the pinned machine');
+            assert.strictEqual(bot.callsOf('POST', '/api/v1/jobs').length, posted + 2, 'the waiting pinned job is sent when the slot frees');
+            bot.devices.delete(PIN);
+        });
+
         await check('no secret and no job output is ever logged by the bridge', async () => {
             const secret = t.config.oauth.clientSecret;
             assert.ok(secret);
