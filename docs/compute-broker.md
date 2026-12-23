@@ -107,6 +107,46 @@ with `POST /api/v1/compute/rentals/:id/bind`, JSON `{ "machine": "dev_…" }`, a
 an Origin matching Run. Automatic secure enrollment itself is not implemented here; do not bake reusable Link credentials into an image. Unbound rentals
 count as starting capacity and are deleted at their deadline; never regarded as usable desktops.
 
+Scale-up counts only demand a rental can serve and capacity the waiting person may use: a session
+with an origin list (it runs only on the person's own unshared desk) never asks for a rental, and a
+free slot counts only when an overdue session or job that may use it is matched to it. A session is
+judged through the waiting person's own view of the machines from Bot, as placement judges it: the
+compute owner's lent machine is community to them (usable only if they chose community machines and
+their requirements allow it), and their own lent machine is theirs whatever they chose. A queued job
+may use a machine the compute owner sees as community only if its person chose community machines, or if the job
+names `user-owned` and Network's list of people's own machines (the one the job placer reads) says the machine is the
+requester's and runs the job's class; that list unreadable leaves the job out of the pass.
+A rental is bought only for a wait it could serve, judged as placement will judge it: Bot pairs a rental for the
+compute owner and marks it official from its first minute, and Bot gives a lent machine its trust from that mark alone,
+so a rental is the compute owner's own machine to them and first-party to anyone else, whatever the compute owner's
+other machines (or a rental bound under a former owner) look like in that person's view. A person who did not choose
+community machines is therefore served by a rental; a session whose requirements leave first-party out (or, for the
+compute owner, user-owned) never pays for one. Bot turns on only browser sharing when it pairs a rental and lends
+another person a whole desktop only where its owner lends desktops, so a rental never serves anyone's desktop session
+but the compute owner's: another person's desktop wait never pays for one. A wait no free slot and no rental
+can serve is no demand: it neither rents nor keeps an idle rental from draining. A pool never places a desk on a host
+whose trust class is not one Bot gives (`user-owned`, `first-party`, `community`).
+A slot serves a wait only if placement could choose it for that wait: its region, price ceiling, strategy and
+owner count, so a free desk outside a wait's region never stands in for the rental that wait needs. A job's
+worker (its own one or any other) is in the region and has the free memory its node offer from Network states
+(`capacity.memory.available_mb`; the inventory note only where it states none), as the job placer reads it. Where a
+machine publishes several offers, the one that runs the pool's class speaks for it (up before down, the most free memory
+first), as the job placer takes only those as candidates, never whichever came last; those offers
+unreadable leave every job out of the pass.
+A person's machines or choice that cannot be read leave that wait out of the pass: an error never rents, at any
+wait target (0 included). Bot's 404, a reply without a host list, or a host entry Run cannot read (a machine id that
+is not Bot's `dev_…` id, such as a blank or padded one, a machine listed twice, an unknown trust class, no free count)
+is such an error, never "no machines", and a compute owner's view that cannot be read skips the pass's scaling. Each
+pool's waits are read again when that pool is counted, after the pass has read people's machines, and the pool is
+counted again right before the purchase, every waiting person's choice read afresh (never the pass's earlier answer or
+a cached one): a rental is bought only while the wait it is for is still the oldest one no free slot serves, so a person
+who chose community machines meanwhile is matched to a free community slot instead. A wait cancelled, ended or placed meanwhile buys nothing, nor does a wait an older wait's ended
+request has left a free slot to. A rental is bought to the requirements and strategy
+of the oldest wait no free slot serves, never of an older wait a free slot already serves. The same tick stops rentals
+at their deadline and cap, so it reads people's machines from Bot for at most 30 s a pass, every pool together, and
+asks nobody else in any pool once Bot has failed to answer; a wait not asked about is left out of that pass too. The
+people asked least recently are asked first, whatever their pool, so slow reads in one pool cannot starve another.
+
 Ordinary scale-down marks a host draining, excludes it from placement, waits for zero sessions,
 then requests deletion. At the runtime/budget limit, Run ends sessions before release. Unknown
 host observations never count as zero occupancy. Each rental's stop deadline survives restart.
