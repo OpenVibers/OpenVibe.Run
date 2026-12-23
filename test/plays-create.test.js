@@ -9,6 +9,7 @@ const assert = require('assert');
 const { check, done } = require('./helpers/app');
 const create = require('../server/plays/create');
 const { plays } = require('../server/plays');
+const rules = require('openvibe-sdk/agents/rules');
 
 const asUser = (w) => {
     const c = JSON.parse(JSON.stringify(w));
@@ -24,6 +25,16 @@ const broken = {
     'a destination on another site': (w) => { w.destination.site = 'wiki'; },
     'a draft version': (w) => { w.blueprint.state = 'draft'; delete w.blueprint.published_at; },
     'a play that runs another blueprint': (w) => { w.play.roles[0].agent = 'bp_someone-else@1'; },
+    // Each of these passed review before, yet the SDK's rules let the blog be written without asking, or nobody else checked the work.
+    'a later entry that allows the destination tool': (w) => { w.blueprint.hands.tools.push({ tool: 'ov:blog.blog_draft', mode: 'allow' }); },
+    'level full, so a scheduled run writes without asking': (w) => { w.blueprint.rules.level = 'full'; w.blueprint.when = [{ kind: 'schedule', cron: '0 9 * * *' }]; },
+    'level approve-for-me, so an unattended run writes without asking': (w) => { w.blueprint.rules.level = 'approve-for-me'; },
+    'another tool of that site that does not ask': (w) => { w.blueprint.hands.tools[0].mode = 'allow'; },
+    'a role that checks its own work': (w) => { w.play.roles[0].model = 'other-family'; w.play.checks = [{ by: 'writer', of: 'writer', bar: 'Good.' }]; },
+    'a blank bar': (w) => { w.play.checks[0].bar = '   '; },
+    'a check that runs before the work': (w) => { w.play.phases = [{ id: 'check', roles: ['reviewer'] }, { id: 'write', roles: ['writer'] }]; },
+    'another role runs an agent review never saw': (w) => { w.play.roles[1].agent = 'bp_unreviewed@1'; },
+    'a team of blueprints review never saw': (w) => { w.blueprint.team = { play: 'helpers', roles: { helper: 'bp_unreviewed@1' } }; },
 };
 
 (async () => {
@@ -50,6 +61,17 @@ const broken = {
             assert.deepStrictEqual(b, a, 'the author changes nothing');
         });
     }
+
+    await check('the official workflow asks before every write to the blog, attended or not, as the SDK decides it; the loopholes would not', async () => {
+        const decide = (w, attended) => rules.decide(rules.fromBlueprint(w.blueprint), { action: 'ov:blog.blog_draft' }, { attended, level: w.blueprint.rules.level }).effect;
+        const official = create.blogPost();
+        assert.deepStrictEqual([decide(official, true), decide(official, false)], ['ask', 'deny']);
+        for (const name of ['a later entry that allows the destination tool', 'level full, so a scheduled run writes without asking']) {
+            const w = create.blogPost();
+            broken[name](w);
+            assert.ok([decide(w, true), decide(w, false)].includes('allow'), `${name}: the SDK lets it write without asking`);
+        }
+    });
 
     await check('a workflow that is not a valid document fails review with where and why', async () => {
         const w = create.blogPost();
