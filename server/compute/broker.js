@@ -13,6 +13,12 @@ const VIEW_BUDGET_MS=30000;
 // The trust classes Bot gives a desk host (OpenVibe.Bot server/api/desk-leases.js usable()). A host of any other class,
 // or none, is not one placement may choose: it is never a pool candidate, whatever label a fallback would give it.
 const BOT_TRUSTS=new Set(['user-owned','first-party','community']);
+// A rental in one of these states is not settled: its machine takes no new work, and its provider sells no new rental.
+// release_failed: Run gave up asking the provider to delete it, and it stays held until a probe sees it deleted.
+const UNSETTLED=Object.freeze(['draining','releasing','uncertain','release_failed']);
+// How many times release() asks the provider to delete a rental before it marks the rental release_failed (one try a
+// reconcile pass, 30 s apart): from then on it is only probed, never asked again, until the provider says it is gone.
+const RELEASE_TRIES=20;
 function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,adapters,nodeOffers=null,ownedOffers=null,log=console,choices=null}) {
  const cfg=config.compute || {pools:{},inventory:{},providers:{},operators:[],dry_run:true};
  const placementChoices=choices || require('../placement-choices').createPlacementChoices({db,now});
@@ -45,7 +51,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    return {...v,id:h.machine_id,...seenAs(h,rental,v,owner),currency:rental?.currency || v.currency || 'USD',
     health:h.online?'up':'down',free_slots:Number(h.free) || 0,
     free_ram_mb:Number(h.free_ram_mb ?? (v.ram_mb!=null?Math.max(0,v.ram_mb-1024-sessions*ramPerSession):0)),
-    sessions,draining:rental?['draining','releasing','uncertain'].includes(rental.state):Boolean(v.draining),managed:Boolean(rental),
+    sessions,draining:rental?UNSETTLED.includes(rental.state):Boolean(v.draining),managed:Boolean(rental),
     state:rental?.state || 'running',idle_since:rental?.idle_since==null?undefined:Number(rental.idle_since)};
   });
  }
@@ -271,7 +277,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    const poolRows=await t.many("SELECT id FROM run_compute_rentals WHERE pool=$1 AND state <> 'released'",[pool]);
    if(poolRows.length >= (p.max_machines ?? 10)) return {reason:'pool machine limit reached'};
    const rows=await t.many("SELECT * FROM run_compute_rentals WHERE provider=$1 AND (month=$2 OR state <> 'released')",[q.provider,month()]);
-   if(rows.some(r=>['uncertain','releasing'].includes(r.state))) return {reason:'an unresolved provider call blocks new rentals'};
+   if(rows.some(r=>['uncertain','releasing','release_failed'].includes(r.state))) return {reason:'an unresolved provider call blocks new rentals'};
    if(pc.managed && rows.filter(r=>r.state!=='released').length>=pc.max_concurrent) return {reason:'provider concurrency limit reached'};
    const settled=await t.value('SELECT COALESCE(SUM(c.amount_micros),0) FROM run_compute_charges c JOIN run_compute_rentals r ON r.id=c.rental WHERE r.provider=$1 AND c.month=$2',[q.provider,month()]);
    const committed=BigInt(settled)+rows.filter(r=>r.state!=='released').reduce((sum,r)=>sum+BigInt(r.reserved_micros),0n);
@@ -320,33 +326,57 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    await journal('provision.uncertain',{},r); return {reason:'provider outcome unknown; reservation retained'};
   }
  }
+ // Settle a rental the provider says is deleted: charge it to the minute of confirmation and free its reservation.
+ async function settle(r,detail={}) {
+  const q=obj(r.quote);
+  const spent=charge(BigInt(r.hourly_micros),now()-Number(r.created_at),q.billing_seconds)+micros(q.setup || 0);
+  const done=await db.tx(async t=>{
+   const locked=await t.maybe('SELECT state FROM run_compute_rentals WHERE id=$1 FOR UPDATE',[r.id]);
+   if(!locked || locked.state==='released')return false;
+   const begin=Number(r.created_at),end=now();
+   const setup=micros(q.setup || 0),runtime=spent-setup;
+   let allocated=0n;
+   for(let start=begin;start<end;) {
+    const d=new Date(start),boundary=Math.min(end,Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+1,1));
+    const share=boundary===end?runtime-allocated:runtime*BigInt(boundary-start)/BigInt(end-begin);
+    const value=share+(start===begin?setup:0n);allocated+=share;
+    await t.query('INSERT INTO run_compute_charges (rental,month,amount_micros) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',[r.id,new Date(start).toISOString().slice(0,7),value.toString()]);
+    start=boundary;
+   }
+   await t.query("UPDATE run_compute_rentals SET state='released',spent_micros=$2,released_at=$3,last_error=NULL WHERE id=$1",[r.id,spent.toString(),now()]);
+   return true;
+  });
+  if(done) await journal('release.confirmed',{...detail,spent_micros:spent.toString(),over_reservation:spent>BigInt(r.reserved_micros)},r);
+ }
+ // Ask the provider to delete a rental, at most RELEASE_TRIES times: the try is counted in the same write that marks it
+ // releasing, so a restart or a second caller never resets the count. After the last unconfirmed try the rental is
+ // release_failed: it keeps its reservation, blocks its provider and its machine, and shows in the operator's status;
+ // each later call only probes its health (no DELETE) and settles it once the provider says it is gone. A probe that
+ // fails, or answers anything but deleted, leaves it failed.
  async function release(r) {
   if(!r.remote_id) return;
-  await db.query("UPDATE run_compute_rentals SET state='releasing' WHERE id=$1",[r.id]);
-  await journal('release.requested',{},r);
+  const marked=await db.maybe("UPDATE run_compute_rentals SET state='releasing',release_attempts=release_attempts+1 WHERE id=$1 AND state NOT IN ('released','release_failed') RETURNING release_attempts",[r.id]);
+  if(!marked) {
+   const cur=await db.maybe('SELECT * FROM run_compute_rentals WHERE id=$1',[r.id]);
+   if(cur?.state!=='release_failed') return;
+   let h=null; try {h=await providers[r.provider].health(r.remote_id);} catch {h=null;}
+   if(h && h.deleted) await settle(cur,{after_failed_release:true});
+   return;
+  }
+  const tries=Number(marked.release_attempts);
+  await journal('release.requested',{attempt:tries},r);
+  let h=null;
   try {
    await providers[r.provider].release(r.remote_id);
-   const h=await providers[r.provider].health(r.remote_id);
-   if(!h.deleted) return; // A stop or accepted DELETE is not proof that billing ended.
-   const q=obj(r.quote);
-   const spent=charge(BigInt(r.hourly_micros),now()-Number(r.created_at),q.billing_seconds)+micros(q.setup || 0);
-   await db.tx(async t=>{
-    const locked=await t.maybe('SELECT state FROM run_compute_rentals WHERE id=$1 FOR UPDATE',[r.id]);
-    if(locked.state==='released')return;
-    const begin=Number(r.created_at),end=now();
-    const setup=micros(q.setup || 0),runtime=spent-setup;
-    let allocated=0n;
-    for(let start=begin;start<end;) {
-     const d=new Date(start),boundary=Math.min(end,Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+1,1));
-     const share=boundary===end?runtime-allocated:runtime*BigInt(boundary-start)/BigInt(end-begin);
-     const value=share+(start===begin?setup:0n);allocated+=share;
-     await t.query('INSERT INTO run_compute_charges (rental,month,amount_micros) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',[r.id,new Date(start).toISOString().slice(0,7),value.toString()]);
-     start=boundary;
-    }
-    await t.query("UPDATE run_compute_rentals SET state='released',spent_micros=$2,released_at=$3,last_error=NULL WHERE id=$1",[r.id,spent.toString(),now()]);
-   });
-   await journal('release.confirmed',{spent_micros:spent.toString(),over_reservation:spent>BigInt(r.reserved_micros)},r);
-  } catch {await db.query("UPDATE run_compute_rentals SET last_error='release unconfirmed; billing reservation retained' WHERE id=$1",[r.id]);}
+   h=await providers[r.provider].health(r.remote_id);
+  } catch {h=null;}
+  if(h && h.deleted) return settle(r); // A stop or accepted DELETE is not proof that billing ended: only deleted is.
+  if(tries>=RELEASE_TRIES) {
+   const failed=await db.maybe("UPDATE run_compute_rentals SET state='release_failed',last_error=$2 WHERE id=$1 AND state='releasing' RETURNING id",[r.id,`deletion unconfirmed after ${tries} tries; billing reservation retained until the provider confirms it`]);
+   if(failed) await journal('release.failed',{attempts:tries},r);
+   return;
+  }
+  await db.query("UPDATE run_compute_rentals SET last_error='release unconfirmed; billing reservation retained' WHERE id=$1 AND state='releasing'",[r.id]);
  }
  // A pool's rental demand now: its sessions waiting for a machine and, for the job pool, its queued jobs. Rental demand
  // is only what a rental could serve. A session with an origin list runs only on the person's own unshared desk
@@ -364,7 +394,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
     if(now()-Number(r.created_at)>60000) await db.query("UPDATE run_compute_rentals SET state='uncertain' WHERE id=$1 AND state='provisioning'",[r.id]);
     continue;
    }
-   if(r.state==='releasing') {await release(r); continue;}
+   if(r.state==='releasing' || r.state==='release_failed') {await release(r); continue;}
    const settled=BigInt(await db.value('SELECT COALESCE(SUM(c.amount_micros),0) FROM run_compute_charges c JOIN run_compute_rentals p ON p.id=c.rental WHERE p.provider=$1 AND c.month=$2',[r.provider,month()]));
    const committed=rentals.filter(x=>x.provider===r.provider).reduce((sum,x)=>sum+BigInt(x.reserved_micros),settled);
    let unhealthy=false;
@@ -434,8 +464,9 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    };
    for(const a of desired.actions) {
     const r=rows.find(r=>r.machine===a.id || r.id===a.id);
-    if(a.action==='drain' && r && !cfg.dry_run) {await db.query("UPDATE run_compute_rentals SET state='draining' WHERE id=$1",[r.id]);await journal('drain.started',{reason:a.reason},r);}
-    if(a.action==='release' && r && !cfg.dry_run) await release(r);
+    if(a.action==='drain' && r && !cfg.dry_run && await db.maybe("UPDATE run_compute_rentals SET state='draining' WHERE id=$1 AND state NOT IN ('releasing','release_failed','released') RETURNING id",[r.id])) await journal('drain.started',{reason:a.reason},r);
+    // A rental already releasing (or given up on) had its one try of this pass at the top of the pass.
+    if(a.action==='release' && r && !cfg.dry_run && !['releasing','release_failed'].includes(r.state)) await release(r);
     if(a.action==='provision') {
      const qs=(await quotes(id)).flatMap(x=>x.quotes).filter(q=>q.provisionable!==false && q.hourly!=null && q.currency===(p.currency || 'USD') && q.ram_mb>=((p.kind==='desktop'?2048:300)+1024));
      const creditAvailable={};
@@ -495,7 +526,8 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
  let again=null;
  function tick(){if(!running){running=tickOnce().finally(()=>{running=null;});return running;}if(!again)again=running.catch(()=>{}).then(()=>{again=null;return tick();});return again;}
  async function status() {
-  const rentals=await db.many('SELECT * FROM run_compute_rentals ORDER BY created_at DESC LIMIT 200');
+  // Every unsettled rental, however old, then the latest settled ones: a rental whose deletion failed never drops out.
+  const rentals=await db.many("SELECT * FROM run_compute_rentals WHERE state <> 'released' OR id IN (SELECT id FROM run_compute_rentals ORDER BY created_at DESC LIMIT 200) ORDER BY created_at DESC");
   const budgets=[];
   for(const [provider,pc] of Object.entries(cfg.providers || {})) {
    const rs=await db.many("SELECT * FROM run_compute_rentals WHERE provider=$1 AND (month=$2 OR state <> 'released')",[provider,month()]);
@@ -506,7 +538,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   }
   let machines=[];
   if(cfg.owner && desks.enabled) {try {machines=await inventory(await desks.hosts(cfg.owner),cfg.owner);} catch {machines=Object.entries(cfg.inventory).map(([id,v])=>({...v,id,health:'unknown'}));}}
-  return {enabled:cfg.enabled,dry_run:cfg.dry_run,machines,pools:await Promise.all(Object.keys(cfg.pools).map(async id=>({id,...await poolConfig(id)}))),budgets,rentals,
+  return {enabled:cfg.enabled,dry_run:cfg.dry_run,machines,failed_releases:rentals.filter(r=>r.state==='release_failed').map(r=>({id:r.id,provider:r.provider,pool:r.pool,attempts:Number(r.release_attempts),last_error:r.last_error})),pools:await Promise.all(Object.keys(cfg.pools).map(async id=>({id,...await poolConfig(id)}))),budgets,rentals,
    sessions:await db.many("SELECT machine,compute_pool,count(*)::int AS sessions FROM run_sessions WHERE state IN ('starting','running') GROUP BY machine,compute_pool"),
    journal:await db.many('SELECT * FROM run_compute_journal ORDER BY id DESC LIMIT 100')};
  }
@@ -586,7 +618,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    ...(selected?{}:{reason:pools.length?'no route can run it right now':'no pool offers this kind yet'}),routes:routes.slice(0,200),errors};
  }
  return {decide,inventory,quotes,offers,reserve,provision,release,tick,status,poolConfig,
-  async available(hosts){const blocked=new Set((await live()).filter(r=>['draining','releasing','uncertain'].includes(r.state)).map(r=>r.machine));return hosts.filter(h=>!blocked.has(h.machine_id));},
+  async available(hosts){const blocked=new Set((await live()).filter(r=>UNSETTLED.includes(r.state)).map(r=>r.machine));return hosts.filter(h=>!blocked.has(h.machine_id));},
   async setStrategy(id,strategy){await poolConfig(id);if(!STRATEGIES.includes(strategy))throw Object.assign(new Error('invalid strategy'),{status:422});await db.query('INSERT INTO run_compute_pools (id,strategy) VALUES ($1,$2) ON CONFLICT(id) DO UPDATE SET strategy=EXCLUDED.strategy',[id,strategy]);await journal('strategy.changed',{strategy},{pool:id});},
   async bind(id,machine){const r=await db.maybe("SELECT * FROM run_compute_rentals WHERE id=$1 AND state='starting'",[id]);if(!r)throw new Error('rental not starting');if(!cfg.inventory[machine] || cfg.inventory[machine].pool!==r.pool)throw new Error('machine must be in configured pool inventory');await db.query("UPDATE run_compute_rentals SET machine=$2,state='running' WHERE id=$1",[id,machine]);await journal('machine.bound',{machine},r);},
   attachSessions(fn){finish=fn;},
@@ -595,4 +627,4 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   async stop(){if(timer)clearInterval(timer);timer=null;if(running)await running;},
  };
 }
-module.exports={createBroker};
+module.exports={createBroker,UNSETTLED,RELEASE_TRIES};
