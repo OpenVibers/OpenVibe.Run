@@ -32,11 +32,12 @@ const digest = (v) => ({ sha256: createHash('sha256').update(v, 'utf8').digest('
  * `ended` (the row's args_ended) does; an input ref (server/jobs/input-refs.js) by its bytes' hash, size and type,
  * never the ref, so the same sound put again under a new ref (a retry, an equal piece) is the same request, as it was
  * when the sound travelled in the job; anything else as itself. Each value is typed, so an argument a caller sent as an
- * object shaped like a digest is never taken for the text it describes.
+ * object shaped like a digest is never taken for the text it describes. `out` has no prototype, so an argument named
+ * __proto__ is a key like any other rather than vanishing from the comparison.
  */
 function identity(args, ended = null) {
     if (!isObject(args)) return args ?? {};
-    const out = {};
+    const out = Object.create(null);
     for (const [k, v] of Object.entries(args)) {
         out[k] = looksLikeRef(v) ? { input: { sha256: v.sha256, bytes: v.bytes, type: v.type } }
             : typeof v === 'string' && Buffer.byteLength(v, 'utf8') > LONG_BYTES ? { text: digest(v) } : { json: v };

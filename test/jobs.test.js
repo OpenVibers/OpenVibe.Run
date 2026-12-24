@@ -516,6 +516,26 @@ async function checks(t) {
         assert.strictEqual((await t.call('GET', `/api/v1/jobs/${ended}`, cap(['run.job.read'], projectA, 'svc:builder'))).status, 200);
         await t.db.exec('DELETE FROM run_jobs WHERE id = ANY($1::text[])', [[ended, open, old, late, plain]]);
     });
+    await check('an argument named __proto__ is compared like any other, before and after its text leaves the row', async () => {
+        const argsEnd = require('../server/jobs/args-end');
+        const store = require('../server/jobs/store');
+        const as = cap(['run.job.submit'], projectA, 'svc:builder');
+        const argsOf = (v) => JSON.parse(`{"__proto__":${JSON.stringify(v)},"w":1}`);   // JSON keeps it a plain key
+        const submit = (key, v) => t.call('POST', '/api/v1/jobs', { body: { ...t.request(), args: argsOf(v) }, ...as, key });
+        const first = await submit('proto:1', 'one');
+        assert.strictEqual(first.status, 201, first.text);
+        assert.strictEqual((await submit('proto:1', 'one')).status, 200, 'the same request');
+        assert.strictEqual((await submit('proto:1', 'two')).status, 409, 'another value is another request');
+        const long = 'a'.repeat(5000);
+        const ended = (await submit('proto:2', long)).json.job.id;
+        const created = Number((await t.db.maybe('SELECT created_at FROM run_jobs WHERE id = $1', [ended])).created_at);
+        await t.db.tx((tx) => store.settle(tx, ended, { state: 'cancelled', exit: 'cancelled', at: created + 1000 }));
+        await argsEnd.sweep(t.db, { since: created, now: created + 7 * 3600_000 });
+        assert.deepStrictEqual(Object.keys((await t.db.maybe('SELECT args_ended FROM run_jobs WHERE id = $1', [ended])).args_ended), ['__proto__']);
+        assert.strictEqual((await submit('proto:2', long)).status, 200, 'its text left the row: still the same request');
+        assert.strictEqual((await submit('proto:2', 'b'.repeat(5000))).status, 409, 'and another text is still another request');
+        await t.db.exec('DELETE FROM run_jobs WHERE id = ANY($1::text[])', [[first.json.job.id, ended]]);
+    });
 }
 
 async function main() {
