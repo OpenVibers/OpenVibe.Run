@@ -5,9 +5,14 @@
  * (openvibe-sdk/job-inputs, a 2 h lifetime) and send one argument shaped `{ ref, sha256, bytes, type }`. Run keeps
  * only that in run_jobs, so the row stays small; the old field still works for one release.
  *
- * An argument is an input ref when it is an object with a string `ref` and a `sha256` key; such an argument must
- * then be exactly those four fields, valid, or the job is refused 422 (an object with only a `ref`, a git branch
- * for example, is plain JSON as before). The names of the arguments are the caller's: Run never reads the bytes.
+ * An argument is an input ref when it is an object with a `ref`, a `sha256` and a `bytes`: every object a worker's
+ * openvibe-sdk/job-inputs isInput() could open is one, so none reaches a node unchecked and unremoved. Such an argument
+ * must then be the descriptor put() returns, valid: `ref`, `sha256`, `bytes`, `type` and optionally `expires_at`
+ * (put() adds it; Run keeps it in the job but never compares or trusts it, the store answers whether the bytes are
+ * there), each of its own type and no other key, or the job is refused 422. Any other object is plain JSON as before,
+ * whatever it is called: a git `{ ref }`, or a checks matrix whose axes are `ref` and `sha256`
+ * (server/checks/service.js passes the whole matrix as one argument). The names of the arguments are the caller's:
+ * Run never reads the bytes.
  *
  * The input store is injected (`inputs`): `has(ref, scope)` → boolean, `remove(ref, scope)` (resolves for a ref
  * already gone). Without one, a ref is accepted and passed on unchecked, and nothing is removed here (the store's
@@ -23,14 +28,20 @@
  */
 const { fail } = require('../util');
 
-const KEYS = ['bytes', 'ref', 'sha256', 'type'];
+const NEEDED = ['ref', 'sha256', 'bytes'];
+const FIELDS = new Set([...NEEDED, 'type', 'expires_at']);
 const REF_RE = /^[A-Za-z0-9._:-]{1,200}$/;
 const SHA_RE = /^[0-9a-f]{64}$/;
 const TYPE_RE = /^[a-z0-9.+-]{1,40}\/[A-Za-z0-9.+-]{1,80}(; ?[A-Za-z0-9.+-]{1,40}=[A-Za-z0-9.+",-]{1,80})*$/;
+const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 const MAX_REFS = 32;
 
 const isObject = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
-const looksLikeRef = (v) => isObject(v) && typeof v.ref === 'string' && Object.prototype.hasOwnProperty.call(v, 'sha256');
+const has = (v, k) => Object.prototype.hasOwnProperty.call(v, k);
+/** An input ref (see above): the one rule the submit, the store and the repeat compare all use. */
+const looksLikeRef = (v) => isObject(v) && NEEDED.every((k) => has(v, k));
+// Each value is tested for its type first: a regex coerces an array (['<64 hex>']) to its text and would pass it.
+const text = (v, re) => typeof v === 'string' && re.test(v);
 
 /** The input refs among a job's top-level arguments, checked → [{ name, ref, sha256, bytes, type }]; 422 when one is malformed. */
 function refsOf(args) {
@@ -38,12 +49,14 @@ function refsOf(args) {
     const out = [];
     for (const [name, v] of Object.entries(args)) {
         if (!looksLikeRef(v)) continue;
-        const keys = Object.keys(v).sort();
-        const bad = keys.join() !== KEYS.join() ? `it must have exactly ${KEYS.join(', ')}`
-            : !REF_RE.test(v.ref) ? 'ref must match ^[A-Za-z0-9._:-]{1,200}$'
-                : !SHA_RE.test(v.sha256) ? 'sha256 must be 64 lowercase hex characters'
-                    : !(Number.isSafeInteger(v.bytes) && v.bytes > 0) ? 'bytes must be a whole number above 0'
-                        : typeof v.type !== 'string' || !TYPE_RE.test(v.type) ? 'type must be a media type such as audio/webm' : null;
+        const extra = Object.keys(v).filter((k) => !FIELDS.has(k));
+        const bad = extra.length ? `it may have only ${[...FIELDS].join(', ')}, not ${extra.join(', ')}`
+            : !text(v.ref, REF_RE) ? 'ref must be a string matching ^[A-Za-z0-9._:-]{1,200}$'
+            : !text(v.sha256, SHA_RE) ? 'sha256 must be a string of 64 lowercase hex characters'
+            : !(Number.isSafeInteger(v.bytes) && v.bytes > 0) ? 'bytes must be a whole number above 0'
+            : !text(v.type, TYPE_RE) ? 'type must be a media type such as audio/webm'
+            : has(v, 'expires_at') && !(text(v.expires_at, ISO_RE) && Number.isFinite(Date.parse(v.expires_at)))
+                ? 'expires_at must be an ISO 8601 UTC time such as 2026-12-23T10:00:00.000Z' : null;
         if (bad) fail(422, 'run.invalid_input', `args.${name} is an input ref: ${bad}`);
         out.push({ name, ref: v.ref, sha256: v.sha256, bytes: v.bytes, type: v.type });
     }

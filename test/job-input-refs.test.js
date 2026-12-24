@@ -18,7 +18,7 @@ function stubInputs() {
     const held = new Map();   // ref → scope
     const s = {
         held, calls: [], down: false, removeDown: new Set(),
-        put(scope) { const ref = `in_${crypto.randomBytes(8).toString('hex')}`; held.set(ref, scope); return ref; },
+        put(scope) { const ref = `ji_${crypto.randomBytes(16).toString('hex')}`; held.set(ref, scope); return ref; },
         async has(ref, scope) { s.calls.push(['has', ref, scope]); if (s.down) throw Object.assign(new Error('down'), { code: 'inputs.unavailable' }); return held.has(ref); },
         async remove(ref, scope) { s.calls.push(['remove', ref, scope]); if (s.removeDown.has(ref)) throw Object.assign(new Error('down'), { code: 'inputs.unavailable' }); held.delete(ref); },
     };
@@ -26,7 +26,12 @@ function stubInputs() {
 }
 
 const sound = crypto.randomBytes(320_000).toString('base64');   // ~426 KB, a 10 s piece of today
-const refArg = (ref) => ({ ref, sha256: crypto.createHash('sha256').update(sound).digest('hex'), bytes: 320_000, type: 'audio/webm; codecs=opus' });
+// Exactly what openvibe-sdk/job-inputs put() returns (OpenVibe.SDK#438, src/job-inputs.js): the four fields and the
+// expiry. Each descriptor expires a second after the one before, as a put() made later would, so every repeat below
+// also proves the expiry is never what a request is compared on.
+let puts = 0;
+const refArg = (ref) => ({ ref, sha256: crypto.createHash('sha256').update(sound).digest('hex'), bytes: 320_000, type: 'audio/webm; codecs=opus',
+    expires_at: new Date(Date.UTC(2026, 11, 23, 12) + 7_200_000 + 1000 * puts++).toISOString() });
 
 async function main() {
     const inputs = stubInputs();
@@ -74,6 +79,38 @@ async function main() {
             const git = await submit({ checkout: { ref: 'main' } }, 'git:1');
             assert.strictEqual(git.status, 201, git.text);
             assert.strictEqual((await row(git.json.job.id)).input_refs, null);
+        });
+
+        await check('a matrix whose axes are ref and sha256 is plain JSON, as it was before input refs', async () => {
+            // server/checks/service.js passes a workflow's matrix as one argument; no bytes field, so no input ref.
+            const r = await submit({ kind: 'check', matrix: { ref: 'v1', sha256: 'abc' } }, 'matrix:1');
+            assert.strictEqual(r.status, 201, r.text);
+            assert.strictEqual((await row(r.json.job.id)).input_refs, null);
+            assert.deepStrictEqual((await row(r.json.job.id)).job.args.matrix, { ref: 'v1', sha256: 'abc' });
+            assert.strictEqual((await submit({ kind: 'check', matrix: { ref: 'v1', sha256: 'abc' } }, 'matrix:1')).status, 200);
+        });
+
+        await check('each field of a ref is of its own type: an array holding a valid hash is 422 and never reaches a worker', async () => {
+            const cases = {
+                sha256: (a) => ({ ...a, sha256: [a.sha256] }),
+                ref: (a) => ({ ...a, ref: [a.ref] }),
+                type: (a) => ({ ...a, type: [a.type] }),
+                expires_at: (a) => ({ ...a, expires_at: 'tomorrow' }),
+            };
+            for (const [field, mangle] of Object.entries(cases)) {
+                const r = await submit({ audio: mangle(refArg(inputs.put(scope))) }, `typed:${field}`);
+                assert.strictEqual(r.status, 422, `${field}: ${r.text}`);
+                assert.strictEqual(r.json.code, 'run.invalid_input');
+                assert.match(r.json.detail, new RegExp(`args\\.audio is an input ref: ${field}`));
+            }
+            const stamp = await submit({ audio: { ...refArg(inputs.put(scope)), expires_at: 1_766_000_000_000 } }, 'typed:stamp');
+            assert.strictEqual(stamp.status, 422, stamp.text);
+            assert.strictEqual(await t.db.maybe("SELECT id FROM run_jobs WHERE idempotency_key LIKE 'typed:%'"), null);
+            const plain = refArg(inputs.put(scope));
+            delete plain.expires_at;   // a descriptor written by hand, without the expiry, is still a ref
+            const r = await submit({ audio: plain }, 'typed:plain');
+            assert.strictEqual(r.status, 201, r.text);
+            assert.deepStrictEqual((await row(r.json.job.id)).input_refs.refs, [{ name: 'audio', ref: plain.ref }]);
         });
 
         await check('a ref whose bytes are gone fails clearly, stores nothing, and the same key works again with fresh bytes', async () => {

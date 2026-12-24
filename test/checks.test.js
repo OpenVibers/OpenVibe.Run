@@ -588,6 +588,23 @@ async function main() {
         } finally { await t.close(); }
     });
 
+    await check('a matrix whose axes are ref and sha256 is queued as a job, not refused as an input ref', async () => {
+        // The scheduler passes the matrix as one argument (server/checks/service.js queueJob); server/jobs/input-refs.js
+        // takes an argument for an input ref only when it also has a bytes field, so this one is plain JSON as before.
+        const gh = startGitHubStub();
+        gh.setFile('.github/workflows/pins.yml', "name: Pins\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        ref: ['v1']\n        sha256: ['abc']\n");
+        const t = await bootChecks(gh);
+        try {
+            await seedApp(t, gh);
+            await postWebhook(t, 'push', pushPayload(), { delivery: crypto.randomUUID() });
+            const jobs = await t.db.many('SELECT * FROM run_jobs');
+            assert.equal(jobs.length, 1, 'the matrix job is queued');
+            assert.deepEqual(jobs[0].job.args.matrix, { ref: 'v1', sha256: 'abc' });
+            assert.equal(jobs[0].input_refs, null);
+            assert.equal(await t.db.value("SELECT COUNT(*) FROM run_checks_jobs WHERE state = 'waiting'"), 0, 'never left waiting');
+        } finally { await t.close(); }
+    });
+
     await check('RUN_JOBS=off: no outbound call and no plan', async () => {
         const gh = startGitHubStub();
         gh.setFile('.github/workflows/ci.yml', CI);

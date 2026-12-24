@@ -130,8 +130,9 @@ Jobs: `POST /api/v1/jobs` (201/200 idempotent), `GET /jobs/:id`, `GET /jobs`, `P
   `claims.sub`. A user token cannot act here without a service grant.
 - **A job's args are limited** (512 KiB → 413 `run.args_too_large`), and `limits` are capped by the project's with
   422 `run.limits.exceeded`. `ttl_ms` defaults to `limits.wall_ms + 600000`.
-- **Input refs** ([server/jobs/input-refs.js](server/jobs/input-refs.js)): an argument `{ ref, sha256, bytes, type }`
-  points at bytes in the input store; Run keeps only the ref, checks it at submit and before the send (gone is
+- **Input refs** ([server/jobs/input-refs.js](server/jobs/input-refs.js)): an argument with `ref`, `sha256` and `bytes`
+  must be openvibe-sdk/job-inputs `put()`'s descriptor (those, `type`, optional `expires_at`, nothing else, or 422) and
+  points at bytes in the input store; any other object (a checks matrix with `ref`/`sha256` axes) is plain JSON; Run keeps only the ref, checks it at submit and before the send (gone is
   `run.input_gone` / `run.job.input_gone`, an unanswered check is never "there"), and removes the bytes once the job
   ended ([server/jobs/inputs-end.js](server/jobs/inputs-end.js)). Run never reads the bytes.
 - **No node offer:** keep the job queued until an offer appears or `ttl_ms` expires it (`run.job.unplaceable`); a
