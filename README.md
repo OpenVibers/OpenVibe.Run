@@ -162,7 +162,9 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   Usage stops at the TTL or idle deadline even if cleanup runs late; the end timestamp records when Run finished ending the session.
 - **Closing the desk.** A desk Bot does not confirm closed when its session stops is kept and tried again six times,
   each wait twice the last (1 to 15 minutes). Until it closes, the session's `end.detail` says the desk is still being
-  closed; after the last try it says an operator has to close it, and Run logs the desk.
+  closed; after the last try it says an operator has to close it, and Run logs the desk. The same holds when the lease
+  check, the still or a command finds the host offline (Bot's 404 other than `bot.lease_not_found` keeps the lease): the
+  session ends `host_lost` and its desk is kept for this cleanup. Only `bot.lease_not_found` counts as already closed.
 - **Events.** `run.session.started` and `run.session.ended`, in the transaction that records each.
 
 ## Jobs

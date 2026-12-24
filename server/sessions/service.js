@@ -179,7 +179,16 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             return false;
         }
     }
-    async function finishLocked(row, reason, detail = null, { release = true, expectedLease = null, expectedPlacement = null } = {}) {
+    // A probe of a running desk (the lease check, the still, a command) asks Bot for an exact answer. Only Bot's own
+    // 404 bot.lease_not_found says the lease is gone. Any other 404 (bot.device_not_found: the host is offline or no
+    // longer lent to the person) leaves the lease on the machine. The session still ends host_lost, so its time stops,
+    // but its desk is kept for the bounded cleanup lane until that desk's close is confirmed.
+    const hostUnreachable = (e) => Boolean(e) && e.name === 'DeskError' && e.status === 404;
+    function hostLost(row, { unreachable = false, expectedLease = null } = {}) {
+        return finish(row, 'host_lost', unreachable ? 'its machine can no longer be reached' : 'its machine no longer holds the desk',
+            { release: false, keepDesk: unreachable, expectedLease });
+    }
+    async function finishLocked(row, reason, detail = null, { release = true, keepDesk = false, expectedLease = null, expectedPlacement = null } = {}) {
         if (!row || row.state === 'ended') return row;
         if (expectedPlacement && (!samePlacement(row, expectedPlacement) || row.state !== expectedPlacement.state)) return row;
         const running = row.state === 'running';
@@ -201,7 +210,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             // terminal tuple and arrange a delayed, durable cleanup as well as the immediate attempt.
             // A running desk Bot did not confirm closed is kept the same way, so the failed close is retried.
             const cleanupAt = release && fresh.state === 'starting' && fresh.machine && fresh.desk ? ended.ended_at + STARTING_STALE_MS
-                : closeFailed && samePlacement(fresh, row) ? ended.ended_at + DESK_CLEANUP_RETRY_MS : null;
+                : (closeFailed || keepDesk) && samePlacement(fresh, row) && fresh.machine && fresh.desk ? ended.ended_at + DESK_CLEANUP_RETRY_MS : null;
             const saved = await store.update(t, row.id, { state: 'ended', ended_at: ended.ended_at, end_reason: reason, end_detail: ended.end_detail, metered_minutes: metered, desk_cleanup_after: cleanupAt, updated_at: now() });
             stills.delete(row.id);
             await emit(t, saved, 'run.session.ended');
@@ -333,8 +342,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     const startingFence = (row) => dispatchFence(row, (_t, fresh) => {
         if (fresh.updated_at !== row.updated_at) throw notRunning();
     });
-    async function fencedDeskCall(name, args, dispatch) {
-        if (desks.fencesDispatch) return desks[name](...args, { dispatch });
+    async function fencedDeskCall(name, args, dispatch, options = {}) {
+        if (desks.fencesDispatch) return desks[name](...args, { ...options, dispatch });
         // The injected in-process transport has no separate auth phase.
         return (await dispatch(() => desks[name](...args))).response;
     }
@@ -352,13 +361,14 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const caller = actorHolder(actor, row);
         let r;
         try {
-            r = await fencedDeskCall('act', [row.machine, row.desk, bare(row.owner), { id, kind: cmd.kind, value: cmd.value }], controllerFence(row, lease, caller));
+            r = await fencedDeskCall('act', [row.machine, row.desk, bare(row.owner), { id, kind: cmd.kind, value: cmd.value }], controllerFence(row, lease, caller), { exactAbsence: true });
         } catch (e) {
             if (e.code === 'run.session.control_held') await logAction(row, id, cmd, caller, 'refused', e.code);
-            throw e;
+            if (!hostUnreachable(e)) throw e;
+            r = false;
         }
-        if (r === null) {
-            const ended = await finish(row, 'host_lost', 'its machine no longer holds the desk', { release: false, expectedLease: lease });
+        if (r === null || r === false) {
+            const ended = await hostLost(row, { unreachable: r === false, expectedLease: lease });
             return { session_id: row.id, id, result: 'refused', code: 'run.session.host_lost', reason: 'the session\'s machine went away', state: ended ? ended.state : 'ended', delivery: 'not_delivered', retry: { safe: true, reason: 'The machine no longer holds this desk' } };
         }
         const at = now();
@@ -545,9 +555,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (fresh && now() - fresh.at < STILL_MIN_MS) return fresh;
         if (pending.has(row.id)) return pending.get(row.id);
         const shot = (async () => {
-            const r = await desks.act(row.machine, row.desk, bare(row.owner), { id: `still-${Math.floor(now() / 1000)}`, kind: 'screen', value: { max_width: STILL_WIDTH } });
-            if (r === null) {
-                await finish(row, 'host_lost', 'its machine no longer holds the desk', { release: false });
+            const r = await desks.act(row.machine, row.desk, bare(row.owner), { id: `still-${Math.floor(now() / 1000)}`, kind: 'screen', value: { max_width: STILL_WIDTH } }, { exactAbsence: true })
+                .catch((e) => { if (hostUnreachable(e)) return false; throw e; });
+            if (r === null || r === false) {
+                await hostLost(row, { unreachable: r === false });
                 throw new SessionError(404, 'run.session.no_still', 'this session has no picture');
             }
             const d = r && r.result === 'ack' && r.data ? r.data : null;
@@ -731,8 +742,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!renewing) renewing = dueLease(db, at, at - leaseCheckMs, DUE_PER_LANE).then(rows => maintain(rows, async (row) => {
             const nowAt = now();
             if (deskDeadline(row) <= nowAt || nowAt - (row.lease_checked_at || 0) < leaseCheckMs) return;
-            const lease = await desks.get(row.machine, row.desk, bare(row.owner)).catch(() => undefined);
-            if (lease === null) { await finish(row, 'host_lost', 'its machine no longer holds the desk', { release: false }); return; }
+            const lease = await desks.get(row.machine, row.desk, bare(row.owner), { exactAbsence: true }).catch((e) => (hostUnreachable(e) ? false : undefined));
+            if (lease === null || lease === false) { await hostLost(row, { unreachable: lease === false }); return; }
             // Count failed checks as attempts too: a failing host must not keep
             // occupying the head of the renewal lane while healthy desks wait.
             const stillRunning = await noteLeaseCheck(db, row.id, now());
