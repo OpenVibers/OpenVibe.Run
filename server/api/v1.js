@@ -155,19 +155,23 @@ function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inpu
             if (!pin.ok) fail(pin.code === 'run.job.node_offline' ? 409 : 422, pin.code, pin.detail);
         }
         const key = idempotencyKey(req, body);
-        // Big inputs in the input store (server/jobs/input-refs.js): bytes already gone are refused before a row
-        // exists, so the key stays free for the same request with fresh bytes. A repeat of a job already stored is
-        // answered by that job, whatever became of its bytes since.
         const refs = inputRefs.recordOf(body.args, { projectId, requester, via });
-        if (refs && inputs && !(await store.byKey(db, projectId, key))) {
-            let gone;
-            try { gone = await inputRefs.firstGone(inputs, refs); } catch (e) {
-                fail(503, 'run.input.check_unavailable', `Run could not reach the input store (${e.code || 'no answer'}); try again`);
-            }
-            if (gone) fail(422, 'run.input_gone', inputRefs.goneDetail(gone));
-        }
         const at = now();
         const out = await db.tx(async (t) => {
+            // Big inputs in the input store (server/jobs/input-refs.js): bytes already gone are refused before a row
+            // exists, so the key stays free for the same request with fresh bytes. A repeat of a job already stored is
+            // answered by that job, whatever became of its bytes since. Checked and inserted under the refs' lock, so
+            // an ended job's sweep (server/jobs/inputs-end.js) cannot remove them between the check and the row.
+            if (refs && inputs) {
+                await inputRefs.lock(t, refs);
+                if (!(await store.byKey(t, projectId, key))) {
+                    let gone;
+                    try { gone = await inputRefs.firstGone(inputs, refs); } catch (e) {
+                        fail(503, 'run.input.check_unavailable', `Run could not reach the input store (${e.code || 'no answer'}); try again`);
+                    }
+                    if (gone) fail(422, 'run.input_gone', inputRefs.goneDetail(gone));
+                }
+            }
             const made = await store.mint(t, body, { projectId, requester, via, idempotencyKey: key, now: at });
             // The queued event is written in the same transaction as the row (never for an idempotent repeat:
             // the row key run:<job id>:queued is already taken, and that replay is the row that exists).

@@ -605,6 +605,22 @@ async function main() {
         } finally { await t.close(); }
     });
 
+    await check('a matrix whose axes are ref, sha256 and bytes, with numbers, is queued as a job, not refused as an input ref', async () => {
+        // The planner passes the numbers intact; only an object whose ref is the input store's ji_ ref is an input ref.
+        const gh = startGitHubStub();
+        gh.setFile('.github/workflows/pins.yml', "name: Pins\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        ref: [17]\n        sha256: ['abc']\n        bytes: [128]\n");
+        const t = await bootChecks(gh);
+        try {
+            await seedApp(t, gh);
+            await postWebhook(t, 'push', pushPayload(), { delivery: crypto.randomUUID() });
+            const jobs = await t.db.many('SELECT * FROM run_jobs');
+            assert.equal(jobs.length, 1, 'the matrix job is queued');
+            assert.deepEqual(jobs[0].job.args.matrix, { ref: 17, sha256: 'abc', bytes: 128 });
+            assert.equal(jobs[0].input_refs, null);
+            assert.equal(await t.db.value("SELECT COUNT(*) FROM run_checks_jobs WHERE state = 'waiting'"), 0, 'never left waiting');
+        } finally { await t.close(); }
+    });
+
     await check('RUN_JOBS=off: no outbound call and no plan', async () => {
         const gh = startGitHubStub();
         gh.setFile('.github/workflows/ci.yml', CI);

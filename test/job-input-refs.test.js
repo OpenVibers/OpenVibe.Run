@@ -69,11 +69,11 @@ async function main() {
         });
 
         await check('a malformed ref is 422; an object with only a ref is plain JSON as before', async () => {
-            const bad = await submit({ audio: { ...refArg('in_x'), sha256: 'ABC' } }, 'bad:1');
+            const bad = await submit({ audio: { ...refArg(inputs.put(scope)), sha256: 'ABC' } }, 'bad:1');
             assert.strictEqual(bad.status, 422, bad.text);
             assert.strictEqual(bad.json.code, 'run.invalid_input');
             assert.match(bad.json.detail, /args\.audio is an input ref: sha256/);
-            const extra = await submit({ audio: { ...refArg('in_x'), b64: 'x' } }, 'bad:2');
+            const extra = await submit({ audio: { ...refArg(inputs.put(scope)), b64: 'x' } }, 'bad:2');
             assert.strictEqual(extra.status, 422, extra.text);
             assert.strictEqual(await t.db.maybe("SELECT id FROM run_jobs WHERE idempotency_key LIKE 'bad:%'"), null);
             const git = await submit({ checkout: { ref: 'main' } }, 'git:1');
@@ -90,10 +90,22 @@ async function main() {
             assert.strictEqual((await submit({ kind: 'check', matrix: { ref: 'v1', sha256: 'abc' } }, 'matrix:1')).status, 200);
         });
 
+        await check('a matrix whose axes are ref, sha256 and bytes is plain JSON whatever their values: only a ji_ ref is an input', async () => {
+            // A checks matrix passes numbers intact (server/checks/planner.js); { ref: 17, sha256: 'abc', bytes: 128 } was
+            // taken for a malformed input ref and refused 422, so the check waited forever. No worker's isInput() opens it.
+            for (const [i, matrix] of [{ ref: 17, sha256: 'abc', bytes: 128 }, { ref: 'v1', sha256: 'abc', bytes: 128, type: 'x' }, { ref: ['ji_x'], sha256: 'abc', bytes: 1 }].entries()) {
+                const r = await submit({ kind: 'check', matrix }, `matrix3:${i}`);
+                assert.strictEqual(r.status, 201, `${JSON.stringify(matrix)}: ${r.text}`);
+                assert.strictEqual((await row(r.json.job.id)).input_refs, null);
+                assert.deepStrictEqual((await row(r.json.job.id)).job.args.matrix, matrix);
+                assert.strictEqual((await submit({ kind: 'check', matrix }, `matrix3:${i}`)).status, 200, 'and its repeat is the same job');
+            }
+        });
+
         await check('each field of a ref is of its own type: an array holding a valid hash is 422 and never reaches a worker', async () => {
             const cases = {
                 sha256: (a) => ({ ...a, sha256: [a.sha256] }),
-                ref: (a) => ({ ...a, ref: [a.ref] }),
+                ref: (a) => ({ ...a, ref: `${a.ref}0` }),   // ji_ and 33 hex: not one the store mints
                 type: (a) => ({ ...a, type: [a.type] }),
                 expires_at: (a) => ({ ...a, expires_at: 'tomorrow' }),
             };
@@ -114,7 +126,7 @@ async function main() {
         });
 
         await check('a ref whose bytes are gone fails clearly, stores nothing, and the same key works again with fresh bytes', async () => {
-            const r = await submit({ audio: refArg('in_gone000') }, 'retry:1');
+            const r = await submit({ audio: refArg(`ji_${'0'.repeat(32)}`) }, 'retry:1');   // never put
             assert.strictEqual(r.status, 422, r.text);
             assert.strictEqual(r.json.code, 'run.input_gone');
             assert.match(r.json.detail, /args\.audio: its bytes are no longer in the input store/);
@@ -215,6 +227,46 @@ async function main() {
             assert.strictEqual(other.status, 409, `other bytes are other work, whatever the argument is called: ${other.text}`);
         });
 
+        await check('a job sent on bytes an ended job shares while the sweep removes them is refused, never accepted on nothing', async () => {
+            // The sweep has read its page and found no live job naming the bytes; job b (the same piece under another key)
+            // arrives while it removes them. b must be refused input_gone (the key stays free) or keep the bytes; on the
+            // old head it was accepted 201 and then failed at the send.
+            const inputsEnd = require('../server/jobs/inputs-end');
+            await t.db.exec('UPDATE run_jobs SET inputs_removed_ms = 0 WHERE input_refs IS NOT NULL AND inputs_removed_ms IS NULL');
+            const ref = inputs.put(scope);
+            const a = (await submit({ audio: refArg(ref) }, 'race:a')).json.job.id;
+            await t.db.tx((tx) => store.settle(tx, a, { state: 'succeeded', exit: 'exited', code: 0, at: Date.now() }));
+            const realRemove = inputs.remove;
+            const realTx = t.db.tx;
+            let b = null;
+            inputs.remove = async (r, s) => {
+                if (r === ref && !b) {
+                    // b runs until it opens its transaction (where it waits for the sweep's lock), or to its end.
+                    let opened;
+                    const atTx = new Promise((res) => { opened = res; });
+                    t.db.tx = (...xs) => { opened(); return realTx.apply(t.db, xs); };
+                    b = submit({ audio: refArg(ref) }, 'race:b');
+                    await Promise.race([b, atTx]);
+                    t.db.tx = realTx;
+                }
+                return realRemove(r, s);
+            };
+            try {
+                assert.deepStrictEqual(await inputsEnd.sweep(t.db, inputs, { now: Date.now() }), { removed: 1, failed: 0 });
+            } finally {
+                inputs.remove = realRemove;
+                t.db.tx = realTx;
+            }
+            assert.ok(b, 'job b arrived during the removal');
+            const rb = await b;
+            assert.ok(!inputs.held.has(ref), 'a\'s bytes are removed');
+            assert.strictEqual(rb.status, 422, `accepted on bytes the sweep removed: ${rb.text}`);
+            assert.strictEqual(rb.json.code, 'run.input_gone');
+            assert.strictEqual(await t.db.maybe("SELECT id FROM run_jobs WHERE idempotency_key = 'race:b'"), null);
+            const fresh = await submit({ audio: refArg(inputs.put(scope)) }, 'race:b');
+            assert.strictEqual(fresh.status, 201, `the same key with fresh bytes: ${fresh.text}`);
+        });
+
         await check('bytes two live jobs name stay until the last of them has ended', async () => {
             const inputsEnd = require('../server/jobs/inputs-end');
             await t.db.exec('UPDATE run_jobs SET inputs_removed_ms = 0 WHERE input_refs IS NOT NULL AND inputs_removed_ms IS NULL');
@@ -239,7 +291,7 @@ async function main() {
     const bare = await boot();
     try {
         await check('without an input store a ref passes through unchecked (the store\'s own 2 h lifetime removes the bytes)', async () => {
-            const r = await bare.call('POST', '/api/v1/jobs', { body: { ...bare.request(), args: { audio: refArg('in_unchecked') } }, cap: ['run.job.submit'], project: contracts.ids.newId('project'), sub: 'svc:live' });
+            const r = await bare.call('POST', '/api/v1/jobs', { body: { ...bare.request(), args: { audio: refArg(`ji_${'1'.repeat(32)}`) } }, cap: ['run.job.submit'], project: contracts.ids.newId('project'), sub: 'svc:live' });
             assert.strictEqual(r.status, 201, r.text);
         });
     } finally {

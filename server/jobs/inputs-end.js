@@ -9,6 +9,8 @@
  * for the next sweep, never counted as done. The pages are walked by (updated_at, id), so rows that keep failing never
  * hold back the ones after them. Rows from before migrations/0035 have no input_refs and are never looked at.
  */
+const { lock } = require('./input-refs');
+
 const END = "('succeeded', 'failed', 'cancelled', 'expired')";
 const BATCH = 100;
 const EVERY_MS = 30_000;
@@ -26,6 +28,13 @@ const HELD = `
     FROM run_jobs, jsonb_array_elements(input_refs->'refs') AS r
     WHERE input_refs IS NOT NULL AND state IN ('queued', 'placed', 'running') AND r->>'ref' = ANY($1::text[])`;
 
+// The same, for one (scope, ref), read again under its lock right before the removal (server/jobs/input-refs.js lock()).
+const HELD_ONE = `
+    SELECT run_jobs.id FROM run_jobs, jsonb_array_elements(input_refs->'refs') AS r
+    WHERE input_refs IS NOT NULL AND state IN ('queued', 'placed', 'running') AND r->>'ref' = $1
+      AND input_refs->'scope'->>'project' IS NOT DISTINCT FROM $2 AND input_refs->'scope'->>'caller' IS NOT DISTINCT FROM $3
+    LIMIT 1`;
+
 const heldKey = (scope, ref) => `${JSON.stringify([scope && scope.project, scope && scope.caller])} ${ref}`;
 
 /** One pass over every ended job whose bytes are still there. → { removed, failed } (rows) */
@@ -41,7 +50,15 @@ async function sweep(db, inputs, { now = Date.now(), batch = BATCH, pages = 50, 
             const record = row.input_refs || {};
             try {
                 for (const r of record.refs || []) {
-                    if (!held.has(heldKey(record.scope, r.ref))) await inputs.remove(r.ref, record.scope);
+                    if (held.has(heldKey(record.scope, r.ref))) continue;
+                    // A job accepted on these bytes since the page was read holds them too: asked again under the
+                    // lock the submit takes for its check and insert, and the removal done before that lock is let go.
+                    await db.tx(async (t) => {
+                        await lock(t, { scope: record.scope, refs: [r] });
+                        const scope = record.scope || {};
+                        if (await t.maybe(HELD_ONE, [r.ref, scope.project ?? null, scope.caller ?? null])) return;
+                        await inputs.remove(r.ref, record.scope);
+                    });
                 }
             } catch (e) {
                 out.failed++;
