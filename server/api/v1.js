@@ -39,6 +39,7 @@ const contracts = require('openvibe-contracts');
 const { ids } = contracts;
 const { fail, iso, isJobId } = require('../util');
 const store = require('../jobs/store');
+const inputRefs = require('../jobs/input-refs');
 
 // The six capabilities this router enforces, one per route above (contracts/manifests/capabilities).
 const CAP = {
@@ -119,7 +120,7 @@ function ticketResult({ ticket, expiresAtMs, expiresIn, streamUrl, jobId }) {
  * Every route is mounted with apiAuth.requireCapability('run.job.…') — exactly the capability of its
  * manifest — and the middleware of the app ran first, so req.principal is always resolved.
  */
-function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, now = () => Date.now(), log = console }) {
+function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inputs = null, now = () => Date.now(), log = console }) {
     const r = express.Router();
     const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
     /** The route's capability, from the token's grant list (openvibe-contracts capabilities.check). */
@@ -154,9 +155,24 @@ function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, now 
             if (!pin.ok) fail(pin.code === 'run.job.node_offline' ? 409 : 422, pin.code, pin.detail);
         }
         const key = idempotencyKey(req, body);
+        const refs = inputRefs.recordOf(body.args, { projectId, requester, via });
         const at = now();
         const out = await db.tx(async (t) => {
-            const made = await store.mint(t, body, { projectId, requester, via, idempotencyKey: key, now: at });
+            // Big inputs in the input store (server/jobs/input-refs.js): bytes already gone are refused before a row
+            // exists, so the key stays free for the same request with fresh bytes. A repeat of a job already stored is
+            // answered by that job, whatever became of its bytes since. Checked and inserted under the refs' lock, so
+            // an ended job's sweep (server/jobs/inputs-end.js) cannot remove them between the check and the row.
+            if (refs && inputs) {
+                await inputRefs.lock(t, refs);
+                if (!(await store.byKey(t, projectId, key))) {
+                    let gone;
+                    try { gone = await inputRefs.firstGone(inputs, refs); } catch (e) {
+                        fail(503, 'run.input.check_unavailable', `Run could not reach the input store (${e.code || 'no answer'}); try again`);
+                    }
+                    if (gone) fail(422, 'run.input_gone', inputRefs.goneDetail(gone));
+                }
+            }
+            const made = await store.mint(t, body, { projectId, requester, via, idempotencyKey: key, now: at, inputRefs: refs });
             // The queued event is written in the same transaction as the row (never for an idempotent repeat:
             // the row key run:<job id>:queued is already taken, and that replay is the row that exists).
             if (made.created) await events.queued(t, made.row, { traceparent: req.ov && req.ov.traceparent });
