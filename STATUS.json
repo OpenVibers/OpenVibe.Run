@@ -7,12 +7,12 @@
   "runtime": "node 22, express 4, PostgreSQL 18 (openvibe-sdk/db) + Valkey 9",
   "port": 4920,
   "domain": "openvibe.run",
-  "contracts": "openvibe-contracts v0.493.0",
-  "sdk": "openvibe-sdk v0.240.0",
+  "contracts": "openvibe-contracts v0.494.0",
+  "sdk": "openvibe-sdk v0.242.0",
   "shared": "openvibe-shared v4.500.0",
   "packages": [
-    "openvibe-contracts v0.493.0",
-    "openvibe-sdk v0.240.0",
+    "openvibe-contracts v0.494.0",
+    "openvibe-sdk v0.242.0",
     "openvibe-shared v4.500.0"
   ],
   "capabilities": [
