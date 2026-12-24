@@ -5,16 +5,22 @@
  * (openvibe-sdk/job-inputs, a 2 h lifetime) and send one argument shaped `{ ref, sha256, bytes, type }`. Run keeps
  * only that in run_jobs, so the row stays small; the old field still works for one release.
  *
- * An argument is an input ref when it is an object whose `ref` is a text beginning `ji_` (the input store's own refs,
- * `ji_<32 hex>`) and that also has a `sha256` and a `bytes`: every object a worker's openvibe-sdk/job-inputs isInput()
- * could open is one (isInput() needs exactly such a ref), so none reaches a node unchecked and unremoved. Such an
- * argument must then be the descriptor put() returns, valid: `ref`, `sha256`, `bytes`, `type` and optionally
+ * An argument is an input ref when it is an object whose `ref` is one the input store mints (`ji_` and 32 lowercase hex
+ * characters, openvibe-sdk/job-inputs REF_RE) and that also has a `sha256` and a `bytes`: every object a worker's
+ * openvibe-sdk/job-inputs isInput() could open is one (isInput() needs exactly such a ref), so none reaches a node
+ * unchecked and unremoved. A ref that is not one (a branch `ji_release`, `ji_` and 33 hex) is never opened by a worker,
+ * so its object is plain JSON. Such an argument must then be the descriptor put() returns, valid: `ref`, `sha256`,
+ * `bytes`, `type` and optionally
  * `expires_at` (put() adds it; Run keeps it in the job but never compares or trusts it, the store answers whether the
  * bytes are there), each of its own type and no other key, or the job is refused 422. Any other object is plain JSON
  * as before, whatever it is called: a git `{ ref }`, or a checks matrix whose axes are `ref`, `sha256` and `bytes`,
  * of any values (server/checks/service.js passes the whole matrix as one argument; `{ ref: 17, sha256: 'abc',
- * bytes: 128 }` is a matrix, which no worker opens as an input). The names of the arguments are the caller's: Run
- * never reads the bytes.
+ * bytes: 128 }` or `{ ref: 'ji_release', sha256: <64 hex>, bytes: 128, type: 'audio/webm' }` is a matrix, which no
+ * worker opens as an input). The names of the arguments are the caller's: Run never reads the bytes.
+ *
+ * Only POST /api/v1/jobs records refs (server/api/v1.js, under lock() and the store's answer). The jobs Run makes
+ * itself, a check's (server/checks/service.js, whose matrix is a repository's workflow text) and a race's sides, carry
+ * no input of the store and record none: their args are plain JSON, never refused, checked or removed here.
  *
  * The input store is injected (`inputs`): `has(ref, scope)` → boolean, `remove(ref, scope)` (resolves for a ref
  * already gone). Without one, a ref is accepted and passed on unchecked, and nothing is removed here (the store's
@@ -38,7 +44,6 @@ const { fail } = require('../util');
 const NEEDED = ['ref', 'sha256', 'bytes'];
 const FIELDS = new Set([...NEEDED, 'type', 'expires_at']);
 // openvibe-sdk/job-inputs's refs (OpenVibe.SDK#438 src/job-inputs.js REF_RE): what put() mints and isInput() opens.
-const REF_PREFIX = 'ji_';
 const REF_RE = /^ji_[0-9a-f]{32}$/;
 const SHA_RE = /^[0-9a-f]{64}$/;
 const TYPE_RE = /^[a-z0-9.+-]{1,40}\/[A-Za-z0-9.+-]{1,80}(; ?[A-Za-z0-9.+-]{1,40}=[A-Za-z0-9.+",-]{1,80})*$/;
@@ -47,10 +52,10 @@ const MAX_REFS = 32;
 
 const isObject = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
 const has = (v, k) => Object.prototype.hasOwnProperty.call(v, k);
-/** An input ref (see above): the one rule the submit, the store and the repeat compare all use. */
-const looksLikeRef = (v) => isObject(v) && typeof v.ref === 'string' && v.ref.startsWith(REF_PREFIX) && NEEDED.every((k) => has(v, k));
 // Each value is tested for its type first: a regex coerces an array (['<64 hex>']) to its text and would pass it.
 const text = (v, re) => typeof v === 'string' && re.test(v);
+/** An input ref (see above): the one rule the submit, the store and the repeat compare all use. */
+const looksLikeRef = (v) => isObject(v) && text(v.ref, REF_RE) && NEEDED.every((k) => has(v, k));
 
 /** The input refs among a job's top-level arguments, checked → [{ name, ref, sha256, bytes, type }]; 422 when one is malformed. */
 function refsOf(args) {
@@ -60,7 +65,6 @@ function refsOf(args) {
         if (!looksLikeRef(v)) continue;
         const extra = Object.keys(v).filter((k) => !FIELDS.has(k));
         const bad = extra.length ? `it may have only ${[...FIELDS].join(', ')}, not ${extra.join(', ')}`
-            : !text(v.ref, REF_RE) ? 'ref must be the input store\'s ref, ji_ and 32 lowercase hex characters'
             : !text(v.sha256, SHA_RE) ? 'sha256 must be a string of 64 lowercase hex characters'
             : !(Number.isSafeInteger(v.bytes) && v.bytes > 0) ? 'bytes must be a whole number above 0'
             : !text(v.type, TYPE_RE) ? 'type must be a media type such as audio/webm'

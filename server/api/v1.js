@@ -172,7 +172,7 @@ function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inpu
                     if (gone) fail(422, 'run.input_gone', inputRefs.goneDetail(gone));
                 }
             }
-            const made = await store.mint(t, body, { projectId, requester, via, idempotencyKey: key, now: at });
+            const made = await store.mint(t, body, { projectId, requester, via, idempotencyKey: key, now: at, inputRefs: refs });
             // The queued event is written in the same transaction as the row (never for an idempotent repeat:
             // the row key run:<job id>:queued is already taken, and that replay is the row that exists).
             if (made.created) await events.queued(t, made.row, { traceparent: req.ov && req.ov.traceparent });

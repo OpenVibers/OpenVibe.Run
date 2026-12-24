@@ -6,11 +6,12 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Added
 
-- Input refs (plan-captions-1223, step 2): a job argument whose `ref` is the input store's own (`ji_…`) and that has a
-  `sha256` and a `bytes`, which must be openvibe-sdk/job-inputs `put()`'s descriptor (`{ ref, sha256, bytes, type }`,
+- Input refs (plan-captions-1223, step 2): a job argument sent to `POST /api/v1/jobs` whose `ref` is one the input store mints
+  (`ji_` and 32 lowercase hex) and that has a `sha256` and a `bytes`, which must be openvibe-sdk/job-inputs `put()`'s descriptor (`{ ref, sha256, bytes, type }`,
   with or without its `expires_at`, no other key, each value of its own type, or 422), names bytes in the short-lived
   input store instead of carrying them; any other object, such as a checks matrix with `ref`, `sha256` and `bytes`
-  axes of any values, is plain JSON as before, so a caption job's row stays under 4 KB where `audio_b64` made it
+  axes of any values (a branch `ji_release` included), is plain JSON as before, and the jobs Run makes itself (a
+  check's, a race's sides) record no ref at all, so a caption job's row stays under 4 KB where `audio_b64` made it
   ~430 KB (the old field still works for one release). With an input store plugged in (`createApp({ inputs })`), a ref
   whose bytes are gone is refused 422 `run.input_gone` before a row exists (the same idempotency key may be sent again
   with fresh bytes), is checked again right before the send (gone: the job fails `run.job.input_gone`, never runs on

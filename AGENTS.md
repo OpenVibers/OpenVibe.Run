@@ -130,10 +130,11 @@ Jobs: `POST /api/v1/jobs` (201/200 idempotent), `GET /jobs/:id`, `GET /jobs`, `P
   `claims.sub`. A user token cannot act here without a service grant.
 - **A job's args are limited** (512 KiB → 413 `run.args_too_large`), and `limits` are capped by the project's with
   422 `run.limits.exceeded`. `ttl_ms` defaults to `limits.wall_ms + 600000`.
-- **Input refs** ([server/jobs/input-refs.js](server/jobs/input-refs.js)): an argument whose `ref` is a `ji_…` text and
-  that has `sha256` and `bytes` must be openvibe-sdk/job-inputs `put()`'s descriptor (those, `type`, optional
+- **Input refs** ([server/jobs/input-refs.js](server/jobs/input-refs.js)): an argument to `POST /api/v1/jobs` whose `ref` is one the
+  input store mints (`ji_` + 32 lowercase hex) and that has `sha256` and `bytes` must be openvibe-sdk/job-inputs `put()`'s descriptor (those, `type`, optional
   `expires_at`, nothing else, or 422) and points at bytes in the input store; any other object (a checks matrix with
-  `ref`/`sha256`/`bytes` axes, numbers included) is plain JSON; Run keeps only the ref, checks it at submit and before
+  `ref`/`sha256`/`bytes` axes, numbers or a branch `ji_release` included) is plain JSON, and only that route records
+  refs (`store.mint({ inputRefs })`; a check's or a race's job has none); Run keeps only the ref, checks it at submit and before
   the send (gone is `run.input_gone` / `run.job.input_gone`, an unanswered check is never "there"), and removes the
   bytes once the job ended ([server/jobs/inputs-end.js](server/jobs/inputs-end.js)); the submit's check and insert and
   the sweep's removal hold the ref's lock (`input-refs.js` `lock()`), so neither runs between the other's two steps. Run never reads the bytes.

@@ -22,7 +22,6 @@
  */
 const contracts = require('openvibe-contracts');
 const { identity } = require('./args-end');
-const inputRefs = require('./input-refs');
 const { fail, iso, readCursor, cursorOf, requirementsDefault, newJobId } = require('../util');
 
 // Run's own error code per platform.job-frame@1 job_exit reason (run.job-read-result@1 $defs.error).
@@ -79,7 +78,7 @@ function recordOf(row) {
  * inputs [], egress none, requirements the contract's default, ttl_ms limits.wall_ms + 600000), the id
  * minted by Run (job_<ULID>; Run owns run.job.* and passes it to Bot unchanged).
  */
-function normalize(body, { projectId, requester, via = null, idempotencyKey, now }) {
+function normalize(body, { projectId, requester, via = null, idempotencyKey, now, inputRefs: refs = null }) {
     const job = {
         id: newJobId(now),
         class: body.class,
@@ -110,8 +109,9 @@ function normalize(body, { projectId, requester, via = null, idempotencyKey, now
         updated_at: now,
         wall_ms: 0,
         usage_read: 0,
-        // The refs of the job's big inputs and whose they are (server/jobs/input-refs.js): what the end removes.
-        input_refs: inputRefs.recordOf(job.args, { projectId, requester, via }),
+        // The refs of the job's big inputs and whose they are (server/jobs/input-refs.js): what the end removes. Only
+        // the caller that checked them under their lock passes them (POST /api/v1/jobs); a job Run makes itself has none.
+        input_refs: refs || null,
     };
 }
 
@@ -144,9 +144,13 @@ async function put(db, row) {
  * A delegated submit (via set: a first-party service acting for a person in the project) is answered the
  * first job only when that job is the same person's through the same service: a key another requester spent
  * is 409 without naming the job, so a delegated caller never learns of work it did not start.
+ *
+ * `inputRefs` is server/jobs/input-refs.js recordOf() of the args, passed only by a caller that holds lock() on them
+ * and asked the input store in this transaction (POST /api/v1/jobs). Without it the row records none, so the sweep
+ * never removes bytes for it and the send never checks them: a check's matrix or a race's side is plain JSON.
  */
-async function mint(db, body, { projectId, requester, via = null, idempotencyKey, now }) {
-    const row = normalize(body, { projectId, requester, via, idempotencyKey, now });
+async function mint(db, body, { projectId, requester, via = null, idempotencyKey, now, inputRefs: refs = null }) {
+    const row = normalize(body, { projectId, requester, via, idempotencyKey, now, inputRefs: refs });
     const out = await put(db, row);
     if (out.created) return out;
     if ((via || out.row.via) && (out.row.requester !== requester || (out.row.via || null) !== via)) {

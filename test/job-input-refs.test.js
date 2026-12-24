@@ -102,10 +102,23 @@ async function main() {
             }
         });
 
+        await check('a ref that is not one the input store mints is plain JSON: a branch ji_release beside a valid digest is a matrix', async () => {
+            // isInput() opens only ji_ and 32 lowercase hex; at a6382b46 every ji_ text made an input ref, so this matrix
+            // (a checks scheduler's, which passed at 16e09721) was refused 422 and its check waited forever.
+            const digest = crypto.createHash('sha256').update(sound).digest('hex');
+            const near = refArg(inputs.put(scope));
+            for (const [i, v] of [{ ref: 'ji_release', sha256: digest, bytes: 128, type: 'audio/webm' }, { ...near, ref: `${near.ref}0` }, { ...near, ref: near.ref.toUpperCase().replace('JI_', 'ji_') }].entries()) {
+                const r = await submit({ kind: 'check', matrix: v }, `notref:${i}`);
+                assert.strictEqual(r.status, 201, `${JSON.stringify(v)}: ${r.text}`);
+                assert.strictEqual((await row(r.json.job.id)).input_refs, null);
+                assert.deepStrictEqual((await row(r.json.job.id)).job.args.matrix, v);
+                assert.strictEqual((await submit({ kind: 'check', matrix: v }, `notref:${i}`)).status, 200, 'and its repeat is the same job');
+            }
+        });
+
         await check('each field of a ref is of its own type: an array holding a valid hash is 422 and never reaches a worker', async () => {
             const cases = {
                 sha256: (a) => ({ ...a, sha256: [a.sha256] }),
-                ref: (a) => ({ ...a, ref: `${a.ref}0` }),   // ji_ and 33 hex: not one the store mints
                 type: (a) => ({ ...a, type: [a.type] }),
                 expires_at: (a) => ({ ...a, expires_at: 'tomorrow' }),
             };
