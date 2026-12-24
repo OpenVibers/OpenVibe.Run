@@ -382,6 +382,9 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    }
   }
   if(!cfg.enabled || !cfg.owner || !desks.enabled) return;
+  // A rental bound since it was refused (by the operator, or by the release before this one, which never clears the
+  // note) no longer says it is not bound.
+  await db.query("UPDATE run_compute_rentals SET last_error=NULL WHERE machine IS NOT NULL AND starts_with(last_error,$1)",[AMBIGUOUS]);
   // strict: a reply that is not Bot's host list is a failed read, never "the pool has no free machine".
   let hosts; try {hosts=await desks.hosts(cfg.owner,'browser',{strict:true});} catch {return;}
   // Bot returns a name only for this authenticated owner's own machines. A community seller cannot
@@ -395,8 +398,11 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
     // machines, not every pass. It stays starting and is deleted at its deadline like any other unbound rental.
     const machines=[...new Set(matches.map(h=>String(h.machine_id)))].sort();
     const note=`${AMBIGUOUS}${matches.length} machines carry its name (${machines.join(', ')})`.slice(0,500);
-    const marked=await db.maybe("UPDATE run_compute_rentals SET last_error=$2 WHERE id=$1 AND machine IS NULL AND state='starting' AND last_error IS DISTINCT FROM $2 RETURNING id",[r.id,note]);
-    if(marked)await journal('machine.bind_ambiguous',{machines,hosts:matches.length,source:'authenticated owner host label'},r);
+    // The note and its journal entry are one write: a failed entry leaves no note, so the next pass says it again.
+    await db.tx(async t=>{
+     const marked=await t.maybe("UPDATE run_compute_rentals SET last_error=$2 WHERE id=$1 AND machine IS NULL AND state='starting' AND last_error IS DISTINCT FROM $2 RETURNING id",[r.id,note]);
+     if(marked)await t.query('INSERT INTO run_compute_journal (at,event,rental,pool,detail) VALUES ($1,$2,$3,$4,$5)',[now(),'machine.bind_ambiguous',r.id,r.pool || null,JSON.stringify({machines,hosts:matches.length,source:'authenticated owner host label'})]);
+    });
     continue;
    }
    if(!matches.length) {
@@ -605,7 +611,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
  return {decide,inventory,quotes,offers,reserve,provision,release,tick,status,poolConfig,
   async available(hosts){const blocked=new Set((await live()).filter(r=>['draining','releasing','uncertain'].includes(r.state)).map(r=>r.machine));return hosts.filter(h=>!blocked.has(h.machine_id));},
   async setStrategy(id,strategy){await poolConfig(id);if(!STRATEGIES.includes(strategy))throw Object.assign(new Error('invalid strategy'),{status:422});await db.query('INSERT INTO run_compute_pools (id,strategy) VALUES ($1,$2) ON CONFLICT(id) DO UPDATE SET strategy=EXCLUDED.strategy',[id,strategy]);await journal('strategy.changed',{strategy},{pool:id});},
-  async bind(id,machine){const r=await db.maybe("SELECT * FROM run_compute_rentals WHERE id=$1 AND state='starting'",[id]);if(!r)throw new Error('rental not starting');if(!cfg.inventory[machine] || cfg.inventory[machine].pool!==r.pool)throw new Error('machine must be in configured pool inventory');await db.query("UPDATE run_compute_rentals SET machine=$2,state='running' WHERE id=$1",[id,machine]);await journal('machine.bound',{machine},r);},
+  async bind(id,machine){const r=await db.maybe("SELECT * FROM run_compute_rentals WHERE id=$1 AND state='starting'",[id]);if(!r)throw new Error('rental not starting');if(!cfg.inventory[machine] || cfg.inventory[machine].pool!==r.pool)throw new Error('machine must be in configured pool inventory');await db.query("UPDATE run_compute_rentals SET machine=$2,state='running',last_error=CASE WHEN starts_with(last_error,$3) THEN NULL ELSE last_error END WHERE id=$1",[id,machine,AMBIGUOUS]);await journal('machine.bound',{machine},r);},
   attachSessions(fn){finish=fn;},
   attachJobs(fn){finishJobs=fn;},
   start(){if(!timer){timer=setInterval(()=>tick().catch(()=>log.warn('[Run] compute reconcile failed')),cfg.tick_ms || 30000);timer.unref?.();}},

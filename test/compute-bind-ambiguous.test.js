@@ -68,6 +68,37 @@ const {computeRouter}=require('../server/compute/routes');
   assert.equal(bound.machine,'dev_a');assert.equal(bound.state,'running');assert.equal(bound.last_error,null);
   assert.equal((await events(rental)).at(-1).event,'machine.bound');
   assert.deepEqual((await broker.status()).ambiguous,[]);
+
+  // The journal entry fails after the note was written (a lost connection): the note goes with it, so the next pass
+  // says it again instead of never.
+  const twins=id=>[{...host('dev_p'),name:id},{...host('dev_q'),name:id}];
+  {
+   let fail=true;
+   const failing=h=>Object.assign(Object.create(h),{query:(sql,params)=>{if(fail && /INSERT INTO run_compute_journal/.test(sql) && params[1]==='machine.bind_ambiguous'){fail=false;return Promise.reject(new Error('connection lost'));}return h.query(sql,params);}});
+   const db=Object.assign(failing(t.db),{tx:fn=>t.db.tx(x=>fn(failing(x)))});
+   const flaky=createBroker({db,config,desks,adapters,now:()=>time});
+   const {rental:lost}=await flaky.provision('browsers',q);
+   hosts=twins(lost);
+   await assert.rejects(flaky.tick(),/connection lost/);
+   await flaky.tick();
+   assert.deepEqual((await events(lost)).map(e=>e.event),['machine.bind_ambiguous'],'said on the next pass');
+   assert.match((await row(lost)).last_error,/^not bound: 2 machines/);
+  }
+
+  // The operator binds a refused rental by machine id: it no longer says it is not bound.
+  config.compute.inventory.dev_x={pool:'browsers'};
+  const {rental:manual}=await broker.provision('browsers',q);
+  hosts=twins(manual);await broker.tick();
+  await broker.bind(manual,'dev_x');
+  assert.deepEqual(await row(manual),{machine:'dev_x',state:'running',last_error:null});
+
+  // The release before this one, running beside it, binds the one machine left without clearing the note (main's
+  // statement, verbatim): the next pass clears it.
+  const {rental:older}=await broker.provision('browsers',q);
+  hosts=twins(older);await broker.tick();
+  await t.db.maybe("UPDATE run_compute_rentals SET machine=$2,state='running' WHERE id=$1 AND machine IS NULL AND state='starting' RETURNING id",[older,'dev_p']);
+  hosts=[];await broker.tick();
+  assert.deepEqual(await row(older),{machine:'dev_p',state:'running',last_error:null});
   console.log('a rental name two machines carry is refused, journaled once, shown on the compute page, bound when one is left: passed');
  } finally {server.close();await t.close();}
 })().catch(e=>{console.error(e);process.exit(1);});
