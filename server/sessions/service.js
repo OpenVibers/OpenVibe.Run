@@ -84,6 +84,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     const hostCache = new Map();   // subject → { at, hosts }
     const stills = new Map();      // session id → { at, bytes, type, width, height, frame } (one second)
     const pending = new Map();     // session id → Promise of the frame being captured
+    const stillTurn = new Map();   // session id → a number moved on by each curtain, fill or Stop: a capture begun before it is not shown
+    const turnStill = (id) => { stills.delete(id); stillTurn.set(id, (stillTurn.get(id) || 0) + 1); if (stillTurn.size > 1000) stillTurn.delete(stillTurn.keys().next().value); };
     const stillWarned = new Set(); // "session code" already logged: why a desk sent no picture, once each
     const fills = new Map();       // session id → active blind fill id; credential data is never held here
 
@@ -201,7 +203,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             // terminal tuple and arrange a delayed, durable cleanup as well as the immediate attempt.
             const cleanupAt = release && fresh.state === 'starting' && fresh.machine && fresh.desk ? ended.ended_at + STARTING_STALE_MS : null;
             const saved = await store.update(t, row.id, { state: 'ended', ended_at: ended.ended_at, end_reason: reason, end_detail: ended.end_detail, metered_minutes: metered, desk_cleanup_after: cleanupAt, updated_at: now() });
-            stills.delete(row.id);
+            turnStill(row.id);
             await emit(t, saved, 'run.session.ended');
             return saved;
         });
@@ -442,6 +444,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             return expiresAt;
         });
         fills.set(row.id, id);
+        turnStill(row.id);
         Promise.resolve(notifyFill({ subject: bare(row.owner), id, origin, agent: String(holder.subject).slice(0, 200), computer: String(row.machine).slice(0, 200), expiresAt: new Date(expires).toISOString() }))
             .catch((e) => log.warn(`[Run] fill notification ${id}: ${e.code || e.message}`));
         return { request_id: id, status: 'pending' };
@@ -532,17 +535,25 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
      * Curtain now: while the session's curtain is up the answer is the curtain picture, never a call to the desk.
      * A session that is not running has no frame (404): the caller never learns whether a machine is there.
      * The desk's `frame` (seq, changed, blank) comes back as it said it, checked by frameOf; the curtain has none.
+     * The desk may answer late: a capture begun before a curtain, a sign-in fill or Stop (here or in another Run
+     * process, read again from the database) is never shown or kept.
      * → { bytes, type, width, height, curtain, frame } or throws SessionError.
      */
-    async function still(row) {
+    async function withheld(row) {
         if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
-        const protectedFill = fills.has(row.id) || await db.maybe("SELECT id FROM run_session_fill_requests WHERE session_id = $1 AND (state IN ('pending','running') OR (state IN ('ok','failed','expired') AND resumed_at IS NULL)) LIMIT 1", [row.id]);
+        const protectedFill = fills.has(row.id) || await db.maybe(fillActiveSql, [row.id]);
         if (protectedFill) throw new SessionError(423, 'run.fill.in_progress', 'capture withheld while a sign-in fill is active');
         if (row.state !== 'running' || !row.machine || !row.desk) throw new SessionError(404, 'run.session.no_still', 'this session has no picture');
         if (row.curtain) return { bytes: curtain.BYTES, type: curtain.TYPE, width: curtain.WIDTH, height: curtain.HEIGHT, curtain: true, frame: null };
+        return null;
+    }
+    async function still(row) {
+        const shut = await withheld(row);
+        if (shut) return shut;
         const fresh = stills.get(row.id);
         if (fresh && now() - fresh.at < STILL_MIN_MS) return fresh;
         if (pending.has(row.id)) return pending.get(row.id);
+        const turn = stillTurn.get(row.id) || 0;
         const shot = (async () => {
             const r = await desks.act(row.machine, row.desk, bare(row.owner), { id: `still-${Math.floor(now() / 1000)}`, kind: 'screen', value: { max_width: STILL_WIDTH } });
             if (r === null) {
@@ -565,6 +576,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             }
             const bytes = Buffer.from(String(d.content_b64), 'base64');
             if (!bytes.length) throw new SessionError(404, 'run.session.no_still', 'the desk sent no picture');
+            // Ask again now the desk has answered: the curtain, a fill or Stop may have come while it took the picture.
+            const after = await store.get(db, row.id);
+            if (!after || !samePlacement(after, row)) throw new SessionError(404, 'run.session.no_still', 'this session has no picture');
+            const shutNow = await withheld(after);
+            if (shutNow) return shutNow;
+            if ((stillTurn.get(row.id) || 0) !== turn) throw new SessionError(404, 'run.session.no_still', 'the curtain moved while the desk took its picture; ask again');
             const out = { at: now(), bytes, type: d.format === 'png' ? 'image/png' : 'image/jpeg', width: Number(d.width) || null, height: Number(d.height) || null, curtain: false, frame: frameOf(d.frame) };
             stills.set(row.id, out);
             if (stills.size > 500) stills.delete(stills.keys().next().value);
@@ -578,7 +595,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     async function setCurtain(row, up) {
         if (!row || row.state === 'ended') throw new SessionError(409, 'run.session.not_running', 'the session has ended');
         const saved = await store.update(db, row.id, { curtain: Boolean(up), updated_at: now() });
-        stills.delete(row.id);
+        turnStill(row.id);
         return saved;
     }
 
