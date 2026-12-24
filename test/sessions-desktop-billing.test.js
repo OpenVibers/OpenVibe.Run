@@ -27,7 +27,7 @@ function fakeBilling(clock) {
     const calls = [];
     const holds = new Map();     // hold id → { key, fingerprint, max, status, lease, settled }
     const byKey = new Map();     // idempotency key → hold id
-    const state = { broke: new Set(), closed: new Set(), down: false, leaseMs: 300_000, price: new Map(), lose: new Set(), cut: new Set(), short: false, extendDown: false, settleDown: new Set(), settleAnswer: null, extendMs: null };
+    const state = { broke: new Set(), closed: new Set(), down: false, leaseMs: 300_000, price: new Map(), lose: new Set(), cut: new Set(), short: false, extendDown: false, releaseDown: false, settleDown: new Set(), settleAnswer: null, extendMs: null };
     const at = () => Date.now() + clock.offset;
     const lapse = (h) => { if ((h.status === 'active' || h.status === 'extended') && h.lease <= at()) h.status = 'expired'; return h; };
     const server = http.createServer((req, res) => {
@@ -83,6 +83,7 @@ function fakeBilling(clock) {
                     return send(200, { hold_id: op[1], lease_expires_at: new Date(h.lease).toISOString(), status: 'extended' });
                 }
                 if (op[2] === 'release') {
+                    if (state.releaseDown) return send(503, { code: 'billing.frozen' });
                     if (h.status !== 'active' && h.status !== 'extended') return send(409, { code: 'billing.hold_terminal' });
                     h.status = 'released';
                     return send(200, { hold_id: op[1], released_nano_usd: String(h.max) }, 'billing.credit-hold-release-result@1');
@@ -376,6 +377,80 @@ function fakeDesks(order) {
             await sessions.finish(await sessions.get(r.id), 'ended', 'done');
             assert.strictEqual((await sessions.get(r.id)).billing_state, 'settled');
         } finally { desks.hosts = hosts; desks.refuse.delete(OPENVIBE); billing.state.leaseMs = 300_000; }
+    });
+
+    await check('hold-lifecycle: waiting desktops whose extensions keep failing do not keep a running desktop from being stopped before its hold runs out', async () => {
+        const waiting = Array.from({ length: 20 }, () => ids.newId('user'));
+        const runner = ids.newId('user');
+        const hosts = desks.hosts;
+        billing.state.leaseMs = 100_000;
+        desks.refuse.add(OPENVIBE);
+        const w = [];
+        try {
+            for (const who of waiting) w.push(await open(who, { ttl_s: 1800 }));
+            assert.deepStrictEqual([...new Set(w.map((r) => `${r.state} ${r.billing_state}`))], ['placing held'], 'held, but no machine took them yet');
+            desks.refuse.delete(OPENVIBE);
+            billing.state.leaseMs = 300_000;
+            desks.hosts = async (subject, kind) => (subject === runner ? hosts(subject, kind) : []);   // busy machines for the twenty
+            const r = await open(runner, { ttl_s: 1800 });
+            assert.strictEqual(r.state, 'running');
+            billing.state.extendDown = true;   // Billing answers 503 to every extension
+            t.clock.offset += 290_000;   // 10 s of the running desktop's lease left; the twenty's leases are older still
+            await sessions.tick();
+            billing.state.extendDown = false;
+            const after = await sessions.get(r.id);
+            assert.deepStrictEqual([after.state, after.end_reason], ['ended', 'failed'], 'the running desktop is stopped before its hold runs out, not left behind the twenty');
+            assert.match(after.end_detail, /hold could not be kept/);
+            assert.deepStrictEqual([after.billing_state, holdOf(after).status], ['settled', 'settled'], 'its minutes are charged on the hold still alive');
+            for (const row of w) assert.strictEqual((await sessions.get(row.id)).state, 'placing', 'a waiting desktop still waits: a failed extension is no reason to end it');
+        } finally {
+            billing.state.extendDown = false; desks.hosts = hosts; desks.refuse.delete(OPENVIBE); billing.state.leaseMs = 300_000;
+            for (const row of w) await sessions.finish(await sessions.get(row.id), 'ended', 'done');
+        }
+    });
+
+    await check('hold-lifecycle: gives-back Billing cannot take wait their turn and do not keep a running desktop\'s hold from being extended', async () => {
+        const fallen = Array.from({ length: 20 }, () => ids.newId('user'));
+        const runner = ids.newId('user');
+        const hosts = desks.hosts;
+        const choices = require('../server/placement-choices').createPlacementChoices({ db: t.db });
+        for (const who of fallen) await choices.set(who, true);   // community hosts allowed
+        desks.hosts = async (subject, kind) => (subject === runner ? hosts(subject, kind) : [{ machine_id: OPENVIBE, trust: 'first-party', shared: true, online: true, free: 4, kinds: ['desktop'] },
+            { machine_id: COMMUNITY, trust: 'community', shared: true, online: true, free: 20, kinds: ['desktop'] }]);
+        billing.state.leaseMs = 100_000;
+        billing.state.releaseDown = true;   // Billing answers 503 to every give-back
+        desks.refuse.add(OPENVIBE);
+        const f = [];
+        try {
+            for (const who of fallen) f.push(await open(who, { ttl_s: 1800 }));
+            await sessions.tick();
+            assert.deepStrictEqual([...new Set(await Promise.all(f.map(async (row) => { const a = await sessions.get(row.id); return `${a.state} ${a.machine === COMMUNITY} ${a.billing_state}`; })))], ['running true held'], 'fell back to a community host; the hold could not be given back yet');
+            desks.refuse.delete(OPENVIBE);
+            billing.state.leaseMs = 300_000;
+            const r = await open(runner, { ttl_s: 1800 });
+            assert.strictEqual(r.state, 'running');
+            const lease = holdOf(r).lease;
+            const releases = () => billing.calls.filter((c) => c.path.endsWith('/release')).length;
+            const before = releases();
+            t.clock.offset += 280_000;   // the running desktop's lease is due for its extension
+            await sessions.tick();
+            assert.ok(holdOf(r).lease > lease, 'the running desktop\'s hold was extended');
+            assert.strictEqual(holdOf(r).status, 'extended');
+            assert.ok(releases() - before <= 19, 'the running desktop went first in the lane');
+            await sessions.tick();   // the twentieth, behind the running desktop on the tick before
+            const again = releases();
+            await sessions.tick();
+            assert.strictEqual(releases(), again, 'a give-back Billing could not take waits its turn, not every tick');
+            await sessions.finish(await sessions.get(r.id), 'ended', 'done');
+            assert.strictEqual((await sessions.get(r.id)).billing_state, 'settled');
+            billing.state.releaseDown = false;
+            t.clock.offset += 15 * 60_000;
+            await sessions.tick();
+            for (const row of f) assert.strictEqual((await sessions.get(row.id)).billing_state, 'released', 'in its turn, the hold is given back');
+        } finally {
+            billing.state.releaseDown = false; desks.hosts = hosts; desks.refuse.delete(OPENVIBE); billing.state.leaseMs = 300_000;
+            for (const row of f) { const a = await sessions.get(row.id); if (a.state !== 'ended') await sessions.finish(a, 'ended', 'done'); }
+        }
     });
 
     await check('hold-lifecycle: a hold Billing closed stops the running desk before it runs unpaid', async () => {

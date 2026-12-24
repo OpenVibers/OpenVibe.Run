@@ -29,7 +29,8 @@
  * by 0 when under half a minute remains (Billing gives it a minute). A hold Billing has closed, or one that cannot be
  * extended with under 15 s left, stops a starting or running desk (lapse) before it runs unpaid; a desktop still
  * waiting for a machine whose hold Billing has closed ends, nothing charged, rather than stay first in the lane's turn.
- * A desk that fell back to a machine that does not charge gives its hold back at once.
+ * A desk that fell back to a machine that does not charge gives its hold back at once (in its turn when Billing could
+ * not take it). Starting and running desks on OpenVibe's machines go first in that lane, waiting desktops last.
  * SETTLE. The metered desk time (the same seconds as its usage readings) in milliseconds at the held price,
  * ceil(ms × hour / 3 600 000), never more than the hold, sent the way OpenVibe.AI sends gpu-second@1. What is kept is
  * Billing's receipt (billing.credit-hold-settle-result@1): its charge, its shortfall, its journal id. A receipt that is
@@ -243,14 +244,21 @@ function createDesktopBilling({ config, db, fetchImpl = globalThis.fetch, now = 
      */
     async function keepDue(lapse) {
         if (!reachable) return 0;
+        // A desk that runs on OpenVibe's machines is first in the lane: its hold is the one money rides on. Holds of
+        // desktops still waiting for a machine, and gives-back Billing could not take, keep their leases (an extend or
+        // a release that failed moves nothing), so ordered by lease alone twenty of them would stay first on every tick
+        // and a running desktop behind them would never be extended, nor stopped before its hold ran out. A give-back
+        // Billing could not take waits its own turn (billing_retry_at), as a settle does.
+        const t = now();
         const rows = await db.many(`SELECT id FROM run_sessions WHERE billing_state = 'held' AND state <> 'ended'
-            AND (billing_lease_until <= $1 OR (state = 'running' AND trust IS DISTINCT FROM 'first-party'))
-            ORDER BY billing_lease_until, id LIMIT ${DUE_PER_TICK}`, [now() + RENEW_MS]);
+            AND CASE WHEN state = 'running' AND trust IS DISTINCT FROM 'first-party' THEN billing_retry_at <= $2 ELSE billing_lease_until <= $1 END
+            ORDER BY CASE WHEN state = 'placing' THEN 2 WHEN trust = 'first-party' THEN 0 ELSE 1 END, billing_lease_until, id
+            LIMIT ${DUE_PER_TICK}`, [t + RENEW_MS, t]);
         for (const { id } of rows) {
             try {
                 const row = await store.get(db, id);
                 if (!row || row.state === 'ended' || row.billing_state !== 'held') continue;
-                if (row.state === 'running' && row.trust !== 'first-party') { await release(row); continue; }
+                if (row.state === 'running' && row.trust !== 'first-party') { if (Number(row.billing_retry_at || 0) <= now()) await release(row); continue; }
                 const k = await extend(row);
                 if (k.ok) continue;
                 const left = Number(row.billing_lease_until || 0) - now();
