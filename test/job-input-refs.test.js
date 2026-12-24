@@ -166,6 +166,18 @@ async function main() {
             assert.strictEqual(other.status, 409, `other bytes under the same key are other work: ${other.text}`);
         });
 
+        await check('an input ref named __proto__ is compared by its bytes like any other argument (main #539 with this rule)', async () => {
+            const argsOf = (v) => JSON.parse(`{"__proto__":${JSON.stringify(v)},"w":1}`);   // JSON keeps it a plain key
+            const key = 'proto-ref:1';
+            const first = await submit(argsOf(refArg(inputs.put(scope))), key);
+            assert.strictEqual(first.status, 201, first.text);
+            const again = await submit(argsOf(refArg(inputs.put(scope))), key);
+            assert.strictEqual(again.status, 200, `the same bytes under a new ref: ${again.text}`);
+            assert.strictEqual(again.json.job.id, first.json.job.id);
+            const other = await submit(argsOf({ ...refArg(inputs.put(scope)), bytes: 1 }), key);
+            assert.strictEqual(other.status, 409, `other bytes are other work, whatever the argument is called: ${other.text}`);
+        });
+
         await check('bytes two live jobs name stay until the last of them has ended', async () => {
             const inputsEnd = require('../server/jobs/inputs-end');
             await t.db.exec('UPDATE run_jobs SET inputs_removed_ms = 0 WHERE input_refs IS NOT NULL AND inputs_removed_ms IS NULL');
