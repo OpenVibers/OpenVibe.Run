@@ -142,6 +142,36 @@ function fakeDesks() {
             assert.equal((await sent).complete, true);
             assert.deepEqual(await rows(), []);
         });
+
+        await check('all also erases a record Run left running when it restarted', async () => {
+            const cut = await remove({ scope: 'task', task_id: 'tsk_01JZ0000000000000000000006' });
+            await t.db.exec("UPDATE run_deletions SET state = 'running', completed_at = NULL WHERE id = $1", [cut.deletion_id]);
+            t.clock.offset += 20 * 60 * 1000;
+            assert.deepEqual((await list()).map((d) => [d.deletion_id, d.state]), [[cut.deletion_id, 'interrupted']]);
+            const rec = await remove({ scope: 'all' });
+            assert.deepEqual((await list()).map((d) => [d.deletion_id, d.state]), [[rec.deletion_id, 'done']]);
+            assert.deepEqual((await rows()).map((r) => r.id), [rec.deletion_id]);
+        });
+
+        await check('a deletion that finished answers its record even when the record cannot be closed', async () => {
+            const exec = t.db.exec;
+            const broken = (pattern) => async (sql, params) => {
+                if (pattern.test(sql)) throw Object.assign(new Error('connection reset'), { code: '08006' });
+                return exec.call(t.db, sql, params);
+            };
+            const s = await open();
+            t.db.exec = broken(/^UPDATE run_deletions SET state = 'done'/);
+            let answer;
+            try { answer = await remove({ scope: 'session', session_id: s.id }); } finally { t.db.exec = exec; }
+            assert.deepEqual([answer.complete, answer.revoked.sessions_stopped, answer.erased.run_sessions], [true, 1, 1]);
+            assert.equal(await t.db.maybe('SELECT id FROM run_sessions WHERE id = $1', [s.id]), null);
+            assert.ok(t.logs.some((l) => l.includes(answer.deletion_id) && l.includes('08006')), 'the unclosed record is logged');
+            // `all` whose older records could not be erased has not finished: its record says failed, never done.
+            t.db.exec = broken(/^DELETE FROM run_deletions WHERE owner = /);
+            try { await remove({ scope: 'all' }, { status: 500 }); } finally { t.db.exec = exec; }
+            assert.equal((await list())[0].scope, 'all');
+            assert.deepEqual([(await list())[0].state, (await list())[0].complete], ['failed', false]);
+        });
     } finally { await t.close(); }
     done();
 })();

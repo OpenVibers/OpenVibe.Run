@@ -22,7 +22,7 @@
  * Each request that passes the checks keeps a record in run_deletions before it starts, so a person who closed the
  * page can list it later (`list`): `running` until it ends, then `done` with its counts, or `failed`. The stored
  * record has no target ids and no held session ids, only the scope, counts and times. `all` keeps its own record
- * and erases the person's older finished ones; account deletion erases them all.
+ * and erases the person's older ones (finished, or cut short by a restart); account deletion erases them all.
  */
 const crypto = require('crypto');
 
@@ -100,7 +100,12 @@ function createDeletion({ db, sessions, now = () => Date.now(), log = console })
         await db.exec('DELETE FROM run_deletions WHERE started_at < $1', [started - KEEP_MS]);
         await db.exec('INSERT INTO run_deletions (id, owner, scope, started_at) VALUES ($1, $2, $3, $4)', [rec.deletion_id, owner, scope, started]);
         let out;
-        try { out = await erase(owner, rec); } catch (err) {
+        try {
+            out = await erase(owner, rec);
+            // `all` erases the person's other records too: the finished ones, and one still `running` that Run left when it
+            // restarted (the list shows it `interrupted`). Only a deletion that may still be running beside this one stays.
+            if (scope === 'all') await db.exec("DELETE FROM run_deletions WHERE owner = $1 AND id <> $2 AND (state <> 'running' OR started_at < $3)", [owner, rec.deletion_id, started - STALE_MS]);
+        } catch (err) {
             // Nothing was done for a refused request (another person's session): no record. Anything else may have
             // done part of the work, so the record says it failed, never that it finished.
             try {
@@ -109,10 +114,13 @@ function createDeletion({ db, sessions, now = () => Date.now(), log = console })
             } catch (e) { log.warn(`[Run] deletion ${rec.deletion_id}: its record could not be closed (${e.code || e.message})`); }
             throw err;
         }
-        if (scope === 'all') await db.exec("DELETE FROM run_deletions WHERE owner = $1 AND id <> $2 AND state <> 'running'", [owner, rec.deletion_id]);
-        // An UPDATE, never an insert: if the account was erased meanwhile, the record stays gone with it.
-        await db.exec("UPDATE run_deletions SET state = 'done', revoked = $2::jsonb, erased = $3::jsonb, retained = $4::jsonb, held = $5, complete = $6, completed_at = $7 WHERE id = $1",
-            [rec.deletion_id, JSON.stringify(out.revoked), JSON.stringify(out.erased), JSON.stringify(out.retained), out.held.length, out.complete, Date.parse(out.completed_at)]);
+        // An UPDATE, never an insert: if the account was erased meanwhile, the record stays gone with it. The work is done
+        // by now, so a record that cannot be closed is logged (it lists as `interrupted`) and the answer is still the
+        // completion record, never an error for a deletion that finished.
+        try {
+            await db.exec("UPDATE run_deletions SET state = 'done', revoked = $2::jsonb, erased = $3::jsonb, retained = $4::jsonb, held = $5, complete = $6, completed_at = $7 WHERE id = $1",
+                [rec.deletion_id, JSON.stringify(out.revoked), JSON.stringify(out.erased), JSON.stringify(out.retained), out.held.length, out.complete, Date.parse(out.completed_at)]);
+        } catch (e) { log.warn(`[Run] deletion ${rec.deletion_id}: its record could not be closed (${e.code || e.message})`); }
         return out;
     }
 
