@@ -34,7 +34,7 @@ function placementRouter({ choices }) {
     const out = (v) => ({ community: v.community, official_only: !v.community, updated_at: v.updated_at, explain: EXPLAIN });
     r.get('/me/placement', async (req, res, next) => {
         const s = person(req, res); if (!s) return;
-        try { res.json(out(await choices.get(s))); } catch (e) { next(e); }
+        try { res.json(out(await choices.get(s, { strict: true }))); } catch (e) { next(e); }
     });
     r.put('/me/placement', async (req, res, next) => {
         const s = person(req, res); if (!s) return;
