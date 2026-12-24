@@ -26,9 +26,10 @@
  * yet): free, as Pricing says today; anything else (no answer, or an answer Run could not write down): the session
  * waits placing, and the same request is asked again in its turn (billing_retry_at, as a settle's retry).
  * KEEP. A hold lives for Billing's lease. Its own lane (keepDue, apart from placement) extends every open session's hold
- * by 0 when under a minute remains. A hold Billing has closed, or one that cannot be extended with under 15 s left,
- * stops a starting or running desk (lapse) before it runs unpaid. A desk that fell back to a machine that does not
- * charge gives its hold back at once.
+ * by 0 when under half a minute remains (Billing gives it a minute). A hold Billing has closed, or one that cannot be
+ * extended with under 15 s left, stops a starting or running desk (lapse) before it runs unpaid; a desktop still
+ * waiting for a machine whose hold Billing has closed ends, nothing charged, rather than stay first in the lane's turn.
+ * A desk that fell back to a machine that does not charge gives its hold back at once.
  * SETTLE. The metered desk time (the same seconds as its usage readings) in milliseconds at the held price,
  * ceil(ms × hour / 3 600 000), never more than the hold, sent the way OpenVibe.AI sends gpu-second@1. What is kept is
  * Billing's receipt (billing.credit-hold-settle-result@1): its charge, its shortfall, its journal id. A receipt that is
@@ -45,7 +46,9 @@ const store = require('./store');
 const CAPABILITIES = ['billing.credit.hold.create', 'billing.credit.hold.extend', 'billing.credit.hold.settle', 'billing.credit.hold.release'];
 const RATE_VERSION = 'computer-second@1';
 const ITEM = 'computer.hour';
-const RENEW_MS = 60_000;
+// Billing's extendHold makes a lease the later of its own and a minute from now, so a hold renewed with under a minute
+// left would still have under a minute and be renewed again on every tick: it is renewed with under half a minute left.
+const RENEW_MS = 30_000;
 const GUARD_MS = 15_000;
 const HOUR_MS = 3_600_000n;
 const DUE_PER_TICK = 20;
@@ -254,6 +257,10 @@ function createDesktopBilling({ config, db, fetchImpl = globalThis.fetch, now = 
                 warn(`session ${id}: its hold was not extended (${k.code})`);
                 if (row.state !== 'placing' && (k.terminal || left <= GUARD_MS)) {
                     await lapse(row, 'Its Billing hold could not be kept, so the desktop stopped before running unpaid. You pay only the minutes it ran.');
+                } else if (row.state === 'placing' && k.terminal) {
+                    // Placement ends it too once a machine has room (hold()); until then its lease stays the lane's
+                    // earliest, and twenty such would keep every running desktop's hold from being extended.
+                    await lapse(row, 'Its Billing hold closed before the desktop started; nothing was charged.');
                 }
             } catch (e) { warn(`session ${id}: ${e.code || e.message}`); }
         }

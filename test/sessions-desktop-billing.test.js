@@ -27,7 +27,7 @@ function fakeBilling(clock) {
     const calls = [];
     const holds = new Map();     // hold id → { key, fingerprint, max, status, lease, settled }
     const byKey = new Map();     // idempotency key → hold id
-    const state = { broke: new Set(), closed: new Set(), down: false, leaseMs: 300_000, price: new Map(), lose: new Set(), cut: new Set(), short: false, extendDown: false, settleDown: new Set(), settleAnswer: null };
+    const state = { broke: new Set(), closed: new Set(), down: false, leaseMs: 300_000, price: new Map(), lose: new Set(), cut: new Set(), short: false, extendDown: false, settleDown: new Set(), settleAnswer: null, extendMs: null };
     const at = () => Date.now() + clock.offset;
     const lapse = (h) => { if ((h.status === 'active' || h.status === 'extended') && h.lease <= at()) h.status = 'expired'; return h; };
     const server = http.createServer((req, res) => {
@@ -78,7 +78,8 @@ function fakeBilling(clock) {
                     assert.ok(contracts.validate('billing.credit-hold-extend-request@1', body).valid);
                     if (state.extendDown) return send(503, { code: 'billing.frozen' });
                     if (h.status !== 'active' && h.status !== 'extended') return send(409, { code: 'billing.hold_terminal' });
-                    h.lease = at() + state.leaseMs; h.status = 'extended';
+                    // extendMs: as Billing's extendHold does, the lease becomes the later of its own and a minute from now.
+                    h.lease = state.extendMs == null ? at() + state.leaseMs : Math.max(h.lease, at() + state.extendMs); h.status = 'extended';
                     return send(200, { hold_id: op[1], lease_expires_at: new Date(h.lease).toISOString(), status: 'extended' });
                 }
                 if (op[2] === 'release') {
@@ -320,13 +321,70 @@ function fakeDesks(order) {
         assert.strictEqual((await sessions.get(s.id)).billing_state, 'settled');
     });
 
+    await check('hold-lifecycle: a running desktop\'s hold is extended once in a while, not on every tick', async () => {
+        const kim = ids.newId('user');
+        billing.state.extendMs = 60_000;   // Billing's extendHold: GREATEST(lease, now + 1 minute)
+        try {
+            const s = await open(kim, { ttl_s: 1800 });
+            assert.strictEqual(s.state, 'running');
+            const extends_ = () => billing.calls.filter((c) => c.path === `/internal/credits/holds/${s.billing_hold_id}/extend`).length;
+            t.clock.offset += 275_000;   // 25 s of its five-minute lease left
+            await sessions.tick();
+            assert.strictEqual(extends_(), 1, 'extended as its lease runs low');
+            for (let i = 0; i < 5; i++) { t.clock.offset += 2_000; await sessions.tick(); }
+            assert.strictEqual(extends_(), 1, 'a minute from Billing is not asked for again two seconds later');
+            t.clock.offset += 18_000;   // 32 s of that minute left
+            await sessions.tick();
+            assert.strictEqual(extends_(), 1);
+            t.clock.offset += 4_000;    // 28 s left
+            await sessions.tick();
+            assert.strictEqual(extends_(), 2, 'and again before it runs low');
+            assert.strictEqual((await sessions.get(s.id)).state, 'running');
+            await sessions.finish(await sessions.get(s.id), 'ended', 'done');
+            assert.strictEqual((await sessions.get(s.id)).billing_state, 'settled');
+        } finally { billing.state.extendMs = null; }
+    });
+
+    await check('hold-lifecycle: waiting desktops whose holds Billing closed do not keep a running desktop\'s hold from being extended', async () => {
+        const waiting = Array.from({ length: 20 }, () => ids.newId('user'));
+        const runner = ids.newId('user');
+        const hosts = desks.hosts;
+        billing.state.leaseMs = 100_000;
+        desks.refuse.add(OPENVIBE);
+        try {
+            const w = [];
+            for (const who of waiting) w.push(await open(who, { ttl_s: 1800 }));
+            assert.deepStrictEqual([...new Set(w.map((r) => `${r.state} ${r.billing_state}`))], ['placing held'], 'held, but no machine took them yet');
+            desks.refuse.delete(OPENVIBE);
+            billing.state.leaseMs = 300_000;
+            desks.hosts = async (subject, kind) => (subject === runner ? hosts(subject, kind) : []);   // no room for the twenty
+            const r = await open(runner, { ttl_s: 1800 });
+            assert.strictEqual(r.state, 'running');
+            for (const row of w) holdOf(row).status = 'expired';   // Billing closed them meanwhile
+            const lease = holdOf(r).lease;
+            t.clock.offset += 280_000;   // the running desktop's lease is due for its extension
+            await sessions.tick();
+            await sessions.tick();
+            await sessions.tick();
+            assert.ok(holdOf(r).lease > lease, 'the running desktop\'s hold was extended');
+            assert.strictEqual(holdOf(r).status, 'extended');
+            for (const row of w) {
+                const after = await sessions.get(row.id);
+                assert.deepStrictEqual([after.state, after.end_reason, after.billing_state, after.billing_charged_nano == null ? null : Number(after.billing_charged_nano)], ['ended', 'failed', 'released', 0], 'a waiting desktop whose hold is gone ends, nothing charged');
+                assert.match(after.end_detail, /hold closed before the desktop started/);
+            }
+            await sessions.finish(await sessions.get(r.id), 'ended', 'done');
+            assert.strictEqual((await sessions.get(r.id)).billing_state, 'settled');
+        } finally { desks.hosts = hosts; desks.refuse.delete(OPENVIBE); billing.state.leaseMs = 300_000; }
+    });
+
     await check('hold-lifecycle: a hold Billing closed stops the running desk before it runs unpaid', async () => {
         const io = ids.newId('user');
         const s = await open(io, { ttl_s: 1800 });
         assert.strictEqual(s.state, 'running');
         holdOf(s).status = 'expired';
         holdOf(s).lease = 0;
-        t.clock.offset += 241_000;   // the hold's lease is due for its extension
+        t.clock.offset += 271_000;   // the hold's lease is due for its extension (under half a minute left)
         await sessions.tick();
         const after = await sessions.get(s.id);
         assert.deepStrictEqual([after.state, after.end_reason], ['ended', 'failed']);
