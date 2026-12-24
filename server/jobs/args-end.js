@@ -29,11 +29,12 @@ const digest = (v) => ({ sha256: createHash('sha256').update(v, 'utf8').digest('
 /**
  * What two requests' args are compared on: a long text by its hash and size, whether the row still holds it or only
  * `ended` (the row's args_ended) does; anything else as itself. Each value is typed, so an argument a caller sent as an
- * object shaped like a digest is never taken for the text it describes.
+ * object shaped like a digest is never taken for the text it describes. `out` has no prototype, so an argument named
+ * __proto__ is a key like any other rather than vanishing from the comparison.
  */
 function identity(args, ended = null) {
     if (!isObject(args)) return args ?? {};
-    const out = {};
+    const out = Object.create(null);
     for (const [k, v] of Object.entries(args)) out[k] = typeof v === 'string' && Buffer.byteLength(v, 'utf8') > LONG_BYTES ? { text: digest(v) } : { json: v };
     if (isObject(ended)) for (const [k, d] of Object.entries(ended)) out[k] = { text: { sha256: d.sha256, bytes: Number(d.bytes) } };
     return out;
