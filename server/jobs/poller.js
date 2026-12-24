@@ -42,6 +42,7 @@ const contracts = require('openvibe-contracts');
 const { workerCapability, EXTERNAL_PROVIDERS, personOf } = require('../dispatch/placement');
 const { PROVIDER: BROWSER_PROVIDER, METER_SLACK_MS } = require('../dispatch/browser-provider');
 const usage = require('./usage');
+const inputRefs = require('./input-refs');
 
 /** Where a state sits in the job's life, so a Bot answer can never move a job backwards. */
 const RANK = { queued: 0, placed: 1, running: 2, succeeded: 3, failed: 3, cancelled: 3, expired: 3 };
@@ -59,7 +60,7 @@ const RUN_STATE_OF = { queued: 'placed', running: 'running', succeeded: 'succeed
  * is ever routed to it); `usageRelay` is kicked after readings commit. Every dependency is injected; nothing here
  * starts at module load.
  */
-function createPoller({ config, db, store, events, stream, bot, provider = null, usageRelay = null, placement, outcomes = null, now = () => Date.now(), log = console } = {}) {
+function createPoller({ config, db, store, events, stream, bot, provider = null, usageRelay = null, placement, outcomes = null, inputs = null, now = () => Date.now(), log = console } = {}) {
     const cancelSent = new Set();   // job ids whose job_cancel reached Bot in this process
     const unknown = new Map();      // job id → consecutive polls Bot answered 404 for
     const cursors = new Map();      // job id → how much of Bot's stdout ring Run has streamed
@@ -284,6 +285,15 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         const worker = toProvider ? (provider || disabled) : bot;
         const name = toProvider ? 'the browser provider' : 'Bot';
         if (!worker.enabled) return note(row.id, 'queued', { reason: 'dispatch.disabled' });
+        // The job's big inputs, checked right before the send whichever worker takes it (server/jobs/input-refs.js):
+        // bytes gone since the submit end the job failed, never run on nothing; a store that cannot answer is a retry.
+        let gone = null;
+        try { gone = await inputRefs.firstGone(inputs, row.input_refs); } catch (e) {
+            stat.last_error = e.message;
+            warnSlowly(row, at, `[Run] job ${row.id}: the input store did not answer (${e.code || e.message}); the next poll tries again`);
+            return note(row.id, 'queued', { reason: 'input.check_unavailable' });
+        }
+        if (gone) return fail(row, at, 'run.job.input_gone', inputRefs.goneDetail(gone));
         // Run's own clock at the send: where a provider job's observed duration starts.
         const sentAt = toProvider ? now() : at;
         let sent;

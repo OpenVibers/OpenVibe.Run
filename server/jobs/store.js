@@ -78,7 +78,7 @@ function recordOf(row) {
  * inputs [], egress none, requirements the contract's default, ttl_ms limits.wall_ms + 600000), the id
  * minted by Run (job_<ULID>; Run owns run.job.* and passes it to Bot unchanged).
  */
-function normalize(body, { projectId, requester, via = null, idempotencyKey, now }) {
+function normalize(body, { projectId, requester, via = null, idempotencyKey, now, inputRefs: refs = null }) {
     const job = {
         id: newJobId(now),
         class: body.class,
@@ -109,17 +109,21 @@ function normalize(body, { projectId, requester, via = null, idempotencyKey, now
         updated_at: now,
         wall_ms: 0,
         usage_read: 0,
+        // The refs of the job's big inputs and whose they are (server/jobs/input-refs.js): what the end removes. Only
+        // the caller that checked them under their lock passes them (POST /api/v1/jobs); a job Run makes itself has none.
+        input_refs: refs || null,
     };
 }
 
 /** Insert a new job. The same (project_id, idempotency_key) already there returns that row, created:false. */
 async function put(db, row) {
     const inserted = await db.maybe(
-        `INSERT INTO run_jobs (id, project_id, requester, via, idempotency_key, class, job, ttl_ms, state, created_at, updated_at, wall_ms, usage_read)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        `INSERT INTO run_jobs (id, project_id, requester, via, idempotency_key, class, job, ttl_ms, state, created_at, updated_at, wall_ms, usage_read, input_refs)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          ON CONFLICT (project_id, idempotency_key) DO NOTHING
          RETURNING *`,
-        [row.id, row.project_id, row.requester, row.via, row.idempotency_key, row.class, JSON.stringify(row.job), row.ttl_ms, row.state, row.created_at, row.updated_at, row.wall_ms, row.usage_read]);
+        [row.id, row.project_id, row.requester, row.via, row.idempotency_key, row.class, JSON.stringify(row.job), row.ttl_ms, row.state, row.created_at, row.updated_at, row.wall_ms, row.usage_read,
+            row.input_refs ? JSON.stringify(row.input_refs) : null]);
     if (inserted) return { row: inserted, created: true };
     const existing = await db.maybe('SELECT * FROM run_jobs WHERE project_id = $1 AND idempotency_key = $2', [row.project_id, row.idempotency_key]);
     if (!existing) throw new Error('run_jobs: the insert conflicted but no row is visible');   // only a crashed transaction does this
@@ -140,9 +144,13 @@ async function put(db, row) {
  * A delegated submit (via set: a first-party service acting for a person in the project) is answered the
  * first job only when that job is the same person's through the same service: a key another requester spent
  * is 409 without naming the job, so a delegated caller never learns of work it did not start.
+ *
+ * `inputRefs` is server/jobs/input-refs.js recordOf() of the args, passed only by a caller that holds lock() on them
+ * and asked the input store in this transaction (POST /api/v1/jobs). Without it the row records none, so the sweep
+ * never removes bytes for it and the send never checks them: a check's matrix or a race's side is plain JSON.
  */
-async function mint(db, body, { projectId, requester, via = null, idempotencyKey, now }) {
-    const row = normalize(body, { projectId, requester, via, idempotencyKey, now });
+async function mint(db, body, { projectId, requester, via = null, idempotencyKey, now, inputRefs: refs = null }) {
+    const row = normalize(body, { projectId, requester, via, idempotencyKey, now, inputRefs: refs });
     const out = await put(db, row);
     if (out.created) return out;
     if ((via || out.row.via) && (out.row.requester !== requester || (out.row.via || null) !== via)) {
@@ -153,6 +161,9 @@ async function mint(db, body, { projectId, requester, via = null, idempotencyKey
     }
     return out;
 }
+
+/** The job a project already holds under an idempotency key, or null. */
+const byKey = (db, projectId, key) => db.maybe('SELECT * FROM run_jobs WHERE project_id = $1 AND idempotency_key = $2', [projectId, key]);
 
 /** Project-scoped get: null when the job does not exist or belongs to another project (→ 404, never 403). */
 const get = (db, id, projectId = null) => db.maybe(`SELECT * FROM run_jobs WHERE id = $1${projectId ? ' AND project_id = $2' : ''}`, projectId ? [id, projectId] : [id]);
@@ -368,7 +379,7 @@ function readResult(row) {
 
 module.exports = {
     // The store surface the API and the dispatcher bridge (plan T14 step 6) use.
-    put, mint, get, getMany, getOwn, list, adminList, cancel, requeue, mirror, settle, toJob, readResult, frameOf,
+    put, mint, byKey, get, getMany, getOwn, list, adminList, cancel, requeue, mirror, settle, toJob, readResult, frameOf,
     // The poller's reads (waiting → placed → active → ended).
     waiting, active, dueTtl,
 };
