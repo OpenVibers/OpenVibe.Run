@@ -6,6 +6,19 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Added
 
+- Input refs (plan-captions-1223, step 2): a job argument sent to `POST /api/v1/jobs` whose `ref` is one the input store mints
+  (`ji_` and 32 lowercase hex) and that has a `sha256` and a `bytes`, which must be openvibe-sdk/job-inputs `put()`'s descriptor (`{ ref, sha256, bytes, type }`,
+  with or without its `expires_at`, no other key, each value of its own type, or 422), names bytes in the short-lived
+  input store instead of carrying them; any other object, such as a checks matrix with `ref`, `sha256` and `bytes`
+  axes of any values (a branch `ji_release` included), is plain JSON as before, and the jobs Run makes itself (a
+  check's, a race's sides) record no ref at all, so a caption job's row stays under 4 KB where `audio_b64` made it
+  ~430 KB (the old field still works for one release). With an input store plugged in (`createApp({ inputs })`), a ref
+  whose bytes are gone is refused 422 `run.input_gone` before a row exists (the same idempotency key may be sent again
+  with fresh bytes), is checked again right before the send (gone: the job fails `run.job.input_gone`, never runs on
+  nothing; a store that cannot answer is 503 / a retry), and the bytes of every ended job are removed by a sweep every
+  30 s (migrations 0035, 0036). The submit's check and insert and the sweep's last look for a live job naming the
+  bytes and their removal hold one lock per ref, so a job is never accepted on bytes another job's end is removing.
+  Without one, refs pass through unchecked.
 - A creation workflow next to the race (plan new 337): `blog-post`, an `agents.play@1` whose writer role runs the
   `agents.blueprint@1` `bp_run-blog-post@1` (its form: blog, topic, length; a medium-size model; the Blog MCP tools
   `blog_feed` and `blog_draft`, each asking first), a reviewer on another model family that checks the notes against a
@@ -84,6 +97,12 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Changed
 
+- `GET /api/v1/me/placement` no longer answers a failed database read as "official only, never chosen": it is an
+  error, the failure is not cached for 30 s, and the person's real choice is back on the next read. `PUT` answers
+  the choice it wrote. Placement still treats a failed read as official machines only. A read that was out while the
+  choice was saved is no longer cached over it (turning community machines off held for up to 30 s otherwise), and a
+  job pinned to a community machine whose owner's choice cannot be read is a 503 retry, not 422
+  `run.job.community_off`.
 - Cancelling a `placed` job no longer settles it at once: a job Run has handed to Bot is marked `cancel_requested`,
   Bot is asked for `job_cancel` and the job ends when Bot reports it — Run never says `cancelled` for work a node may
   still be doing. A `queued` job (sent nowhere) is still cancelled at once.
