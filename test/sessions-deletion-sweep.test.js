@@ -113,6 +113,54 @@ function fakeDesks() {
             await until(async () => Number((await t.db.one('SELECT count(*)::int AS n FROM run_sessions WHERE owner = $1', ['user:' + subject])).n) === 0);
             assert.ok(!desks.desktops.has(s.desk));
         });
+
+        await check('the erase after the cleanup fails once: the cleanup stays due, and the next sweep erases the session', async () => {
+            const s = await open();
+            desks.failEnd = 1;
+            const rec = await remove({ scope: 'session', session_id: s.id });
+            assert.deepEqual([rec.complete, rec.held], [false, [{ session_id: s.id, reason: 'desk_cleanup' }]]);
+            // The database fails the sweep's erase of the row once (a dropped connection, a lock timeout), in the real
+            // transaction: what it did before the failure is rolled back. `settled` answers once that transaction ended.
+            const realTx = t.db.tx;
+            let failErase = 1; let settled;
+            t.db.tx = (fn) => {
+                let erasing = false;
+                const ran = realTx.call(t.db, (tx) => fn(new Proxy(tx, {
+                    get(o, k) {
+                        if (k !== 'exec') { const v = o[k]; return typeof v === 'function' ? v.bind(o) : v; }
+                        return async (sql, params) => {
+                            if (sql.startsWith('DELETE FROM run_sessions WHERE id = $1')) {
+                                erasing = true;
+                                if (failErase > 0) { failErase--; throw Object.assign(new Error('connection terminated'), { code: '57P01' }); }
+                            }
+                            return o.exec(sql, params);
+                        };
+                    },
+                })));
+                ran.then(() => erasing && settled && settled(), () => erasing && settled && settled());
+                return ran;
+            };
+            try {
+                let erased = new Promise((r) => { settled = r; });
+                t.clock.offset += 61_000;
+                await sessions.tick();
+                await erased;
+                assert.ok(!desks.desktops.has(s.desk), 'the desk was ended');
+                assert.equal(await count('run_sessions', s.id), 1, 'the failed erase kept the row');
+                const row = await t.db.one('SELECT desk_cleanup_after, erase_after_cleanup FROM run_sessions WHERE id = $1', [s.id]);
+                assert.ok(row.desk_cleanup_after != null, 'the cleanup is still due, so a sweep comes back to it');
+                assert.ok(row.erase_after_cleanup != null, 'the deletion is still marked');
+                erased = new Promise((r) => { settled = r; });
+                const before = desks.ends;
+                t.clock.offset += 61_000;
+                await sessions.tick();
+                assert.ok(desks.ends > before, 'the next sweep takes the held session again');
+                await erased;
+                assert.equal(await count('run_sessions', s.id), 0, 'the next sweep erased it');
+                for (const table of ['run_session_actions', 'run_session_fill_requests', 'run_session_control_guests']) assert.equal(await count(table, s.id), 0, table);
+                await request('GET', '/sessions/' + s.id, { status: 404 });
+            } finally { t.db.tx = realTx; }
+        });
     } finally { await t.close(); }
     done();
 })();
