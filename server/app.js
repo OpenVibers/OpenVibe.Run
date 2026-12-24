@@ -77,7 +77,10 @@ function createApp(opts = {}) {
     // Whose machines run a person's work (12-13): official only until they choose community machines too. One instance
     // for the API, the sessions and the job placement, so a change is seen at once everywhere.
     const placementChoices = require('./placement-choices').createPlacementChoices({ db, now });
-    const dispatch = opts.dispatch || createDispatcher({ config, db, store: require('./jobs/store'), events, stream, log, now, fetchImpl, choices: placementChoices });
+    // The input store of jobs' big inputs (server/jobs/input-refs.js; openvibe-sdk/job-inputs once it is pinned).
+    // Absent: refs pass through unchecked and the store's own lifetime removes the bytes.
+    const inputs = opts.inputs || null;
+    const dispatch = opts.dispatch || createDispatcher({ config, db, store: require('./jobs/store'), events, stream, log, now, fetchImpl, choices: placementChoices, inputs });
     const membership = opts.membership || createProjectMembership(config, { fetchImpl, now });
     const fillNotifier = opts.fillNotifier || createFillNotifier(config, { fetchImpl, now });
     const apiAuth = createApiAuth({ config, keys, userAuth, membership, log });
@@ -187,7 +190,7 @@ function createApp(opts = {}) {
         require('./api/placement').placementRouter({ choices: placementChoices }),
         sessionsRouter({ sessions }),
         require('./api/races').racesRouter({ races, apiAuth }),
-        v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, now, log, drain }));
+        v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inputs, now, log, drain }));
 
     // ── The public site (openvibe.run): the front page, the legal pages and the Frame's shared assets. ──
     const home = require('./web/home');
@@ -302,7 +305,7 @@ function createApp(opts = {}) {
         return res.status(500).type('text/plain').send('Something went wrong\n');
     });
 
-    Object.assign(app.locals, { config, db, drain, indexnow, valkey, keys, outbox, events, stream, tickets, dispatch, apiAuth, metrics, desks, sessions, broker, races, bench, checks });
+    Object.assign(app.locals, { config, db, drain, indexnow, valkey, keys, outbox, events, stream, tickets, dispatch, inputs, apiAuth, metrics, desks, sessions, broker, races, bench, checks });
     return app;
 }
 

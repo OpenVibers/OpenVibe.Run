@@ -16,6 +16,7 @@
  * hashes in args_ended once the texts are gone (server/account-data.js).
  */
 const { createHash } = require('crypto');
+const { looksLikeRef } = require('./input-refs');
 
 const LONG_BYTES = 4096;
 const KEEP_MS = 6 * 3600_000;
@@ -28,13 +29,19 @@ const digest = (v) => ({ sha256: createHash('sha256').update(v, 'utf8').digest('
 
 /**
  * What two requests' args are compared on: a long text by its hash and size, whether the row still holds it or only
- * `ended` (the row's args_ended) does; anything else as itself. Each value is typed, so an argument a caller sent as an
- * object shaped like a digest is never taken for the text it describes.
+ * `ended` (the row's args_ended) does; an input ref (server/jobs/input-refs.js) by its bytes' hash, size and type,
+ * never the ref, so the same sound put again under a new ref (a retry, an equal piece) is the same request, as it was
+ * when the sound travelled in the job; anything else as itself. Each value is typed, so an argument a caller sent as an
+ * object shaped like a digest is never taken for the text it describes. `out` has no prototype, so an argument named
+ * __proto__ is a key like any other rather than vanishing from the comparison.
  */
 function identity(args, ended = null) {
     if (!isObject(args)) return args ?? {};
-    const out = {};
-    for (const [k, v] of Object.entries(args)) out[k] = typeof v === 'string' && Buffer.byteLength(v, 'utf8') > LONG_BYTES ? { text: digest(v) } : { json: v };
+    const out = Object.create(null);
+    for (const [k, v] of Object.entries(args)) {
+        out[k] = looksLikeRef(v) ? { input: { sha256: v.sha256, bytes: v.bytes, type: v.type } }
+            : typeof v === 'string' && Buffer.byteLength(v, 'utf8') > LONG_BYTES ? { text: digest(v) } : { json: v };
+    }
     if (isObject(ended)) for (const [k, d] of Object.entries(ended)) out[k] = { text: { sha256: d.sha256, bytes: Number(d.bytes) } };
     return out;
 }

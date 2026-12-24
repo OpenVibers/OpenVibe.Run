@@ -295,7 +295,11 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             return persistLease(t, fresh, next, 'requested');
         });
     }
-    async function grantControl(row, target, reason = 'granted') {
+    // The owner hands the desk on: they hold a lease a control step gave them (taken back, asked for or granted, so
+    // seq > 1), not the first minute Run lends every new session at seq 1 (Actor hands that one to its agent at once),
+    // and it has not run out (expireLocked has made it nobody's by then). The history names it owner_release.
+    const ownerReleases = (fresh, current) => current.seq > 1 && sameHolder(current.holder, ownerHolder(fresh));
+    async function grantControl(row, target, reason = null) {
         if (!target || !['person', 'ai', 'nobody'].includes(target.kind)) throw new SessionError(422, 'run.session.control_target', 'target kind is person, ai or nobody');
         const subject = target.kind === 'nobody' ? null : String(target.subject || '').trim().slice(0, 200);
         if (target.kind !== 'nobody' && !subject) throw new SessionError(422, 'run.session.control_target', 'a person or AI controller needs a subject');
@@ -304,7 +308,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         return changeControl(row, async (t, fresh, current) => {
             if (sameHolder(holder, current.holder)) return current;
             const next = { ...current, holder, since_ms: now(), expires_ms: holder.kind === 'nobody' ? null : now() + HOLDER_MS, seq: current.seq + 1 };
-            const saved = await persistLease(t, fresh, next, reason);
+            const saved = await persistLease(t, fresh, next, reason || (ownerReleases(fresh, current) ? 'owner_release' : 'granted'));
             if (holder.kind === 'person' && holder.subject !== bare(fresh.owner)) {
                 await t.maybe('INSERT INTO run_session_control_guests (session_id, subject, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING session_id', [row.id, holder.subject, now()]);
             }
