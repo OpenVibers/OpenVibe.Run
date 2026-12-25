@@ -149,6 +149,7 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
 | `GET /api/v1/sessions/:id`              | `run.session.read`    | → `run.session@1` |
 | `POST /api/v1/sessions/:id/commands`    | `run.session.control` | `run.session-control-request@1` (screen, input, browser) → `run.session-control-result@1` |
 | `POST /api/v1/sessions/:id/end`         | `run.session.control` | → `run.session@1`, ended |
+| `POST /api/v1/deletions`                | `run.session.control` | `{ scope, … }` → a completion record; off unless `RUN_SCOPED_DELETION=1` |
 
 - **Placement.** The request's own `machine`, or nowhere. Otherwise the hosts Bot lists for the person: online with
   room, in the trust classes the requirements allow (first-party, then community, by default; user-owned only when
@@ -184,6 +185,12 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   keeps it `placing`; paying not open to the person yet runs it free. Your own machine and community hosts are not
   charged here. [server/sessions/billing.js](server/sessions/billing.js).
 - **Events.** `run.session.started` and `run.session.ended`, in the transaction that records each.
+- **Scoped deletion** (`server/sessions/deletion.js`, off unless `RUN_SCOPED_DELETION=1`). The person picks one
+  scope: `view` (one person's share of one session), `session`, `task`, `workspace` (one agent's saved sign-ins),
+  `agent` (its saved sign-ins and every session it ran) or `all` (only from their own sign-in). Run removes shares
+  and stops desks before it erases, and answers what it revoked, erased and still `held` (a desk Bot is still
+  cleaning up, a desktop whose money Billing has not settled yet, or for `all` a session opened while it ran; send
+  the same request again later).
 
 ## Jobs
 
@@ -320,6 +327,14 @@ until Run has a product surface; the vhost below is installed then.
   `EnvironmentFile=/etc/openvibe/run.env`, `PORT=4920`.
 - `/api/health` and `/api/ready` are for the loopback caller; `/metrics` refuses anything that arrived through a
   proxy.
+- **Drain before an update** (off unless `RUN_DRAIN_FILE` is set, e.g. `/var/lib/openvibe/run/drain`): while that
+  file exists, `POST /api/v1/sessions`, `/jobs` and `/races` answer 503 `run.draining` with `Retry-After: 60` and the
+  checks tick queues no Run job (its check jobs wait and are queued after the drain). A repeat of a job or session
+  already admitted, with the same idempotency key and body, still answers it (200), so a client that lost the first
+  answer finds its work. Open sessions and placed jobs carry on (commands, saving sign-ins, end, cancel), so a
+  person's desk and saved state are untouched. `/api/health` says `draining: true` at once and `drained: true` only
+  when no admission is still settling (`admissions_pending`). `touch` the file, wait for `drained: true` and for the
+  open work to finish, update, then `rm` it; no restart is needed for either.
 
 ## Deploy files
 
@@ -340,7 +355,7 @@ run that kind now (our own and shared nodes first, then the pools' providers' li
 Vast, RunPod, GPU.ai), cheapest first, with the pick and why any route cannot run.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.499.0
+- openvibe-contracts: v0.501.0
 - openvibe-sdk: v0.247.0
-- openvibe-shared: v4.523.0
+- openvibe-shared: v4.524.0
 <!-- versions:end -->

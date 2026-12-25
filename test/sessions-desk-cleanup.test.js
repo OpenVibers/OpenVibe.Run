@@ -143,6 +143,42 @@ const turns = async (n) => { for (let i = 0; i < n; i++) await new Promise(r => 
         } finally { viaBot = false; hostOffline = false; }
     });
 
+    // Main's rule (#530): another session's lease on the desk means Bot no longer holds this session's desk.
+    await check('a desk that holds another session\'s lease at Stop counts as closed: nothing is kept, no closing note', async () => {
+        const { id, end } = await running();
+        const desk = (await sessions.get(id)).desk;
+        leases.get(desk).session = 'ses_another';
+        viaBot = true;
+        try {
+            const stopped = await end();
+            assert.equal(stopped.status, 200, stopped.text);
+            assert.equal(stopped.json.state, 'ended');
+            assert.doesNotMatch(String(stopped.json.end.detail), /closed/);
+            assert.equal((await sessions.get(id)).desk_cleanup_after, null, 'no cleanup kept for a desk that is not this session\'s');
+            assert.ok(leases.has(desk), 'the other session\'s lease is left alone');
+        } finally { viaBot = false; leases.delete(desk); }
+    });
+
+    await check('the cleanup lane takes another session\'s lease for closed after one try, never gives up on it', async () => {
+        const { id, status, end } = await running();
+        const desk = (await sessions.get(id)).desk;
+        botDown = true;
+        assert.equal((await end()).status, 200);
+        botDown = false;
+        leases.get(desk).session = 'ses_another';
+        viaBot = true;
+        try {
+            const first = endCalls.filter(d => d === desk).length;
+            for (let i = 0; i < 3; i++) await pass(id);
+            assert.equal(endCalls.filter(d => d === desk).length - first, 1, 'one try, then done');
+            const row = await sessions.get(id);
+            assert.equal(row.desk_cleanup_after, null);
+            assert.equal(row.desk_cleanup_failed_at, null, 'not given up');
+            assert.doesNotMatch(String((await status()).end.detail), /closed/);
+            assert.ok(leases.has(desk), 'the other session\'s lease is left alone');
+        } finally { viaBot = false; leases.delete(desk); }
+    });
+
     await t.close();
     done();
 })().catch(e => { console.error(e); process.exit(1); });

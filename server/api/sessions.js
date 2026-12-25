@@ -18,6 +18,9 @@
  *                                                                 the person's own sign-in only (a svc: caller is 403)
  *   POST /api/v1/sessions/:id/control/request run.session.control → { lease }; takes an unheld desk, except that with
  *                                                                 RUN_SESSION_GRANT_OWNER_ONLY=1 an AI's request is only recorded
+ *   POST /api/v1/deletions                   run.session.control  { scope, … } → the completion record (server/sessions/
+ *                                                                 deletion.js); only with RUN_SCOPED_DELETION=1, and
+ *                                                                 `all` only from the person's own sign-in
  *
  * The still is the one exception to this API's "401 for a signed-out caller": anyone who is not the session's person,
  * or a first-party service holding run.session.read and naming them, gets the same 404 as a session that does not
@@ -34,7 +37,7 @@ const USER_SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SESSION_RE = /^ses_[0-9A-HJKMNP-TV-Z]{26}$/;
 const TASK_RE = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 
-function sessionsRouter({ sessions, verifyFillToken = async () => null, grantOwnerOnly = false }) {
+function sessionsRouter({ sessions, deletion = null, verifyFillToken = async () => null, grantOwnerOnly = false }) {
     const r = express.Router();
     const problem = (res, req, status, code, detail) => http.sendProblem(res, status, code, { detail, ctx: req.ov });
 
@@ -80,7 +83,10 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null, grantOwn
         return row;
     }
     const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch((err) => {
-        if (err && err.status && err.code) return problem(res, req, err.status, err.code, err.detail || err.message);
+        if (err && err.status && err.code) {
+            if (err.retryAfterS) res.setHeader('Retry-After', String(err.retryAfterS));   // run.draining (server/drain.js)
+            return problem(res, req, err.status, err.code, err.detail || err.message);
+        }
         return next(err);
     });
 
@@ -217,6 +223,12 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null, grantOwn
         if (up === null) return problem(res, req, 422, 'run.session.invalid', 'up is true (raise the curtain) or false (lift it)');
         const saved = await sessions.setCurtain(row, up);
         res.json(sessions.present(saved));
+    }));
+    if (deletion) r.post('/deletions', wrap(async (req, res) => {
+        const w = who(req, res, 'run.session.control');
+        if (!w) return;
+        if (req.body && req.body.scope === 'all' && w.via) return problem(res, req, 403, 'run.deletion.person_only', 'Only you can delete everything, from your own sign-in.');
+        res.json(await deletion.run(w.owner, req.body));
     }));
     return r;
 }
