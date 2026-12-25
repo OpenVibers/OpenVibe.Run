@@ -205,6 +205,11 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   for: `requirements` (required by `run.job-read-result@1` and by placement), `placed_at` (`timings.placed_at`) and
   `cancel_requested` (a cancel of a placed or running job). `store.frameOf(record)` builds the frame body from the
   `platform.job@1` keys alone, and the dispatcher bridge validates it before anything is sent.
+- **Long arguments end.** Six hours after a job ended (and after its own ttl), each text argument over 4096 bytes
+  leaves its row and `args_ended` keeps its SHA-256 and size, so a repeat is still the same request
+  (`server/jobs/args-end.js`, every 10 minutes). That sweep skips jobs created before 2026-12-22 13:00 UTC; the
+  one-off `node scripts/backfill-args-end.js` (a dry run that counts them) and `--apply` (removes them with the same
+  statement, 50 rows at a time, safe to stop and run again) are for the operator to run by hand.
 - **A deleted account's jobs.** The job stays as the project's record, with the requester `user:deleted`, but its
   `args` (what the person sent) do not: an ended job loses all of them, short ones too, in the erasure itself; one still
   queued or running keeps them, since a node may need them, and loses them on the first sweep after it ends (every
@@ -324,7 +329,7 @@ run that kind now (our own and shared nodes first, then the pools' providers' li
 Vast, RunPod, GPU.ai), cheapest first, with the pick and why any route cannot run.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.497.0
-- openvibe-sdk: v0.246.0
-- openvibe-shared: v4.519.0
+- openvibe-contracts: v0.499.0
+- openvibe-sdk: v0.247.0
+- openvibe-shared: v4.523.0
 <!-- versions:end -->
