@@ -23,6 +23,7 @@ const { SLOTS, PLAY_ID, MACHINE_CLASS, racePlay } = require('../plays/race');
 const raceStore = require('./store');
 const matchmaker = require('./matchmaker');
 const { isEntrantId } = require('./entrants');
+const { createDrain } = require('../drain');
 
 const END_STATES = new Set(['succeeded', 'failed', 'cancelled', 'expired']);
 const KINDS = ['chat', 'code', 'design'];
@@ -202,7 +203,7 @@ function view(row, childRows, { config, stream }) {
  * createRaces({ config, db, jobs, events, stream, bench, now, log, random }) → { plays, start, get, judge }.
  * Every dependency is injected; the API is its only caller.
  */
-function createRaces({ config, db, jobs, events, stream, bench, now = () => Date.now(), log = console, random = Math.random } = {}) {
+function createRaces({ config, db, jobs, events, stream, bench, now = () => Date.now(), log = console, random = Math.random, drain = createDrain() } = {}) {
     const hashKey = (config.races && config.races.hashKey) || 'run-race-unsafe-default';
 
     /** GET /api/v1/plays: the race play (with the most sides it supports) as agents.play@1. */
@@ -254,7 +255,8 @@ function createRaces({ config, db, jobs, events, stream, bench, now = () => Date
         }
         checkLimits({ ...childBodies[0], args: childBodies[0].args, inputs: [] }, config.limits);
 
-        const out = await db.tx(async (t) => {
+        // A race is always new work (its id is new, so are its children's keys): refused while Run drains for an update.
+        const out = await drain.admit(() => db.tx(async (t) => {
             const children = [];
             for (let i = 0; i < sides.length; i++) {
                 const made = await jobs.mint(t, childBodies[i], {
@@ -273,8 +275,9 @@ function createRaces({ config, db, jobs, events, stream, bench, now = () => Date
                 id: raceId, project_id: projectId, requester, via, kind: req.kind, prompt: req.prompt, prompt_hash: promptHash,
                 sides, budget, play, match_id: matchId, blind: true, judgement: null, judged_at: null, created_at: at, updated_at: at,
             });
+            drain.refuseNew();
             return { row, children };
-        });
+        }));
         log.log(`[Run] race ${out.row.id}: ${sides.length} blind sides, each ${budget.per_side.wall_ms} ms`);
         return view(out.row, out.children, { config, stream });
     }

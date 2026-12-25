@@ -4,14 +4,23 @@
  * Run sessions' API (contracts 0.223.0, the Desks plan's D6), under /api/v1 behind api/auth.js:
  *
  *   POST /api/v1/sessions                    run.session.create   run.session-create-request@1 → 201 run.session@1 (200 for
- *                                                                 an idempotent repeat)
- *   GET  /api/v1/sessions                    run.session.read     ?state=running|ended|all&limit=&cursor= → run.session-list-result@1
+ *                                                                 an idempotent repeat); ?approved_hour_nano= the most an
+ *                                                                 hour a desktop on OpenVibe's machines may cost (the
+ *                                                                 person's own token only, server/sessions/billing.js)
+ *   GET  /api/v1/sessions                    run.session.read     ?state=running|ended|all&task_id=&limit=&cursor= → run.session-list-result@1
  *   GET  /api/v1/sessions/:id                run.session.read     → run.session@1
  *   POST /api/v1/sessions/:id/commands       run.session.control  run.session-control-request@1 → run.session-control-result@1
  *   POST /api/v1/sessions/:id/end            run.session.control  → run.session@1, ended
  *   GET  /api/v1/sessions/:id/still          run.session.read     the newest frame (JPEG, at most 640 px, at most 1/s);
  *                                                                 the curtain picture while "Curtain now" is up
  *   POST /api/v1/sessions/:id/curtain        run.session.control  { up } → run.session@1
+ *   POST /api/v1/sessions/:id/control/grant  run.session.control  { holder } → { lease }; with RUN_SESSION_GRANT_OWNER_ONLY=1
+ *                                                                 the person's own sign-in only (a svc: caller is 403)
+ *   POST /api/v1/sessions/:id/control/request run.session.control → { lease }; takes an unheld desk, except that with
+ *                                                                 RUN_SESSION_GRANT_OWNER_ONLY=1 an AI's request is only recorded
+ *   POST /api/v1/deletions                   run.session.control  { scope, … } → the completion record (server/sessions/
+ *                                                                 deletion.js); only with RUN_SCOPED_DELETION=1, and
+ *                                                                 `all` only from the person's own sign-in
  *
  * The still is the one exception to this API's "401 for a signed-out caller": anyone who is not the session's person,
  * or a first-party service holding run.session.read and naming them, gets the same 404 as a session that does not
@@ -26,8 +35,9 @@ const { capabilities, http, ids } = require('openvibe-contracts');
 
 const USER_SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SESSION_RE = /^ses_[0-9A-HJKMNP-TV-Z]{26}$/;
+const TASK_RE = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 
-function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
+function sessionsRouter({ sessions, deletion = null, verifyFillToken = async () => null, grantOwnerOnly = false }) {
     const r = express.Router();
     const problem = (res, req, status, code, detail) => http.sendProblem(res, status, code, { detail, ctx: req.ov });
 
@@ -73,14 +83,22 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
         return row;
     }
     const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch((err) => {
-        if (err && err.status && err.code) return problem(res, req, err.status, err.code, err.detail || err.message);
+        if (err && err.status && err.code) {
+            if (err.retryAfterS) res.setHeader('Retry-After', String(err.retryAfterS));   // run.draining (server/drain.js)
+            return problem(res, req, err.status, err.code, err.detail || err.message);
+        }
         return next(err);
     });
 
     r.post('/sessions', wrap(async (req, res) => {
         const w = who(req, res, 'run.session.create');
         if (!w) return;
-        const { row, created } = await sessions.create(w.owner, w.via, req.body && typeof req.body === 'object' ? req.body : {}, { pool: req.query.pool, strategy: req.query.strategy, template: req.query.template, actor: req.query.actor });
+        // A desktop on OpenVibe's machines spends the person's own Vibes: only the person approves its price, with
+        // their own token. A service acting for them (an AI among them) never says yes to spending for them.
+        const approvedHour = req.query.approved_hour_nano;
+        if (approvedHour !== undefined && w.actor.kind !== 'person') return problem(res, req, 403, 'run.session.consent_person_only', 'only the person approves what a desktop costs them, with their own sign-in');
+        if (approvedHour !== undefined && typeof approvedHour !== 'string') return problem(res, req, 422, 'run.session.invalid', 'approved_hour_nano is one whole number of nano-USD an hour');
+        const { row, created } = await sessions.create(w.owner, w.via, req.body && typeof req.body === 'object' ? req.body : {}, { pool: req.query.pool, strategy: req.query.strategy, template: req.query.template, actor: req.query.actor, approvedHour });
         res.status(created ? 201 : 200).json(sessions.present(row));
     }));
     r.get('/actor-profiles/:actor/sites', wrap(async (req, res) => {
@@ -96,7 +114,12 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
         if (!w) return;
         const state = ['running', 'ended', 'all'].includes(String(req.query.state)) ? String(req.query.state) : 'running';
         const cursor = SESSION_RE.test(String(req.query.cursor || '')) ? String(req.query.cursor) : null;
-        const page = await sessions.list(w.owner, { state, limit: req.query.limit, cursor });
+        let taskId = null;
+        if (Object.hasOwn(req.query, 'task_id')) {
+            taskId = String(req.query.task_id || '');
+            if (!TASK_RE.test(taskId)) return problem(res, req, 400, 'run.session.invalid', 'task_id must be a tsk_… task id');
+        }
+        const page = await sessions.list(w.owner, { state, limit: req.query.limit, cursor, taskId });
         res.json({ sessions: page.rows.map(sessions.present), next_cursor: page.next });
     }));
     r.get('/sessions/:id', wrap(async (req, res) => {
@@ -145,7 +168,9 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
         if (!row) return;
         const w = who(req, res, 'run.session.control');
         if (!w) return;
-        res.json({ lease: await sessions.requestControl(row, w.actor) });
+        // RUN_SESSION_GRANT_OWNER_ONLY: an AI may ask for the desk but never takes it, not even once the person's hold
+        // has lapsed to nobody; only the person's own grant hands it over.
+        res.json({ lease: await sessions.requestControl(row, w.actor, { take: !(grantOwnerOnly && w.actor.kind === 'ai') }) });
     }));
     r.get('/sessions/:id/control', wrap(async (req, res) => {
         const row = await mine(req, res, 'run.session.read', true);
@@ -162,6 +187,9 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
     r.post('/sessions/:id/control/grant', wrap(async (req, res) => {
         const row = await mine(req, res, 'run.session.control');
         if (!row) return;
+        // RUN_SESSION_GRANT_OWNER_ONLY: handing over the desk is the person's own act. A service naming them (svc:…,
+        // X-OV-Subject) is refused before the lease is read, so it can never grant itself what the person took back.
+        if (grantOwnerOnly && req.principal.kind !== 'user') return problem(res, req, 403, 'run.session.owner_only', 'Only the desk’s owner, signed in, can hand over its control.');
         const target = req.body && req.body.holder;
         res.json({ lease: await sessions.grantControl(row, target) });
     }));
@@ -196,6 +224,12 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
         if (up === null) return problem(res, req, 422, 'run.session.invalid', 'up is true (raise the curtain) or false (lift it)');
         const saved = await sessions.setCurtain(row, up);
         res.json(sessions.present(saved));
+    }));
+    if (deletion) r.post('/deletions', wrap(async (req, res) => {
+        const w = who(req, res, 'run.session.control');
+        if (!w) return;
+        if (req.body && req.body.scope === 'all' && w.via) return problem(res, req, 403, 'run.deletion.person_only', 'Only you can delete everything, from your own sign-in.');
+        res.json(await deletion.run(w.owner, req.body));
     }));
     return r;
 }

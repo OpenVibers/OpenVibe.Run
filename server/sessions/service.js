@@ -25,6 +25,7 @@
  */
 const contracts = require('openvibe-contracts');
 const store = require('./store');
+const { createDrain } = require('../drain');
 const { parseOrigins } = require('./origins');
 const curtain = require('./curtain');
 const usage = require('../jobs/usage');
@@ -53,8 +54,9 @@ class SessionError extends Error {
     constructor(status, code, detail) { super(detail || code); this.status = status; this.code = code; this.detail = detail; }
 }
 
-function createSessions({ config, db, desks, outbox, now = () => Date.now(), log = console, broker = null, notifyFill = async () => {}, choices = null }) {
+function createSessions({ config, db, desks, outbox, now = () => Date.now(), log = console, broker = null, notifyFill = async () => {}, choices = null, billing = null, drain = createDrain() }) {
     const placementChoices = choices || require('../placement-choices').createPlacementChoices({ db, now });
+    const money = billing || require('./billing').createDesktopBilling({ config, db, now, log });
     const profiles = require('./profiles').createProfiles({ config, db, now, log });
     const categories = require('./profile-categories');
     const cfg = config.sessions || {};
@@ -65,6 +67,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     let running = null;
     let expiring = null;
     let renewing = null;
+    let charging = null;
     let stopping = false;
     let sweep = null;  // the cutoff and last key only; never retain a session row across ticks
     let again = null;
@@ -108,7 +111,11 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     }
 
     // ── create, act, finish ───────────────────────────────────────────────────────────────────────────────────
-    async function create(owner, via, body, compute = {}) {
+    /** A new session is an admission: pending in the drain (server/drain.js) until its row is written or refused. */
+    function create(owner, via, body, compute = {}) {
+        return drain.admit(() => createAdmitted(owner, via, body, compute));
+    }
+    async function createAdmitted(owner, via, body, compute) {
         if (compute.pool && (typeof compute.pool !== 'string' || !/^[a-z0-9-]{1,40}$/.test(compute.pool))) throw new SessionError(422, 'run.compute.pool', 'invalid compute pool');
         const pool = compute.pool || null;
         const strategy = compute.strategy || null;
@@ -116,12 +123,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!['browser', 'kept-browser', 'throwaway'].includes(template)) throw new SessionError(422, 'run.session.template', 'template must be browser, kept-browser or throwaway');
         const actorId = compute.actor || null;
         if (actorId && !/^act_[0-9A-HJKMNP-TV-Z]{26}$/.test(actorId)) throw new SessionError(422, 'run.profile.invalid', 'Choose a valid Actor.');
-        if (template === 'kept-browser' && (!actorId || !profiles.enabled)) throw new SessionError(503, 'run.profile.unavailable', 'Saved sign-ins need an Actor and Run’s durable signing key.');
+        if (template === 'kept-browser' && !actorId) throw new SessionError(503, 'run.profile.unavailable', 'Saved sign-ins need an Actor and Run’s durable signing key.');
         if (actorId && template !== 'kept-browser') throw new SessionError(422, 'run.profile.invalid', 'An Actor uses a kept browser.');
         if (strategy && !require('openvibe-sdk/compute').STRATEGIES.includes(strategy)) throw new SessionError(422, 'run.compute.strategy', 'unknown compute strategy');
         if (strategy && !pool) throw new SessionError(422, 'run.compute.pool', 'a strategy requires a compute pool');
-        if (pool) { if (!broker) throw new SessionError(503, 'run.compute.off'); await broker.poolConfig(pool); }
-        if (Object.hasOwn(body, 'origins') && !cfg.originsEnabled) throw new SessionError(403, 'run.session.origins_disabled', 'Task origin boundaries are not enabled here yet.');
         let taskOrigins;
         try { taskOrigins = parseOrigins(body.origins); }
         catch (e) { throw new SessionError(422, 'run.session.invalid', e.message); }
@@ -133,14 +138,24 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const kind = body.kind === 'desktop' ? 'desktop' : 'browser';
         if (kind === 'desktop' && template !== 'browser') throw new SessionError(422, 'run.session.template', 'a desktop keeps no browser profile: leave out the template and the Actor');
         if (kind === 'desktop' && taskOrigins !== null) throw new SessionError(422, 'run.session.invalid', 'a desktop cannot hold a browser origin list');
-        const digest = store.digestOf({ ...body, compute_pool: pool, compute_strategy: strategy, template, actor_id: actorId });
+        // The most an hour the person approved for a desktop on OpenVibe's machines (server/sessions/billing.js); without
+        // it no desktop is placed on a machine that charges.
+        const approvedHour = compute.approvedHour == null ? null : String(compute.approvedHour);
+        if (approvedHour !== null && (kind !== 'desktop' || !require('./billing').validHour(approvedHour))) throw new SessionError(422, 'run.session.invalid', 'approved_hour_nano is the most an hour you pay for a desktop, in whole nano-USD');
+        const digest = store.digestOf({ ...body, compute_pool: pool, compute_strategy: strategy, template, actor_id: actorId, ...(approvedHour !== null ? { approved_hour_nano: approvedHour } : {}) });
+        // A repeat of a session already made is the row's answer (or 409 for other work under its key) before anything
+        // that depends on Run's state now: a pool, the broker, saved sign-ins or origins being unavailable, or a drain.
+        const repeat = (earlier) => {
+            if (earlier.request_digest !== digest) throw new SessionError(409, 'run.idempotency.conflict', 'that idempotency key was used with another request');
+            return earlier;
+        };
         if (body.idempotency_key) {
-            const earlier = await db.maybe('SELECT * FROM run_sessions WHERE owner = $1 AND idempotency_key = $2 AND created_at > $3', [owner, body.idempotency_key, now() - 86_400_000]);
-            if (earlier) {
-                if (earlier.request_digest !== digest) throw new SessionError(409, 'run.idempotency.conflict', 'that idempotency key was used with another request');
-                return { row: await store.get(db, earlier.id), created: false };
-            }
+            const earlier = await db.maybe('SELECT * FROM run_sessions WHERE owner = $1 AND idempotency_key = $2', [owner, body.idempotency_key]);
+            if (earlier) return { row: await store.get(db, repeat(earlier).id), created: false };
         }
+        if (template === 'kept-browser' && !profiles.enabled) throw new SessionError(503, 'run.profile.unavailable', 'Saved sign-ins need an Actor and Run’s durable signing key.');
+        if (pool) { if (!broker) throw new SessionError(503, 'run.compute.off'); await broker.poolConfig(pool); }
+        if (Object.hasOwn(body, 'origins') && !cfg.originsEnabled) throw new SessionError(403, 'run.session.origins_disabled', 'Task origin boundaries are not enabled here yet.');
         if ((await store.openCount(db, owner)) >= maxOpen) throw new SessionError(429, 'run.session.limit', `at most ${maxOpen} sessions at once: end one first`);
         const at = now();
         const id = store.newSessionId();
@@ -148,14 +163,23 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             id, owner, via: via || null, kind, state: 'placing',
             width: body.width || 1280, height: body.height || 800, ttl_s: body.ttl_s || 3600, idle_s: body.idle_s || 900,
             compute_pool: pool, compute_strategy: strategy, compute_decision: null, template, actor_id: actorId, machine_asked: body.machine || null, requirements: body.requirements || null, idempotency_key: body.idempotency_key || null,
-            request_digest: digest, reasons: [], task_id: body.task_id || null, curtain: false, task_origins: taskOrigins,
+            request_digest: digest, reasons: [], task_id: body.task_id || null, curtain: false, task_origins: taskOrigins, billing_max_hour_nano: approvedHour,
             control_lease: { thing: `run.session:${id}`, holder: { kind: 'person', subject: bare(owner) }, since_ms: at, expires_ms: at + 60_000, watchers: [], seq: 1 },
             created_at: at, updated_at: at,
         };
         let out;
-        try { out = await store.insert(db, row); }
-        catch (e) { if (e.code === '23505' && actorId) throw new SessionError(409, 'run.profile.busy', 'This Actor already has an open computer.'); throw e; }
+        try {
+            out = await db.tx(async (t) => {
+                const made = await store.insert(t, row);
+                // While Run drains (server/drain.js) a new session is refused here, in the transaction that wrote its row and
+                // after the insert settled, so a drain that began while anything above awaited rolls the row back. A key
+                // another request took meanwhile is not new work: it is that row's repeat (or 409), drain or not.
+                if (made.created) drain.refuseNew();
+                return made;
+            });
+        } catch (e) { if (e.code === '23505' && actorId) throw new SessionError(409, 'run.profile.busy', 'This Actor already has an open computer.'); throw e; }
         if (!out.row && actorId) throw new SessionError(409, 'run.profile.busy', 'This Actor already has an open computer.');
+        if (!out.created && out.row) return { row: await store.get(db, repeat(out.row).id), created: false };
         if (out.created) setImmediate(() => { tick().catch((e) => log.warn(`[Run] session tick: ${e.message}`)); });
         return out;
     }
@@ -163,19 +187,23 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     async function finish(row, reason, detail = null, options = {}) {
         return row && row.actor_id ? profiles.lock(row.owner, row.actor_id, async () => finishLocked(await store.get(db, row.id), reason, detail, options)) : finishLocked(row, reason, detail, options);
     }
+    /** → true once Bot no longer holds this session's desk (ended, or another session's lease is there now). */
     async function releaseDesk(row) {
-        try { await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id }); }
-        catch (e) { log.warn(`[Run] session ${row.id}: the desk did not end cleanly (${e.code || e.message})`); }
+        try { await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id }); return true; }
+        catch (e) { log.warn(`[Run] session ${row.id}: the desk did not end cleanly (${e.code || e.message})`); return e.code === 'run.session.other_lease'; }
     }
-    async function finishLocked(row, reason, detail = null, { release = true, expectedLease = null, expectedPlacement = null } = {}) {
+    // retryRelease (scoped deletion): a running desk Bot did not confirm ending is queued for the durable desk cleanup
+    // (desk_cleanup_after, due now), so Run keeps the tuple and ends it later instead of forgetting it.
+    async function finishLocked(row, reason, detail = null, { release = true, save = true, retryRelease = false, expectedLease = null, expectedPlacement = null } = {}) {
         if (!row || row.state === 'ended') return row;
         if (expectedPlacement && (!samePlacement(row, expectedPlacement) || row.state !== expectedPlacement.state)) return row;
         const running = row.state === 'running';
+        let unreleased = false;
         if (release && running && row.machine && row.desk && desks.enabled) {
-            if (row.actor_id) {
+            if (row.actor_id && save) {
                 try { const note = categories.notice(await saveProfile(row, true)); if (note) detail = detail ? `${detail}. ${note}` : note; } catch { detail = 'The last sign-in changes could not be saved; the earlier saved copy is kept.'; }
             }
-            await releaseDesk(row);
+            unreleased = !await releaseDesk(row);
         }
         const stopped = await db.tx(async (t) => {
             const fresh = await store.lock(t, row.id);
@@ -186,7 +214,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             const metered = await meter(t, ended, { final: true });
             // Stop may not have seen a POST which Bot has accepted but not answered. Preserve the
             // terminal tuple and arrange a delayed, durable cleanup as well as the immediate attempt.
-            const cleanupAt = release && fresh.state === 'starting' && fresh.machine && fresh.desk ? ended.ended_at + STARTING_STALE_MS : null;
+            const cleanupAt = release && fresh.state === 'starting' && fresh.machine && fresh.desk ? ended.ended_at + STARTING_STALE_MS
+                : retryRelease && unreleased && fresh.desk && samePlacement(fresh, row) ? ended.ended_at : null;
             const saved = await store.update(t, row.id, { state: 'ended', ended_at: ended.ended_at, end_reason: reason, end_detail: ended.end_detail, metered_minutes: metered, desk_cleanup_after: cleanupAt, updated_at: now() });
             stills.delete(row.id);
             await emit(t, saved, 'run.session.ended');
@@ -195,6 +224,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         // A placement may acquire its machine after Stop reads the row. Mark it terminal before
         // attempting cleanup: a later successful Bot reply will then clean up its own lease.
         if (release && !running && stopped?.state === 'ended' && stopped.machine && stopped.desk && desks.enabled) await releaseDesk(stopped);
+        // A desktop on OpenVibe's machines: charge the minutes just metered, or give the hold back (server/sessions/billing.js).
+        if (stopped?.state === 'ended' && (stopped.billing_state === 'quoted' || stopped.billing_state === 'held')) await money.settle(stopped).catch((e) => log.warn(`[Run] session ${row.id}: the desktop settle will be tried again (${e.code || e.message})`));
         return stopped;
     }
 
@@ -262,11 +293,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             return change(t, fresh, await expireLocked(t, fresh));
         });
     }
-    async function requestControl(row, actor) {
+    // take: false (RUN_SESSION_GRANT_OWNER_ONLY for an AI) only asks: the request is recorded, the lease never moves.
+    async function requestControl(row, actor, { take = true } = {}) {
         return changeControl(row, async (t, fresh, current) => {
             const target = actorHolder(actor, fresh);
             if (sameHolder(current.holder, target)) return current;
-            if (current.holder.kind !== 'nobody') {
+            if (current.holder.kind !== 'nobody' || !take) {
                 const prepared = outbox.events.prepare({ event_type: 'run.session.control_requested', version: 1, source: 'run', actor: ACTOR,
                     timestamp: new Date(now()).toISOString(), subject: { type: 'session', id: row.id }, visibility: 'internal', priority: 'low',
                     payload: { session_id: row.id, requester: target } }, { now: now() });
@@ -278,7 +310,11 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             return persistLease(t, fresh, next, 'requested');
         });
     }
-    async function grantControl(row, target, reason = 'granted') {
+    // The owner hands the desk on: they hold a lease a control step gave them (taken back, asked for or granted, so
+    // seq > 1), not the first minute Run lends every new session at seq 1 (Actor hands that one to its agent at once),
+    // and it has not run out (expireLocked has made it nobody's by then). The history names it owner_release.
+    const ownerReleases = (fresh, current) => current.seq > 1 && sameHolder(current.holder, ownerHolder(fresh));
+    async function grantControl(row, target, reason = null) {
         if (!target || !['person', 'ai', 'nobody'].includes(target.kind)) throw new SessionError(422, 'run.session.control_target', 'target kind is person, ai or nobody');
         const subject = target.kind === 'nobody' ? null : String(target.subject || '').trim().slice(0, 200);
         if (target.kind !== 'nobody' && !subject) throw new SessionError(422, 'run.session.control_target', 'a person or AI controller needs a subject');
@@ -287,7 +323,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         return changeControl(row, async (t, fresh, current) => {
             if (sameHolder(holder, current.holder)) return current;
             const next = { ...current, holder, since_ms: now(), expires_ms: holder.kind === 'nobody' ? null : now() + HOLDER_MS, seq: current.seq + 1 };
-            const saved = await persistLease(t, fresh, next, reason);
+            const saved = await persistLease(t, fresh, next, reason || (ownerReleases(fresh, current) ? 'owner_release' : 'granted'));
             if (holder.kind === 'person' && holder.subject !== bare(fresh.owner)) {
                 await t.maybe('INSERT INTO run_session_control_guests (session_id, subject, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING session_id', [row.id, holder.subject, now()]);
             }
@@ -311,6 +347,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     }
     async function verifyController(t, fresh, expected, caller) {
         if (await t.maybe(fillActiveSql, [fresh.id])) throw fillActive();
+        // A person other than the owner drives the desk only while their share lasts: a command that passed the route's
+        // guest check before the share was deleted (scoped deletion) is not sent.
+        if (caller.kind === 'person' && caller.subject !== bare(fresh.owner)
+            && !await t.maybe('SELECT 1 FROM run_session_control_guests WHERE session_id = $1 AND subject = $2', [fresh.id, caller.subject])) throw noControl();
         const lease = leaseOf(fresh);
         if (!sameEpoch(lease, expected) || !sameHolder(lease.holder, caller) || expired(lease)) throw noControl();
     }
@@ -423,6 +463,17 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             await profiles.forget(owner, actorId, site);
             const copy = await profiles.read(owner, actorId);
             return { sites: categories.sitesOf(copy), ...categories.notes(categories.retained(copy)), ...(unsaved ? { unsaved } : {}) };
+        });
+    }
+
+    // Scoped deletion (server/sessions/deletion.js): under the lock a session of this agent takes to save or sign out,
+    // its open session stops without saving, then its saved sign-ins go. → { stopped, erased }
+    async function dropProfile(owner, actorId) {
+        return profiles.lock(owner, actorId, async (t) => {
+            const open = await t.maybe("SELECT id FROM run_sessions WHERE owner=$1 AND actor_id=$2 AND state<>'ended'", [owner, actorId]);
+            const ended = open ? await finishLocked(await store.get(db, open.id), 'ended', 'deleted by its person', { save: false, retryRelease: true }) : null;
+            const gone = await t.many('DELETE FROM run_actor_profiles WHERE owner=$1 AND actor_id=$2 RETURNING sealed', [owner, actorId]);
+            return { stopped: ended && ended.state === 'ended' ? 1 : 0, erased: gone.filter((r) => r.sealed).length };
         });
     }
 
@@ -682,10 +733,14 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         try { hosts = await hostsFor(bare(row.owner), row.kind); } catch (e) { if (!e.retryable) log.warn(`[Run] session ${row.id}: desk hosts: ${e.code}`); return row; }
         hosts = hosts.filter((h) => isolated(row, h));
         if (broker) hosts = await broker.available(hosts);
-        let list = candidates(row, hosts, await placementChoices.allowsCommunity(bare(row.owner)));
+        const community = await placementChoices.allowsCommunity(bare(row.owner));
+        let list = candidates(row, hosts, community);
         let decision = null;
         if (row.compute_pool && broker) {
-            decision = await broker.decide(row, hosts);
+            // A pool keeps to the person's choice too: a community machine only for a person who chose them, and a
+            // session with an origin list only on the person's own unshared desk, the one that can hold the list.
+            decision = await broker.decide(row, row.task_origins !== null ? candidates(row, hosts)
+                : community ? hosts : hosts.filter((h) => h && h.trust !== 'community'));
             list = decision.selected ? hosts.filter(h => h.machine_id === decision.selected) : [];
         }
         if (!list.length) {
@@ -693,7 +748,16 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             return row;
         }
         const desk = store.deskOf(row.id);
+        let unapproved = 0;
         for (const h of list) {
+            // A desktop on OpenVibe's machines is held at the person's own approved price before its desk is leased;
+            // one whose price they did not approve never goes there.
+            if (money.charged(row, h)) {
+                const paid = await money.hold(row);
+                if (paid.end) return finish(row, 'failed', paid.end, { release: false });
+                if (paid.skip) { unapproved++; continue; }
+                if (!paid.ok) return store.get(db, row.id);
+            }
             const starting = await store.update(db, row.id, { state: 'starting', machine: h.machine_id, desk, trust: h.trust, offer_id: h.shared ? `desk:${h.machine_id}` : null, reasons: [...reasonsOf(row, h), ...(decision ? [...decision.reasons, `estimated ${decision.hourly} ${decision.currency}/hour`] : [])], compute_decision: decision, updated_at: now() }, row);
             if (!starting) return store.get(db, row.id);
             let lease;
@@ -718,6 +782,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             if (!lease) { await store.update(db, row.id, { state: 'placing', machine: null, desk: null, trust: null, offer_id: null, reasons: [], updated_at: now() }, starting); continue; }
             return startLeasedDesk(starting);
         }
+        if (unapproved && unapproved === list.length) return finish(row, 'failed', 'A desktop on OpenVibe\'s machines is paid by the minute: approve its price to start one. Nothing was held or charged.', { release: false });
         return store.get(db, row.id);
     }
 
@@ -813,6 +878,15 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             })().catch((e) => log.warn(`[Run] session ${row.id}: desk cleanup will retry (${e.code || e.message})`));
         }
     }
+    /** Desktop money in its own single flight (server/sessions/billing.js): holds kept alive and settles retried in
+     *  their own turn, never behind placement or the sweep's page, and never holding them up. */
+    function tickMoney() {
+        if (!charging) charging = money.keepDue((row, reason) => finish(row, 'failed', reason))
+            .then(() => money.settleDue())
+            .catch((e) => log.warn(`[Run] desktop billing: ${e.code || e.message}`))
+            .finally(() => { charging = null; });
+        return charging;
+    }
     /** One pass at a time. A pass asked for while one runs gets one more pass after it: the running pass may have
      *  listed the open sessions before the caller's change (a session created a moment ago would wait a whole interval,
      *  and a test that ticks right after creating one would see it unplaced). Every caller during a pass shares that
@@ -820,16 +894,17 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     function tick() {
         if (stopping) return Promise.resolve();
         const due = tickDue();
+        const paid = tickMoney();
         if (!running) {
             running = due.then(count => tickOnce(SESSIONS_PER_TICK - count)).finally(() => { running = null; });
-            return running;
+            return Promise.all([running, paid]).then(() => undefined);
         }
         if (!again) again = running.catch(() => {}).then(() => { again = null; return tick(); });
-        return again;
+        return Promise.all([again, paid]).then(() => undefined);
     }
 
     return {
-        create, act, finish, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, tick, SessionError,
+        create, act, finish, dropProfile, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, tick, SessionError,
         createFillRequest, approveFill, decideFill, listFillRequests, getFillRequest,
         get: (id) => store.get(db, id),
         list: (owner, opts) => store.listOf(db, owner, opts),
@@ -844,9 +919,9 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             stopping = true;
             if (timer) clearInterval(timer);
             timer = null;
-            await Promise.allSettled([running, again, expiring, renewing]);
+            await Promise.allSettled([running, again, expiring, renewing, charging]);
         },
-        status: () => ({ enabled: desks.enabled, note: desks.note, tick_ms: tickMs, max_open: maxOpen }),
+        status: () => ({ enabled: desks.enabled, note: desks.note, tick_ms: tickMs, max_open: maxOpen, desktop_billing: { enabled: money.enabled, note: money.note } }),
     };
 }
 
