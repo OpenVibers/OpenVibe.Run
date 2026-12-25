@@ -94,6 +94,7 @@ async function main() {
             assert.strictEqual(w.kind, 'time');
             assert.strictEqual(w.ref, id);
             assert.strictEqual(w.owner, `run:${project}`);
+            assert.ok(!JSON.stringify(w).includes(held.requester), 'the wait names the project and the job, never who asked (account-data exempts it)');
             assert.strictEqual(Number(w.deadline_ms), Number(held.starts_ms));
             await poller.tick();
             assert.ok(!sent.includes(id), 'not sent before its start');
