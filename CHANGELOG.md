@@ -97,6 +97,13 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Changed
 
+- Deleting an account now removes the arguments of the person's jobs, not only their name on them: an ended job
+  loses every argument (short ones too, so no guessable hash is kept) in the erasure; a queued or running one keeps
+  them until it ends, then the 10-minute sweep removes them, as it does for jobs tombstoned before this change
+  (migration 0043, an index). A repeat of such a job's idempotency key is a 409, since nothing is left to compare it to.
+  The races the person started (`run_races`, which holds the prompt beside the child jobs' args) are exported
+  (`races.json`, without the blind sides) and deleted with the account; until now they kept the prompt and the
+  person's id for good.
 - `GET /api/v1/me/placement` no longer answers a failed database read as "official only, never chosen": it is an
   error, the failure is not cached for 30 s, and the person's real choice is back on the next read. `PUT` answers
   the choice it wrote. Placement still treats a failed read as official machines only. A read that was out while the
