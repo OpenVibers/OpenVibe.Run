@@ -7,7 +7,9 @@
  *
  *   hold(t, row, at)      in the create's transaction: a wait until row.starts_ms, and the row held by it
  *   endHold(t, row, at)   in the cancel's transaction: the held job's wait ends with it (Stop waiting)
- *   createStartSweep()    the deadline sweep (RUN_JOB_START_WAITS=on; off by default): waits due → jobs released
+ *   startOf(body, at)     the start a create names; refused while RUN_JOB_START_WAITS is off (the default)
+ *   checkInputs(ms, refs) a start later than the input store keeps the job's bytes is refused
+ *   createStartSweep()    the deadline sweep: waits due → jobs released, whatever the switch says now
  *
  * The wait's end hands on through onEnd, in the same transaction as the wait's own transition: release() clears
  * held_by_wait, and only for that wait's own job while it is still queued, so the poller places it on its next tick.
@@ -18,6 +20,7 @@
  * A job is held only for a start more than a second away: a nearer one is placed on the next tick anyway.
  */
 const { createPgWaits } = require('openvibe-sdk/events');
+const { TTL_SEC: INPUT_LIFE_SEC } = require('openvibe-sdk/job-inputs');
 const { fail, iso } = require('../util');
 
 /** The longest a job may wait for its start: createPgWaits' own longest wait (maxMs, 7 days). */
@@ -33,6 +36,27 @@ async function release(wait, t, at) {
         [wait.ref, wait.id, at]);
 }
 
+/**
+ * Every job still held by a wait that has already woken is released, and that wait marked handed on: the release is
+ * read from the wait's stored end, not only from onEnd. openvibe-sdk/events expire() claims one due wait with
+ * `UPDATE … WHERE id IN (SELECT … LIMIT 1 FOR UPDATE SKIP LOCKED)`, which PostgreSQL may run again for each row, so
+ * one statement can wake many due waits and hand on only the first; the others end woken, unacknowledged, with
+ * their jobs held until their ttl. A cancelled job, or one moved out of queued, is left as it is. Read from the waits
+ * not yet handed on (the event_waits_unacked index), then each job by its id, so a tick never scans run_jobs.
+ */
+async function releaseWoken(q, at) {
+    return q.many(
+        `WITH freed AS (
+             UPDATE run_jobs j SET held_by_wait = NULL, updated_at = $1
+               FROM (SELECT id, ref FROM event_waits
+                      WHERE status <> 'waiting' AND acked_at IS NULL AND lease_until IS NOT NULL AND status = 'woken') w
+              WHERE j.id = w.ref AND j.held_by_wait = w.id AND j.state = 'queued'
+          RETURNING w.id)
+         UPDATE event_waits SET acked_at = $1, lease_until = NULL
+          WHERE id IN (SELECT id FROM freed) AND acked_at IS NULL
+         RETURNING id, ref`, [at]);
+}
+
 const waitsOn = (q, now) => createPgWaits(q, { now, maxMs: LONGEST_MS, onEnd: (wait, t) => release(wait, t, now()) });
 
 /**
@@ -46,6 +70,18 @@ function startOf(body, at, { enabled }) {
     if (!Number.isFinite(ms)) fail(422, 'run.invalid_input', 'starts_at is an RFC 3339 date-time with its offset');
     if (ms > at + LONGEST_MS) fail(422, 'run.job.starts_too_late', `starts_at is at most ${LONGEST_MS / 86_400_000} days ahead`);
     return ms;
+}
+
+/**
+ * A job whose big inputs are in the input store (server/jobs/input-refs.js) is refused a start later than those bytes
+ * can still be there: the store keeps them at most INPUT_LIFE_SEC (2 h) from their put(), which was before `at`, so
+ * such a job would only be released to fail run.job.input_gone (or on the node). Refused before anything is stored.
+ */
+function checkInputs(startsMs, refs, at) {
+    if (startsMs == null || !refs) return;
+    if (startsMs > at + INPUT_LIFE_SEC * 1000) {
+        fail(422, 'run.job.starts_after_inputs', `a job whose inputs are in the input store starts at most ${INPUT_LIFE_SEC / 3600} hours ahead: the store keeps them no longer`);
+    }
 }
 
 /** In the create's transaction, for a job just inserted: hold it in a wait until its start. A failure rolls the job back. */
@@ -71,21 +107,25 @@ async function endHold(t, row, at) {
 }
 
 /**
- * createStartSweep({ config, db, now, log }) → { enabled, sweep() }. Off unless RUN_JOB_START_WAITS=on: then each
- * poller tick ends the waits whose start came, each in its own transaction with its job's release.
+ * createStartSweep({ config, db, now, log }) → { enabled, sweep() }. Each poller tick ends the waits whose start came,
+ * each in its own transaction with its job's release. `enabled` is RUN_JOB_START_WAITS (off by default), which only
+ * decides whether a create may name a start: a job held while it was on and turned off since is still released at its
+ * start, never left queued until its ttl. Off with nothing ever held, the sweep finds no wait and changes nothing.
  */
 function createStartSweep({ config, db, now = () => Date.now(), log = console }) {
     const enabled = Boolean(config && config.dispatch && config.dispatch.startWaits);
-    const waits = enabled ? waitsOn(db, now) : null;
+    const waits = waitsOn(db, now);
     async function sweep() {
-        if (!enabled) return [];
-        try { return await waits.expire({ limit: 200 }); } catch (e) {
+        let ended = [];
+        try { ended = await waits.expire({ limit: 200 }); } catch (e) {
             // A release that failed leaves its wait waiting: the next tick tries it again, and the job stays held.
             log.warn(`[Run] start waits: ${e.code || e.message}`);
-            return [];
         }
+        // The waits that woke without their release (releaseWoken above): their jobs are released here, this tick.
+        try { await releaseWoken(db, now()); } catch (e) { log.warn(`[Run] start waits: release: ${e.code || e.message}`); }
+        return ended;
     }
     return { enabled, sweep };
 }
 
-module.exports = { startOf, hold, endHold, createStartSweep, release, LONGEST_MS };
+module.exports = { startOf, checkInputs, hold, endHold, createStartSweep, release, releaseWoken, LONGEST_MS };

@@ -136,8 +136,8 @@ function loadConfig(env = process.env) {
             unknownPolls: Math.max(1, int(env.RUN_DISPATCH_UNKNOWN_POLLS, 5)),
             // Jobs one tick places and mirrors; the next tick takes the rest.
             maxPerTick: Math.max(1, int(env.RUN_DISPATCH_MAX_PER_TICK, 200)),
-            // Jobs that wait for their start time (plan 377, server/jobs/start-waits.js): RUN_JOB_START_WAITS=on turns on
-            // the deadline sweep that releases them and lets a create name starts_at. Off by default: starts_at is 422.
+            // Jobs that wait for their start time (plan 377, server/jobs/start-waits.js): RUN_JOB_START_WAITS=on
+            // lets a create name starts_at. Off by default: starts_at is 422 (jobs held while it was on are still released).
             startWaits: env.RUN_JOB_START_WAITS === 'on',
         },
 

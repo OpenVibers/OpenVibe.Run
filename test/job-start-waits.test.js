@@ -11,6 +11,7 @@
  * the rest and requires starts_at to be a string. Remove it with the pin bump.
  */
 const assert = require('assert');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const contracts = require('openvibe-contracts');
@@ -56,7 +57,15 @@ async function main() {
         } finally { await t.close(); }
     }
 
-    const t = await boot({ env: { RUN_JOB_START_WAITS: 'on' } });
+    // The input store's bytes live at most openvibe-sdk/job-inputs TTL_SEC (2 h) from their put().
+    const held = new Map();
+    const inputs = {
+        put() { const ref = `ji_${crypto.randomBytes(16).toString('hex')}`; held.set(ref, true); return ref; },
+        async has(ref) { return held.has(ref); },
+        async remove(ref) { held.delete(ref); },
+    };
+    const refArg = (ref) => ({ ref, sha256: 'a'.repeat(64), bytes: 1000, type: 'audio/webm' });
+    const t = await boot({ env: { RUN_JOB_START_WAITS: 'on' }, appOpts: { inputs } });
     try {
         const now = () => Date.now() + t.clock.offset;
         const store = require('../server/jobs/store');
@@ -184,6 +193,53 @@ async function main() {
             assert.strictEqual(over.json.code, 'run.job.starts_limit');
             assert.strictEqual(await t.db.value("SELECT count(*)::int FROM run_jobs WHERE project_id = $1 AND idempotency_key = 'bound:20'", [busy]), 0);
             assert.strictEqual((await submit({}, 'bound:plain', busy)).status, 201, 'a job without a start is not bounded by it');
+        });
+        await check('a job whose inputs are in the 2 h input store cannot be held past their lifetime: 422, nothing stored', async () => {
+            const late = await submit({ starts_at: at(2 * HOUR + 60_000), args: { audio: refArg(inputs.put()) } }, 'inputs:late');
+            assert.strictEqual(late.status, 422, late.text);
+            assert.strictEqual(late.json.code, 'run.job.starts_after_inputs');
+            assert.strictEqual(await t.db.value("SELECT count(*)::int FROM run_jobs WHERE idempotency_key = 'inputs:late'"), 0);
+            const near = await submit({ starts_at: at(HOUR), args: { audio: refArg(inputs.put()) } }, 'inputs:near');
+            assert.strictEqual(near.status, 201, near.text);
+            assert.match((await row(near.json.job.id)).held_by_wait || '', /^wai_/);
+        });
+
+        await check('many waits due at once: one sweep releases every job they held and marks each wait handed on', async () => {
+            const ids30 = [];
+            for (const p of [ids.newId('project'), ids.newId('project')]) {
+                for (let i = 0; i < 15; i++) {
+                    const r = await submit({ starts_at: at(HOUR) }, `many:${i}`, p);
+                    assert.strictEqual(r.status, 201, r.text);
+                    ids30.push(r.json.job.id);
+                }
+            }
+            const waitIds = await Promise.all(ids30.map(async (id) => (await row(id)).held_by_wait));
+            t.clock.offset += HOUR + 1000;
+            await createStartSweep({ config: t.config, db: t.db, now }).sweep();
+            for (const id of ids30) assert.strictEqual((await row(id)).held_by_wait, null, `job ${id} released`);
+            for (const w of waitIds) {
+                const ended = await wait(w);
+                assert.strictEqual(ended.status, 'woken');
+                assert.ok(ended.acked_at, `wait ${w} handed on`);
+            }
+        });
+
+        await check('a job held while the switch was on is still released at its start after the switch is turned off', async () => {
+            const r = await submit({ starts_at: at(HOUR) }, 'switch-off:1');
+            assert.strictEqual(r.status, 201, r.text);
+            const id = r.json.job.id;
+            // The restart with RUN_JOB_START_WAITS=off: a new poller whose sweep is made from the off config.
+            const off = { ...t.config, dispatch: { ...t.config.dispatch, startWaits: false } };
+            const restarted = createPoller({
+                config: off, db: t.db, store, events: t.runEvents, stream: t.stream, now, log: { warn: () => {}, log: () => {} },
+                bot: { enabled: true, send: async ({ job }) => { sent.push(job.id); return { sent: true, created: true }; }, state: async () => null, cancel: async () => ({}) },
+                placement: { choose: async () => ({ kind: 'node', node_id: DEVICE, provider: null, region: 'eu-west' }) },
+                startWaits: createStartSweep({ config: off, db: t.db, now }),
+            });
+            t.clock.offset += HOUR + 1000;
+            await restarted.tick();
+            assert.strictEqual(sent.filter((x) => x === id).length, 1, 'sent at its start, not stranded until its ttl');
+            assert.strictEqual((await row(id)).state, 'placed');
         });
     } finally { await t.close(); }
 

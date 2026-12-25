@@ -160,6 +160,7 @@ function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inpu
         const key = idempotencyKey(req, body);
         const refs = inputRefs.recordOf(body.args, { projectId, requester, via });
         const at = now();
+        startWaits.checkInputs(startsMs, refs, at);
         const out = await db.tx(async (t) => {
             // Big inputs in the input store (server/jobs/input-refs.js): bytes already gone are refused before a row
             // exists, so the key stays free for the same request with fresh bytes. A repeat of a job already stored is
