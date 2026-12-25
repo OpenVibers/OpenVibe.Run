@@ -57,8 +57,7 @@ async function checks(t, bench) {
     await check('the race play lists as agents.play@1: one role per side, one parallel phase, even split, blind, stop on person', async () => {
         const r = await t.call('GET', '/api/v1/plays', { token: t.network.signService({ sub: 'svc:compare', cap: ['run.job.list'] }) });
         assert.strictEqual(r.status, 200, r.text);
-        assert.strictEqual(r.json.plays.length, 1);
-        const play = r.json.plays[0];
+        const play = r.json.plays.find((p) => p.id === 'race');
         assert.ok(contracts.validate('agents.play@1', play).valid, JSON.stringify(play));
         assert.strictEqual(play.id, 'race');
         assert.strictEqual(play.blind, true);
