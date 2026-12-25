@@ -145,6 +145,8 @@ async function open() {
                 [{ ...w, destination: { ...w.destination, url: 'https://x.test' } }, 400],
                 [{ ...w, destination: { ...w.destination, lands: 7 } }, 400],
                 [noVersion, 422],
+                // Past the play_version column (a Postgres integer): refused as input, never a 500 from the insert.
+                [mine(ada, { play: { id: 'shape', version: 2 ** 31 } }), 422], [mine(ada, { play: { id: 'shape', version: 1e20 } }), 422],
                 [{ ...w, destination: { ...w.destination, needs: 'x'.repeat(500) }, play: { ...w.play, summary: 'y'.repeat(70 * 1024) } }, 413],
             ];
             for (const [body, status] of cases) {

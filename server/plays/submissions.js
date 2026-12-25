@@ -24,6 +24,8 @@ const PARTS = ['play', 'blueprint', 'destination'];
 const DESTINATION = ['site', 'name', 'tool', 'lands', 'needs'];
 const MAX_BYTES = 64 * 1024;
 const MAX_LISTED = 200;
+/** run_workflow_submissions.play_version is a Postgres integer; agents.play@1 sets no upper bound on a version. */
+const MAX_VERSION = 2147483647;
 
 const isObject = (v) => v != null && typeof v === 'object' && !Array.isArray(v);
 /** JSON with sorted keys: the same documents give the same digest, whatever order their keys came in. */
@@ -42,7 +44,9 @@ function shape(body) {
     const d = body.destination;
     const odd = Object.keys(d).filter((k) => !DESTINATION.includes(k) || typeof d[k] !== 'string' || d[k].length > 600);
     if (odd.length) fail(400, 'run.invalid_request', `destination has only ${DESTINATION.join(', ')}, each words of at most 600 characters: ${odd.join(', ')}`);
-    if (!Number.isInteger(body.play.version) || body.play.version < 1) fail(422, 'run.invalid_input', 'a submitted play names its version (1 or more)');
+    if (!Number.isInteger(body.play.version) || body.play.version < 1 || body.play.version > MAX_VERSION) {
+        fail(422, 'run.invalid_input', `a submitted play names its version (1 to ${MAX_VERSION})`);
+    }
 }
 
 /** The ids Run's own plays and blueprints use: a person's workflow takes others, so it is never mistaken for one. */
