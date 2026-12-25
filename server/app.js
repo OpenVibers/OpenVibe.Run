@@ -69,7 +69,10 @@ function createApp(opts = {}) {
     // Run cannot mint the Bot token — and nothing runs until server/index.js calls its start().
     // Whose machines run a person's work (12-13): official only until they choose community machines too. One instance
     // for the API, the sessions and the job placement, so a change is seen at once everywhere.
-    const placementChoices = require('./placement-choices').createPlacementChoices({ db, now });
+    // Contributor terms offer only the person's own machines, read afresh from the list the job placer reads, offline
+    // ones included (the dispatcher is made below; it is asked only when a save is checked).
+    const placementChoices = require('./placement-choices').createPlacementChoices({ db, now,
+        ownedMachines: () => (typeof dispatch.ownedOffers === 'function' ? dispatch.ownedOffers({ maxAgeMs: 0, withDown: true }) : []) });
     // The input store of jobs' big inputs (server/jobs/input-refs.js; openvibe-sdk/job-inputs once it is pinned).
     // Absent: refs pass through unchecked and the store's own lifetime removes the bytes.
     const inputs = opts.inputs || null;
@@ -180,7 +183,7 @@ function createApp(opts = {}) {
         apiAuth.middleware,
         require('./compute/routes').computeRouter({ broker, config }),
         require('./api/placement').placementRouter({ choices: placementChoices }),
-        sessionsRouter({ sessions }),
+        sessionsRouter({ sessions, grantOwnerOnly: Boolean(config.sessions && config.sessions.grantOwnerOnly) }),
         require('./api/races').racesRouter({ races, apiAuth }),
         v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inputs, now, log }));
 
