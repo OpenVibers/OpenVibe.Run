@@ -102,7 +102,9 @@ function createApp(opts = {}) {
     const broker = opts.broker || require('./compute/broker').createBroker({ config, db, desks, now, fetchImpl, log, choices: placementChoices, ...(opts.computeAdapters ? { adapters: opts.computeAdapters } : {}),
         nodeOffers: opts.nodeOffers || (typeof dispatch.nodeOffers === 'function' ? () => dispatch.nodeOffers() : null),
         ownedOffers: opts.ownedOffers || (typeof dispatch.ownedOffers === 'function' ? () => dispatch.ownedOffers() : null) });
-    const sessions = opts.sessions || createSessions({ config, db, desks, outbox, now, log, broker, notifyFill: fillNotifier.notify, choices: placementChoices, drain });
+    // A desktop on OpenVibe's machines: held and settled at Billing (RUN_DESKTOP_BILLING, off by default).
+    const desktopBilling = opts.desktopBilling || require('./sessions/billing').createDesktopBilling({ config, db, fetchImpl, now, log });
+    const sessions = opts.sessions || createSessions({ config, db, desks, outbox, now, log, broker, notifyFill: fillNotifier.notify, choices: placementChoices, billing: desktopBilling, drain });
     broker.attachSessions(async (id) => { const row = await sessions.get(id); if (row) await sessions.finish(row, 'ttl', 'compute rental budget exhausted'); });
     broker.attachJobs(async (machine) => {
         const jobs = require('./jobs/store');
