@@ -71,5 +71,26 @@ await check('retention cap evicts oldest whole chunks and a lagging reader is to
     } finally { await t.close(); }
 });
 
+await check('a database already migrated through every other migration takes the output migration on upgrade', async () => {
+    // Production runs main's migrations first; the SDK refuses a migration numbered below one already applied
+    // ("older than applied migration …"), so this one has to come after all of them.
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const { createDb } = require('openvibe-sdk/db');
+    const { MIGRATIONS } = require('../server/db');
+    const mine = fs.readdirSync(MIGRATIONS).find((f) => /^\d{4,}_session_output\.sql$/.test(f));
+    assert.ok(mine, 'the output migration exists');
+    const before = fs.mkdtempSync(path.join(os.tmpdir(), 'run-mig-'));
+    const db = createDb({ pglite: true, service: 'run-migrate-test', max: 1, log: { log() {}, warn() {}, error() {} } });
+    try {
+        for (const f of fs.readdirSync(MIGRATIONS)) if (f.endsWith('.sql') && f !== mine) fs.copyFileSync(path.join(MIGRATIONS, f), path.join(before, f));
+        await db.migrate({ dir: before, log: { log() {} } });
+        const out = await db.migrate({ dir: MIGRATIONS, log: { log() {} } });
+        assert.deepStrictEqual(out.applied.map((m) => m.name), ['session_output']);
+        assert.strictEqual(Number(await db.value('SELECT count(*)::int FROM session_output_chunks')), 0);
+    } finally { await db.close(); fs.rmSync(before, { recursive: true, force: true }); }
+});
+
 done();
 })().catch((e) => { console.error(e); process.exit(1); });

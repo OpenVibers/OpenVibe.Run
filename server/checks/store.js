@@ -104,6 +104,10 @@ const getJob = (db, id) => db.maybe('SELECT * FROM run_checks_jobs WHERE id = $1
 const claimQueue = (db, id, at) => db.maybe(
     `UPDATE run_checks_jobs SET state = 'queuing', updated_at = $2 WHERE id = $1 AND state = 'waiting' AND run_job_id IS NULL RETURNING *`, [id, at]);
 
+/** Give back a claim that minted nothing (Run is draining, server/drain.js): the job waits for a later tick, unchanged. */
+const releaseClaim = (db, id, at) => db.maybe(
+    `UPDATE run_checks_jobs SET state = 'waiting', updated_at = $2 WHERE id = $1 AND state = 'queuing' AND run_job_id IS NULL RETURNING *`, [id, at]);
+
 const resetJobToWaiting = (db, id, at) => db.maybe(
     `UPDATE run_checks_jobs SET state = 'waiting', run_job_id = NULL, check_state = 'queued', started_at = NULL, updated_at = $2
      WHERE id = $1 AND state <> 'completed' RETURNING *`, [id, at]);
@@ -202,7 +206,7 @@ module.exports = {
     upsertInstallation, listInstallations, clearInstallations,
     claimDelivery, releaseDelivery, sweepDeliveries,
     insertPlan, getPlan, getPlanByDelivery, listActivePlans, setPlanState,
-    getJobs, getJob, claimQueue, resetJobToWaiting, linkRunJob, resetStaleQueuing,
+    getJobs, getJob, claimQueue, releaseClaim, resetJobToWaiting, linkRunJob, resetStaleQueuing,
     markRunning, setCheckRun, bumpReportError, completeJob, unsettledRuns,
     shadowNode, shadowActions, agreement,
 };

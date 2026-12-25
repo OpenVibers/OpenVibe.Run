@@ -354,6 +354,35 @@ function fakeDesks() {
         assert.deepStrictEqual([late.status, late.json.code], [409, 'run.session.not_running']);
     });
 
+    await check('GET /api/v1/sessions?task_id= lists every try at one task beyond the newest 100 sessions', async () => {
+        const TASK = 'tsk_01JAB2C3D4E5F6G7H8J9K0MNPT';
+        const first = await t.call('POST', '/api/v1/sessions', { ...as(ada), body: { kind: 'browser', ttl_s: 600, task_id: TASK } });
+        assert.strictEqual(first.status, 201, first.text);
+        const earlier = await t.call('POST', '/api/v1/sessions', { ...as(ada), body: { kind: 'browser', ttl_s: 600, task_id: TASK } });
+        assert.strictEqual(earlier.status, 201, earlier.text);
+        await sessions.finish(await sessions.get(earlier.json.id), 'ended', 'older try');
+        // Push more than the 100-row API ceiling of other sessions newer than both tries.
+        const startedAt = Date.now();
+        for (let i = 0; i < 105; i++) {
+            const id = `ses_${ids.ulid()}`;
+            await t.db.maybe(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, ended_at, end_reason)
+                VALUES ($1, $2, 'browser', 'ended', 1280, 800, 600, 900, 'test-filler', $3, $3, $3, 'ended')`, [id, `user:${ada}`, startedAt + i]);
+        }
+        const all = await t.call('GET', '/api/v1/sessions?state=all&limit=100', as(ada));
+        assert.strictEqual(all.status, 200, all.text);
+        assert.ok(!all.json.sessions.some((s) => s.task_id === TASK), 'the newest 100 would have dropped the older task tries');
+        const filtered = await t.call('GET', `/api/v1/sessions?state=all&task_id=${TASK}`, as(ada));
+        assert.strictEqual(filtered.status, 200, filtered.text);
+        assert.deepStrictEqual(filtered.json.sessions.map((s) => s.id).sort(), [first.json.id, earlier.json.id].sort(), 'both tries return regardless of the 100-row cap');
+        assert.ok(filtered.json.sessions.every((s) => s.task_id === TASK));
+        const other = await t.call('GET', '/api/v1/sessions?state=all&task_id=tsk_01JAB2C3D4E5F6G7H8J9K0MNPW', as(ada));
+        assert.deepStrictEqual(other.json.sessions, [], 'another task gets none of them');
+        const bad = await t.call('GET', '/api/v1/sessions?task_id=not-a-task', as(ada));
+        assert.deepStrictEqual([bad.status, bad.json.code], [400, 'run.session.invalid']);
+        await sessions.finish(await sessions.get(first.json.id), 'ended', 'task filter test done');
+        await t.db.exec("DELETE FROM run_sessions WHERE owner = $1 AND request_digest = 'test-filler' AND created_at >= $2", [`user:${ada}`, startedAt]);
+    });
+
     await check('the still is its person\'s alone, at most once a second, and Curtain now hides the desk', async () => {
         const TASK = 'tsk_01JAB2C3D4E5F6G7H8J9K0MNPT';
         const r = await t.call('POST', '/api/v1/sessions', { ...as(bea), body: { kind: 'browser', ttl_s: 600, task_id: TASK } });

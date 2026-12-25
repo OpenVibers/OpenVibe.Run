@@ -6,6 +6,31 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Added
 
+- Contributor terms offer only your own machines (follow-up of plan new 339): `PUT /api/v1/me/contributor` with
+  `enabled: true` checks each listed machine against Network's internal list of user-owned machines, the list job
+  placement reads, read afresh. A machine that is not yours is 422 `run.contributor.not_your_machine`, naming the
+  machine but never whose it is; an offline machine of yours still counts (Run reads Network's machines marked down too, never into placement's list). A list that cannot be read is 503
+  `run.contributor.check_unavailable` and saves nothing. Turning the offer off needs no check. A save that was checking
+  when a newer save landed (an "off") is 409 `run.contributor.changed`, so the "off" stays; the same document sent
+  twice at once is one save. `inForce(subject)` gives the terms an enforcer may use: only the machines the person owns
+  now, terms saved before this check included, and off when none is left. Nothing reads the terms yet.
+- `scripts/backfill-args-end.js`: a one-off for jobs created before 2026-12-22 13:00 UTC, which the sweep of ended
+  jobs' long arguments never takes, so their stream sound (~54 GB) stays. A dry run by default (counts the old ended
+  rows still due); `--apply` removes their long texts through the sweep's own statement (`sweep({ before })`), keeping
+  each one's hash and size, and exits 2 if rows are still due afterwards. Nothing runs it on its own.
+- Input refs (plan-captions-1223, step 2): a job argument sent to `POST /api/v1/jobs` whose `ref` is one the input store mints
+  (`ji_` and 32 lowercase hex) and that has a `sha256` and a `bytes`, which must be openvibe-sdk/job-inputs `put()`'s descriptor (`{ ref, sha256, bytes, type }`,
+  with or without its `expires_at`, no other key, each value of its own type, or 422), names bytes in the short-lived
+  input store instead of carrying them; any other object, such as a checks matrix with `ref`, `sha256` and `bytes`
+  axes of any values (a branch `ji_release` included), is plain JSON as before, and the jobs Run makes itself (a
+  check's, a race's sides) record no ref at all, so a caption job's row stays under 4 KB where `audio_b64` made it
+  ~430 KB (the old field still works for one release). With an input store plugged in (`createApp({ inputs })`), a ref
+  whose bytes are gone is refused 422 `run.input_gone` before a row exists (the same idempotency key may be sent again
+  with fresh bytes), is checked again right before the send (gone: the job fails `run.job.input_gone`, never runs on
+  nothing; a store that cannot answer is 503 / a retry), and the bytes of every ended job are removed by a sweep every
+  30 s (migrations 0035, 0036). The submit's check and insert and the sweep's last look for a live job naming the
+  bytes and their removal hold one lock per ref, so a job is never accepted on bytes another job's end is removing.
+  Without one, refs pass through unchecked.
 - `/workflows`, the public catalogue of the agent workflows Run lists (plan new 337): one card per play (today the
   `race`) with its roles, steps and stop rule; whether this deployment can run it now, read from its own state (the
   job loop, a dispatcher that can send a `linux` job to a machine, the matchmaker's entrants) with what it still needs;
@@ -76,6 +101,19 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Changed
 
+- Deleting an account now removes the arguments of the person's jobs, not only their name on them: an ended job
+  loses every argument (short ones too, so no guessable hash is kept) in the erasure; a queued or running one keeps
+  them until it ends, then the 10-minute sweep removes them, as it does for jobs tombstoned before this change
+  (migration 0043, an index). A repeat of such a job's idempotency key is a 409, since nothing is left to compare it to.
+  The races the person started (`run_races`, which holds the prompt beside the child jobs' args) are exported
+  (`races.json`, without the blind sides) and deleted with the account; until now they kept the prompt and the
+  person's id for good.
+- `GET /api/v1/me/placement` no longer answers a failed database read as "official only, never chosen": it is an
+  error, the failure is not cached for 30 s, and the person's real choice is back on the next read. `PUT` answers
+  the choice it wrote. Placement still treats a failed read as official machines only. A read that was out while the
+  choice was saved is no longer cached over it (turning community machines off held for up to 30 s otherwise), and a
+  job pinned to a community machine whose owner's choice cannot be read is a 503 retry, not 422
+  `run.job.community_off`.
 - Cancelling a `placed` job no longer settles it at once: a job Run has handed to Bot is marked `cancel_requested`,
   Bot is asked for `job_cancel` and the job ends when Bot reports it — Run never says `cancelled` for work a node may
   still be doing. A `queued` job (sent nowhere) is still cancelled at once.
