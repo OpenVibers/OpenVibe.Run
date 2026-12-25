@@ -294,11 +294,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             return change(t, fresh, await expireLocked(t, fresh));
         });
     }
-    async function requestControl(row, actor) {
+    // take: false (RUN_SESSION_GRANT_OWNER_ONLY for an AI) only asks: the request is recorded, the lease never moves.
+    async function requestControl(row, actor, { take = true } = {}) {
         return changeControl(row, async (t, fresh, current) => {
             const target = actorHolder(actor, fresh);
             if (sameHolder(current.holder, target)) return current;
-            if (current.holder.kind !== 'nobody') {
+            if (current.holder.kind !== 'nobody' || !take) {
                 const prepared = outbox.events.prepare({ event_type: 'run.session.control_requested', version: 1, source: 'run', actor: ACTOR,
                     timestamp: new Date(now()).toISOString(), subject: { type: 'session', id: row.id }, visibility: 'internal', priority: 'low',
                     payload: { session_id: row.id, requester: target } }, { now: now() });
