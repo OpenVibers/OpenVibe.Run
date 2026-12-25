@@ -115,6 +115,10 @@ function loadConfig(env = process.env) {
         // The dispatcher bridge to Bot (plan T14 step 6, R1c): Bot holds the node link and the per-second
         // metering; Run calls it as the service principal `svc:run` for audience openvibe.bot. Without
         // OV_OAUTH_CLIENT_SECRET Run cannot mint that token and nothing is sent (jobs stay queued).
+        // Drain before an update (server/drain.js): off unless RUN_DRAIN_FILE names a path; while a file is there, no
+        // producer admits new work (sessions, jobs, races, the checks tick) and what is already admitted carries on.
+        drain: { file: env.RUN_DRAIN_FILE ? String(env.RUN_DRAIN_FILE) : null },
+
         // Run sessions (contracts 0.223.0, server/sessions/): one pass over the open ones every tickMs; a person holds at
         // most maxOpen at once; a running one's lease is checked on Bot every leaseCheckMs.
         sessions: {

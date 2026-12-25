@@ -36,6 +36,7 @@ const { createSessions } = require('./sessions/service');
 const { inputError } = require('./util');
 const { createRunReadiness, registerRunGauges } = require('./observability');
 const { createChecks } = require('./checks');
+const { createDrain } = require('./drain');
 
 const VERSION = require('../package.json').version;
 // A create request may carry 512 KiB of args (run.job-create-request@1) on top of its inputs and limits,
@@ -49,6 +50,12 @@ function internalCaller(req) {
     if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(addr)) return false;
     return !req.headers['x-forwarded-for'] && !req.headers['x-real-ip'] && !req.headers['cf-connecting-ip'] && !req.headers.forwarded;
 }
+
+/**
+ * What /api/health says about a drain: `draining` while the flag file is there, `drained` once no admission is
+ * still settling as well (the moment an update may start), and how many are.
+ */
+const drainHealth = (d) => ({ draining: d.draining, drained: d.drained, admissions_pending: d.pending });
 
 function createApp(opts = {}) {
     const config = opts.config || loadConfig();
@@ -80,16 +87,19 @@ function createApp(opts = {}) {
     const membership = opts.membership || createProjectMembership(config, { fetchImpl, now });
     const fillNotifier = opts.fillNotifier || createFillNotifier(config, { fetchImpl, now });
     const apiAuth = createApiAuth({ config, keys, userAuth, membership, log });
+    // Drain before an update (server/drain.js): one gate for every producer of new work (the job, session and race
+    // routes and the checks tick), so an update starts only once nothing new is being written.
+    const drain = opts.drain || createDrain({ file: config.drain && config.drain.file });
     // The Arena's race (compare-arena-ecosystem.md §3): one parent, one child job per side, the names after
     // a Bench judgement. A test injects its own bench recorder; production talks to OpenVibe.Bench.
     const bench = opts.bench || require('./races/bench').createBenchRecorder({ config, fetchImpl, now, log });
     const races = opts.races || require('./races/service').createRaces({
-        config, db, jobs: require('./jobs/store'), events, stream, bench, now, log,
+        config, db, jobs: require('./jobs/store'), events, stream, bench, now, log, drain,
     });
     // The checks scheduler (server/checks/): the GitHub App's owner page, the webhook and the agreement
     // query. It owns no module-level state and starts nothing here; server/index.js starts its tick with
     // the other background jobs. Without RUN_SECRETS_KEY the page says so and the webhook answers 503.
-    const checks = opts.checks || createChecks({ config, db, jobsStore: require('./jobs/store'), events, now, fetchImpl, log, userAuth, sso: opts.checksSso || null });
+    const checks = opts.checks || createChecks({ config, db, jobsStore: require('./jobs/store'), events, now, fetchImpl, log, userAuth, drain, sso: opts.checksSso || null });
     // Run sessions (contracts 0.223.0): browser desks Bot leases per session; the tick starts in server/index.js.
     const desks = opts.desks || createDeskClient({ config, fetchImpl, now });
     const broker = opts.broker || require('./compute/broker').createBroker({ config, db, desks, now, fetchImpl, log, choices: placementChoices, ...(opts.computeAdapters ? { adapters: opts.computeAdapters } : {}),
@@ -97,7 +107,7 @@ function createApp(opts = {}) {
         ownedOffers: opts.ownedOffers || (typeof dispatch.ownedOffers === 'function' ? () => dispatch.ownedOffers() : null) });
     // A desktop on OpenVibe's machines: held and settled at Billing (RUN_DESKTOP_BILLING, off by default).
     const desktopBilling = opts.desktopBilling || require('./sessions/billing').createDesktopBilling({ config, db, fetchImpl, now, log });
-    const sessions = opts.sessions || createSessions({ config, db, desks, outbox, now, log, broker, notifyFill: fillNotifier.notify, choices: placementChoices, billing: desktopBilling });
+    const sessions = opts.sessions || createSessions({ config, db, desks, outbox, now, log, broker, notifyFill: fillNotifier.notify, choices: placementChoices, billing: desktopBilling, drain });
     broker.attachSessions(async (id) => { const row = await sessions.get(id); if (row) await sessions.finish(row, 'ttl', 'compute rental budget exhausted'); });
     broker.attachJobs(async (machine) => {
         const jobs = require('./jobs/store');
@@ -159,7 +169,7 @@ function createApp(opts = {}) {
     // Liveness: the process answers. What it can and cannot do is /api/ready's job, and the counts are
     // /metrics' and /api/ready's — this route says nothing it cannot back with a value it just read.
     app.get('/api/health', (req, res, next) => outbox.status().then((queuedEvents) => res.json({
-        ok: true, service: 'run', version: VERSION, streams: stream.status().streams, events: queuedEvents, dispatcher: dispatch.status(),
+        ok: true, service: 'run', version: VERSION, ...drainHealth(drain.status()), streams: stream.status().streams, events: queuedEvents, dispatcher: dispatch.status(),
     }), next));
     const readiness = createRunReadiness({ db, valkey, keys, config, outbox, stream, dispatch, release: release.release, fetchImpl });
     app.get('/api/ready', readiness.handler);
@@ -185,7 +195,7 @@ function createApp(opts = {}) {
         require('./api/placement').placementRouter({ choices: placementChoices }),
         sessionsRouter({ sessions, grantOwnerOnly: Boolean(config.sessions && config.sessions.grantOwnerOnly) }),
         require('./api/races').racesRouter({ races, apiAuth }),
-        v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inputs, now, log }));
+        v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inputs, now, log, drain }));
 
     // ── The public site (openvibe.run): the front page, the legal pages and the Frame's shared assets. ──
     const home = require('./web/home');
@@ -290,14 +300,17 @@ function createApp(opts = {}) {
         if (err && err.type === 'entity.too.large') return http.sendProblem(res, 413, 'request.too_large', { ctx: req.ov });
         const refused = inputError(err);
         if (refused && !res.headersSent && req.path.startsWith('/api/')) return http.sendProblem(res, 422, refused.code, { detail: refused.detail, ctx: req.ov });
-        if (err && err.status && err.code && !res.headersSent && req.path.startsWith('/api/')) return http.sendProblem(res, err.status, err.code, { detail: err.detail, ctx: req.ov, extra: err.extra });
+        if (err && err.status && err.code && !res.headersSent && req.path.startsWith('/api/')) {
+            if (err.retryAfterS) res.setHeader('Retry-After', String(err.retryAfterS));
+            return http.sendProblem(res, err.status, err.code, { detail: err.detail, ctx: req.ov, extra: err.extra });
+        }
         log.error('[Run] unhandled error:', err);
         if (res.headersSent) return undefined;
         if (req.path.startsWith('/api/')) return http.sendProblem(res, 500, 'run.internal', { ctx: req.ov });
         return res.status(500).type('text/plain').send('Something went wrong\n');
     });
 
-    Object.assign(app.locals, { config, db, indexnow, valkey, keys, outbox, events, stream, tickets, dispatch, inputs, apiAuth, metrics, desks, sessions, broker, races, bench, checks });
+    Object.assign(app.locals, { config, db, drain, indexnow, valkey, keys, outbox, events, stream, tickets, dispatch, inputs, apiAuth, metrics, desks, sessions, broker, races, bench, checks });
     return app;
 }
 

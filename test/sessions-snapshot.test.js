@@ -4,6 +4,9 @@
 // profile. Another person's snapshot is a 404, never a confirmation. Without Run's durable signing key
 // an Actor session's snapshot stays honestly unavailable.
 const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { ids } = require('openvibe-contracts');
 const { boot, check, done } = require('./helpers/app');
 
@@ -295,6 +298,38 @@ const { boot, check, done } = require('./helpers/app');
             const approved = await must('POST', `/sessions/${desk.id}/snapshot/restore?approved_hour_nano=${hour}`, { token: owner.token, body: {} }, 201);
             assert.equal(String((await sessions.get(approved.id)).billing_max_hour_nano), hour);
             for (const id of [desk.id, approved.id]) await must('POST', `/sessions/${id}/end`, { token: owner.token, body: {} });
+        });
+
+        await check('while Run drains, a restore is new work and answers 503 run.draining; capture and read carry on', async () => {
+            // main #514 (server/drain.js): while the operator's flag file exists no new session is admitted. A restore opens
+            // one, so it is refused the same way and writes nothing; taking and reading a snapshot open nothing and carry on.
+            const flag = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'run-snapshot-drain-')), 'drain');
+            const d = await boot({ appOpts: { desks }, env: { RUN_DRAIN_FILE: flag } });
+            try {
+                const tok = { token: d.network.signUser({ subject }) };
+                const count = async () => Number(await d.db.value('SELECT COUNT(*) FROM run_sessions WHERE owner = $1', [`user:${subject}`]));
+                const s = await d.call('POST', '/api/v1/sessions', { ...tok, body: { kind: 'browser' } });
+                assert.equal(s.status, 201, s.text);
+                fs.writeFileSync(flag, '');
+                const taken = await d.call('POST', `/api/v1/sessions/${s.json.id}/snapshot`, { ...tok, body: {} });
+                assert.equal(taken.status, 201, taken.text);
+                const read = await d.call('GET', `/api/v1/sessions/${s.json.id}/snapshot`, tok);
+                assert.equal(read.status, 200, read.text);
+                assert.equal(read.json.snapshots.length, 1);
+                const before = await count();
+                const refused = await d.call('POST', `/api/v1/sessions/${s.json.id}/snapshot/restore`, { ...tok, body: {} });
+                assert.equal(refused.status, 503, refused.text);
+                assert.equal(refused.json.code, 'run.draining');
+                assert.equal(refused.headers.get('retry-after'), '60');
+                assert.equal(await count(), before, 'a refused restore writes no session');
+                fs.rmSync(flag);
+                const restored = await d.call('POST', `/api/v1/sessions/${s.json.id}/snapshot/restore`, { ...tok, body: {} });
+                assert.equal(restored.status, 201, restored.text);
+                assert.equal(await count(), before + 1);
+            } finally {
+                await d.close();
+                fs.rmSync(path.dirname(flag), { recursive: true, force: true });
+            }
         });
 
         await check('without the durable key an Actor snapshot stays unavailable; metadata needs no key', async () => {
