@@ -83,6 +83,8 @@ function createApp(opts = {}) {
     const races = opts.races || require('./races/service').createRaces({
         config, db, jobs: require('./jobs/store'), events, stream, bench, now, log,
     });
+    // Creation workflow starts (plan new 337): one Writer run from a filled-in form, off unless RUN_WORKFLOW_STARTS.
+    const starts = require('./plays/start').createWorkflowStarts({ config, db, jobs: require('./jobs/store'), events, stream, now, log });
     // The checks scheduler (server/checks/): the GitHub App's owner page, the webhook and the agreement
     // query. It owns no module-level state and starts nothing here; server/index.js starts its tick with
     // the other background jobs. Without RUN_SECRETS_KEY the page says so and the webhook answers 503.
@@ -180,6 +182,7 @@ function createApp(opts = {}) {
         require('./api/placement').placementRouter({ choices: placementChoices }),
         sessionsRouter({ sessions }),
         require('./api/races').racesRouter({ races, apiAuth }),
+        require('./api/workflows').workflowsRouter({ starts, apiAuth }),
         v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inputs, now, log }));
 
     // ── The public site (openvibe.run): the front page, the legal pages and the Frame's shared assets. ──

@@ -243,6 +243,27 @@ are validated in `server/races/service.js`; the `bench.match@1` the judgement re
   of different model families at random from `RUN_RACE_ENTRANTS`; unset, it answers `422
   run.race_matchmaker_unavailable` and names the setting.
 
+## Creation workflows
+
+A creation workflow (`server/plays/create.js`, e.g. `blog-post`) is listed only once it passes `review()`. A person
+starts one by filling in its blueprint's form. That starts one run of the role that runs the blueprint (the Writer),
+in that role's first step, as a `linux` job (`server/plays/start.js`). **Off unless `RUN_WORKFLOW_STARTS=on`**; until
+then the route answers `404 run.workflow_not_open` and the `/workflows` card shows no start call.
+
+| Method and path                      | Capability       | Request → answer |
+|--------------------------------------|------------------|------------------|
+| `POST /api/v1/workflows/:id/runs`    | `run.job.submit` | `{ inputs: { …the form }, model?: agents.run-start@1 model }` → 201 `{ created, job, workflow: { play, version, role, phase, blueprint } }` (200 for a repeat) |
+
+- **Who.** A person, through a first-party service (`X-OV-Subject` + `X-OV-Project`); a service for itself is `403
+  run.workflow_person_required`. An id that is not a listed creation workflow is `404 run.workflow_not_found`.
+- **The form and the run.** openvibe-sdk/agents/blueprint `compile()` fills the form (a missing, unknown or wrong
+  field is `422 run.invalid_input` with each field's `at` and `why`). It compiles the blueprint with no install, so
+  every tool asks first and the money budget is the SDK's cap for a one-time run. The Writer gets its `budget.split`
+  share of that cap, and the job's wall time is that share's seconds. The args carry the `agents.run-start@1` start,
+  the loop, the dispatch need and the destination tool. A model the person picks wins over the blueprint's pick.
+- **Twice.** The `Idempotency-Key` header is permanent, as on `POST /jobs`: a repeat (even two at once) answers the
+  first run, and other inputs under the same key are `409 run.idempotency.conflict`.
+
 ## Tests
 
 ```
