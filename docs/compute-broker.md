@@ -106,6 +106,10 @@ A prepared worker that enrolls a fresh Link identity under `RUN_COMPUTE_OWNER` a
 provider-assigned rental label as its machine name is bound automatically. Bot must identify it
 as that owner's own machine; community/shared name claims are never accepted. Its quote supplies
 the pool and RAM inventory. The image's enrollment mechanism is an operator prerequisite.
+When more than one of the owner's online machines carries the rental's name, none is bound: the
+rental stays starting with `last_error` "not bound: N machines carry its name (…)", the journal
+records `machine.bind_ambiguous` once for each set of machines, and the compute page (and
+`status().ambiguous`) says so until only one is left (then it binds) or none is.
 
 For workers without this naming integration, put the machine id in trusted inventory and bind it
 with `POST /api/v1/compute/rentals/:id/bind`, JSON `{ "machine": "dev_…" }`, as the operator with
