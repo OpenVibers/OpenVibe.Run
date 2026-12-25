@@ -9,6 +9,9 @@
  */
 const assert = require('assert');
 const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const contracts = require('openvibe-contracts');
 const { boot, check, done } = require('./helpers/app');
 
@@ -51,7 +54,9 @@ function people(t) {
         });
     } finally { await off.close(); }
 
-    const t = await boot({ env: { ...LIVE, RUN_WORKFLOW_STARTS: 'on' } });
+    // The drain's flag file (server/drain.js) is named but absent: starts are admitted until a check creates it.
+    const flag = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'run-workflow-drain-')), 'drain');
+    const t = await boot({ env: { ...LIVE, RUN_WORKFLOW_STARTS: 'on', RUN_DRAIN_FILE: flag } });
     try {
         let body;
         await check('the card shows the start call, and that call starts one run of the Writer role from the form', async () => {
@@ -189,6 +194,26 @@ function people(t) {
                 assert.strictEqual(r.json.code, 'run.workflow_not_found');
             }
             assert.strictEqual(await t.db.value('SELECT count(*)::int FROM run_jobs WHERE project_id = $1', [project]), 0);
+        });
+
+        await check('while Run drains for an update, a new start is 503 run.draining and makes no job; a repeat still answers its run', async () => {
+            const p = people(t);
+            const first = await p.start({ inputs: FORM }, { 'Idempotency-Key': 'before-drain' });
+            assert.strictEqual(first.status, 201, first.text);
+            fs.writeFileSync(flag, '');
+            try {
+                const r = await p.start({ inputs: FORM }, { 'Idempotency-Key': 'during-drain' });
+                assert.strictEqual(r.status, 503, r.text);
+                assert.strictEqual(r.json.code, 'run.draining');
+                assert.strictEqual(r.headers.get('retry-after'), '60');
+                assert.deepStrictEqual((await p.rows()).map((row) => row.id), [first.json.job.id], 'no job written while draining');
+                const again = await p.start({ inputs: FORM }, { 'Idempotency-Key': 'before-drain' });
+                assert.strictEqual(again.status, 200, again.text);
+                assert.strictEqual(again.json.job.id, first.json.job.id);
+                assert.strictEqual(t.app.locals.drain.status().pending, 0, 'the refused start is no longer pending');
+            } finally { fs.rmSync(flag, { force: true }); }
+            const after = await p.start({ inputs: FORM }, { 'Idempotency-Key': 'during-drain' });
+            assert.strictEqual(after.status, 201, 'the refused key was never taken: the same start is admitted after the drain');
         });
 
         await check('turned off while running: the next start is refused and the card drops the call at once', async () => {

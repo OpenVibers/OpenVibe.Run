@@ -14,6 +14,8 @@
  * - A model the person picks wins over the blueprint's pick.
  * - The Idempotency-Key is permanent, as for POST /jobs: a repeat answers the first run, other inputs under the same
  *   key are 409.
+ * - While Run drains for an update (server/drain.js) a new run is refused 503 run.draining and its row rolled back; a
+ *   repeat of a run already admitted still answers it.
  */
 const contracts = require('openvibe-contracts');
 const blueprints = require('openvibe-sdk/agents/blueprint');
@@ -21,6 +23,7 @@ const { fail } = require('../util');
 const { checkLimits, IDEMPOTENCY_RE } = require('../api/v1');
 const create = require('./create');
 const { MACHINE_CLASS } = require('./race');
+const { createDrain } = require('../drain');
 
 const START_KEYS = new Set(['inputs', 'model']);
 const MEM_BYTES = 512 * 1024 * 1024;
@@ -98,8 +101,8 @@ function jobOf(workflow, body) {
     return { body: job, start, writer };
 }
 
-/** createWorkflowStarts({ config, db, jobs, events, stream, now, log }) → { open, start }. */
-function createWorkflowStarts({ config, db, jobs, events, stream, now = () => Date.now(), log = console } = {}) {
+/** createWorkflowStarts({ config, db, jobs, events, stream, now, log, drain }) → { open, start }. */
+function createWorkflowStarts({ config, db, jobs, events, stream, now = () => Date.now(), log = console, drain = createDrain() } = {}) {
     async function start({ projectId, requester, via, id, body, idempotencyKey, traceparent }) {
         if (!open(config)) fail(404, 'run.workflow_not_open', 'starting creation workflows is off on this deployment');
         if (!/^user:/.test(String(requester || ''))) {
@@ -117,11 +120,12 @@ function createWorkflowStarts({ config, db, jobs, events, stream, now = () => Da
         const made = jobOf(workflow, body);
         checkLimits({ ...made.body, inputs: [] }, config.limits);
         const at = now();
-        const out = await db.tx(async (t) => {
+        const out = await drain.admit(() => db.tx(async (t) => {
             const minted = await jobs.mint(t, made.body, { projectId, requester, via, idempotencyKey: key, now: at });
             if (minted.created) await events.queued(t, minted.row, { traceparent });
+            if (minted.created) drain.refuseNew();
             return minted;
-        });
+        }));
         if (out.created) {
             stream.seed(out.row);
             log.log(`[Run] workflow ${id}: ${made.writer.role.id} run ${out.row.id} queued`);

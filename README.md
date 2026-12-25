@@ -157,6 +157,12 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
 - **Its life.** `ttl_s` (default 3600) bounds it. `idle_s` (default 900) without a command ends it. Every
   `RUN_SESSION_LEASE_CHECK_MS` (30 s) Run asks Bot whether the desk is still leased: a host that dropped it ends the
   session `host_lost`. A person holds `RUN_SESSIONS_PER_PERSON` (3) at once.
+- **Who hands over the desk.** `POST /sessions/:id/control/grant` gives control to the person, a guest, an AI or
+  nobody. With `RUN_SESSION_GRANT_OWNER_ONLY=1` only the person's own sign-in may call it: a first-party service acting
+  for them gets 403 `run.session.owner_only`, so an AI cannot grant itself a desk its person took back; its
+  `POST …/control/request` is then only recorded (`run.session.control_requested`) and never takes the desk, not even
+  once the person's 60 s hold has lapsed to nobody. Off by default
+  while Actor still grants through its service token when it opens a desk and when the person presses give back.
 - **Metering.** One `platform.usage-sample@1` per minute of desk time (`run:<session>:<minute>`, operation
   `browser.desk`, the last one the remainder) in `run_usage_outbox`, posted to Billing by the usage relay.
   Usage stops at the TTL or idle deadline even if cleanup runs late; the end timestamp records when Run finished ending the session.
@@ -205,6 +211,16 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   for: `requirements` (required by `run.job-read-result@1` and by placement), `placed_at` (`timings.placed_at`) and
   `cancel_requested` (a cancel of a placed or running job). `store.frameOf(record)` builds the frame body from the
   `platform.job@1` keys alone, and the dispatcher bridge validates it before anything is sent.
+- **Long arguments end.** Six hours after a job ended (and after its own ttl), each text argument over 4096 bytes
+  leaves its row and `args_ended` keeps its SHA-256 and size, so a repeat is still the same request
+  (`server/jobs/args-end.js`, every 10 minutes). That sweep skips jobs created before 2026-12-22 13:00 UTC; the
+  one-off `node scripts/backfill-args-end.js` (a dry run that counts them) and `--apply` (removes them with the same
+  statement, 50 rows at a time, safe to stop and run again) are for the operator to run by hand.
+- **A deleted account's jobs.** The job stays as the project's record, with the requester `user:deleted`, but its
+  `args` (what the person sent) do not: an ended job loses all of them, short ones too, in the erasure itself; one still
+  queued or running keeps them, since a node may need them, and loses them on the first sweep after it ends (every
+  10 minutes, `server/jobs/args-end.js`; jobs tombstoned earlier are found the same way). `args_ended` is then
+  `"erased"`, and a repeat of the job's idempotency key is `409 run.idempotency.conflict`.
 - **Cancelling.** A **queued** job was never sent anywhere: cancelled at once (`exit` stays null, usage stays 0). A
   **placed or running** job may be on a node this instant, so it is marked `cancel_requested`, Bot is asked for its
   `job_cancel` (once per job — Bot repeats it on every reconnect until the job ends — and the poller retries the
@@ -322,6 +338,14 @@ until Run has a product surface; the vhost below is installed then.
   `EnvironmentFile=/etc/openvibe/run.env`, `PORT=4920`.
 - `/api/health` and `/api/ready` are for the loopback caller; `/metrics` refuses anything that arrived through a
   proxy.
+- **Drain before an update** (off unless `RUN_DRAIN_FILE` is set, e.g. `/var/lib/openvibe/run/drain`): while that
+  file exists, `POST /api/v1/sessions`, `/jobs`, `/races` and `/workflows/:id/runs` answer 503 `run.draining` with
+  `Retry-After: 60` and the checks tick queues no Run job (its check jobs wait and are queued after the drain). A repeat of a job or session
+  already admitted, with the same idempotency key and body, still answers it (200), so a client that lost the first
+  answer finds its work. Open sessions and placed jobs carry on (commands, saving sign-ins, end, cancel), so a
+  person's desk and saved state are untouched. `/api/health` says `draining: true` at once and `drained: true` only
+  when no admission is still settling (`admissions_pending`). `touch` the file, wait for `drained: true` and for the
+  open work to finish, update, then `rm` it; no restart is needed for either.
 
 ## Deploy files
 
@@ -342,7 +366,7 @@ run that kind now (our own and shared nodes first, then the pools' providers' li
 Vast, RunPod, GPU.ai), cheapest first, with the pick and why any route cannot run.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.496.0
-- openvibe-sdk: v0.246.0
-- openvibe-shared: v4.518.0
+- openvibe-contracts: v0.501.0
+- openvibe-sdk: v0.247.0
+- openvibe-shared: v4.524.0
 <!-- versions:end -->
