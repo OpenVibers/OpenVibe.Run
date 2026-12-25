@@ -165,6 +165,18 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   closed; after the last try it says an operator has to close it, and Run logs the desk. The same holds when the lease
   check, the still or a command finds the host offline (Bot's 404 other than `bot.lease_not_found` keeps the lease): the
   session ends `host_lost` and its desk is kept for this cleanup. Only `bot.lease_not_found` counts as already closed.
+- **Desktops on OpenVibe's machines** (`RUN_DESKTOP_BILLING`, off). The person approves the most an hour they pay
+  (`POST /api/v1/sessions?approved_hour_nano=`, their own token only; a service acting for them gets 403
+  `run.session.consent_person_only`); without it no desktop goes to a machine that charges. Before the desk is leased
+  Run writes down the quote (their own `computer.hour`, never above the approved one, for the whole `ttl_s`), then asks
+  Billing for that hold with the same request every time, so a lost reply is replayed, never doubled; only a receipt
+  holding the full quote lets the desk start. Its own lane extends the hold while the session is open and stops a desk
+  whose hold Billing closed or cannot extend before it runs unpaid. When the session ends, the metered desk time is
+  settled (`computer-second@1`, never more than the hold) and Billing's own receipt is kept; an answer that is not one,
+  or a hold already closed, is kept `unresolved`. A settle Billing cannot take waits its own turn (5 s doubling to
+  15 min). The switch governs new holds only. Not enough Vibes ends it `failed` with the reason; Billing unreachable
+  keeps it `placing`; paying not open to the person yet runs it free. Your own machine and community hosts are not
+  charged here. [server/sessions/billing.js](server/sessions/billing.js).
 - **Events.** `run.session.started` and `run.session.ended`, in the transaction that records each.
 
 ## Jobs
@@ -198,6 +210,11 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   for: `requirements` (required by `run.job-read-result@1` and by placement), `placed_at` (`timings.placed_at`) and
   `cancel_requested` (a cancel of a placed or running job). `store.frameOf(record)` builds the frame body from the
   `platform.job@1` keys alone, and the dispatcher bridge validates it before anything is sent.
+- **A deleted account's jobs.** The job stays as the project's record, with the requester `user:deleted`, but its
+  `args` (what the person sent) do not: an ended job loses all of them, short ones too, in the erasure itself; one still
+  queued or running keeps them, since a node may need them, and loses them on the first sweep after it ends (every
+  10 minutes, `server/jobs/args-end.js`; jobs tombstoned earlier are found the same way). `args_ended` is then
+  `"erased"`, and a repeat of the job's idempotency key is `409 run.idempotency.conflict`.
 - **Cancelling.** A **queued** job was never sent anywhere: cancelled at once (`exit` stays null, usage stays 0). A
   **placed or running** job may be on a node this instant, so it is marked `cancel_requested`, Bot is asked for its
   `job_cancel` (once per job — Bot repeats it on every reconnect until the job ends — and the poller retries the
@@ -312,7 +329,7 @@ run that kind now (our own and shared nodes first, then the pools' providers' li
 Vast, RunPod, GPU.ai), cheapest first, with the pick and why any route cannot run.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.490.0
-- openvibe-sdk: v0.239.0
-- openvibe-shared: v4.495.0
+- openvibe-contracts: v0.497.0
+- openvibe-sdk: v0.246.0
+- openvibe-shared: v4.519.0
 <!-- versions:end -->
