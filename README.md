@@ -157,6 +157,12 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
 - **Its life.** `ttl_s` (default 3600) bounds it. `idle_s` (default 900) without a command ends it. Every
   `RUN_SESSION_LEASE_CHECK_MS` (30 s) Run asks Bot whether the desk is still leased: a host that dropped it ends the
   session `host_lost`. A person holds `RUN_SESSIONS_PER_PERSON` (3) at once.
+- **Who hands over the desk.** `POST /sessions/:id/control/grant` gives control to the person, a guest, an AI or
+  nobody. With `RUN_SESSION_GRANT_OWNER_ONLY=1` only the person's own sign-in may call it: a first-party service acting
+  for them gets 403 `run.session.owner_only`, so an AI cannot grant itself a desk its person took back; its
+  `POST …/control/request` is then only recorded (`run.session.control_requested`) and never takes the desk, not even
+  once the person's 60 s hold has lapsed to nobody. Off by default
+  while Actor still grants through its service token when it opens a desk and when the person presses give back.
 - **Metering.** One `platform.usage-sample@1` per minute of desk time (`run:<session>:<minute>`, operation
   `browser.desk`, the last one the remainder) in `run_usage_outbox`, posted to Billing by the usage relay.
   Usage stops at the TTL or idle deadline even if cleanup runs late; the end timestamp records when Run finished ending the session.
@@ -309,6 +315,14 @@ until Run has a product surface; the vhost below is installed then.
   `EnvironmentFile=/etc/openvibe/run.env`, `PORT=4920`.
 - `/api/health` and `/api/ready` are for the loopback caller; `/metrics` refuses anything that arrived through a
   proxy.
+- **Drain before an update** (off unless `RUN_DRAIN_FILE` is set, e.g. `/var/lib/openvibe/run/drain`): while that
+  file exists, `POST /api/v1/sessions`, `/jobs` and `/races` answer 503 `run.draining` with `Retry-After: 60` and the
+  checks tick queues no Run job (its check jobs wait and are queued after the drain). A repeat of a job or session
+  already admitted, with the same idempotency key and body, still answers it (200), so a client that lost the first
+  answer finds its work. Open sessions and placed jobs carry on (commands, saving sign-ins, end, cancel), so a
+  person's desk and saved state are untouched. `/api/health` says `draining: true` at once and `drained: true` only
+  when no admission is still settling (`admissions_pending`). `touch` the file, wait for `drained: true` and for the
+  open work to finish, update, then `rm` it; no restart is needed for either.
 
 ## Deploy files
 
@@ -329,7 +343,7 @@ run that kind now (our own and shared nodes first, then the pools' providers' li
 Vast, RunPod, GPU.ai), cheapest first, with the pick and why any route cannot run.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.499.0
+- openvibe-contracts: v0.501.0
 - openvibe-sdk: v0.247.0
-- openvibe-shared: v4.523.0
+- openvibe-shared: v4.524.0
 <!-- versions:end -->

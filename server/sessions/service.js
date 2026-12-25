@@ -25,6 +25,7 @@
  */
 const contracts = require('openvibe-contracts');
 const store = require('./store');
+const { createDrain } = require('../drain');
 const { parseOrigins } = require('./origins');
 const curtain = require('./curtain');
 const usage = require('../jobs/usage');
@@ -53,7 +54,7 @@ class SessionError extends Error {
     constructor(status, code, detail) { super(detail || code); this.status = status; this.code = code; this.detail = detail; }
 }
 
-function createSessions({ config, db, desks, outbox, now = () => Date.now(), log = console, broker = null, notifyFill = async () => {}, choices = null, billing = null }) {
+function createSessions({ config, db, desks, outbox, now = () => Date.now(), log = console, broker = null, notifyFill = async () => {}, choices = null, billing = null, drain = createDrain() }) {
     const placementChoices = choices || require('../placement-choices').createPlacementChoices({ db, now });
     const money = billing || require('./billing').createDesktopBilling({ config, db, now, log });
     const profiles = require('./profiles').createProfiles({ config, db, now, log });
@@ -109,7 +110,11 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     }
 
     // ── create, act, finish ───────────────────────────────────────────────────────────────────────────────────
-    async function create(owner, via, body, compute = {}) {
+    /** A new session is an admission: pending in the drain (server/drain.js) until its row is written or refused. */
+    function create(owner, via, body, compute = {}) {
+        return drain.admit(() => createAdmitted(owner, via, body, compute));
+    }
+    async function createAdmitted(owner, via, body, compute) {
         if (compute.pool && (typeof compute.pool !== 'string' || !/^[a-z0-9-]{1,40}$/.test(compute.pool))) throw new SessionError(422, 'run.compute.pool', 'invalid compute pool');
         const pool = compute.pool || null;
         const strategy = compute.strategy || null;
@@ -117,12 +122,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!['browser', 'kept-browser', 'throwaway'].includes(template)) throw new SessionError(422, 'run.session.template', 'template must be browser, kept-browser or throwaway');
         const actorId = compute.actor || null;
         if (actorId && !/^act_[0-9A-HJKMNP-TV-Z]{26}$/.test(actorId)) throw new SessionError(422, 'run.profile.invalid', 'Choose a valid Actor.');
-        if (template === 'kept-browser' && (!actorId || !profiles.enabled)) throw new SessionError(503, 'run.profile.unavailable', 'Saved sign-ins need an Actor and Run’s durable signing key.');
+        if (template === 'kept-browser' && !actorId) throw new SessionError(503, 'run.profile.unavailable', 'Saved sign-ins need an Actor and Run’s durable signing key.');
         if (actorId && template !== 'kept-browser') throw new SessionError(422, 'run.profile.invalid', 'An Actor uses a kept browser.');
         if (strategy && !require('openvibe-sdk/compute').STRATEGIES.includes(strategy)) throw new SessionError(422, 'run.compute.strategy', 'unknown compute strategy');
         if (strategy && !pool) throw new SessionError(422, 'run.compute.pool', 'a strategy requires a compute pool');
-        if (pool) { if (!broker) throw new SessionError(503, 'run.compute.off'); await broker.poolConfig(pool); }
-        if (Object.hasOwn(body, 'origins') && !cfg.originsEnabled) throw new SessionError(403, 'run.session.origins_disabled', 'Task origin boundaries are not enabled here yet.');
         let taskOrigins;
         try { taskOrigins = parseOrigins(body.origins); }
         catch (e) { throw new SessionError(422, 'run.session.invalid', e.message); }
@@ -139,13 +142,19 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const approvedHour = compute.approvedHour == null ? null : String(compute.approvedHour);
         if (approvedHour !== null && (kind !== 'desktop' || !require('./billing').validHour(approvedHour))) throw new SessionError(422, 'run.session.invalid', 'approved_hour_nano is the most an hour you pay for a desktop, in whole nano-USD');
         const digest = store.digestOf({ ...body, compute_pool: pool, compute_strategy: strategy, template, actor_id: actorId, ...(approvedHour !== null ? { approved_hour_nano: approvedHour } : {}) });
+        // A repeat of a session already made is the row's answer (or 409 for other work under its key) before anything
+        // that depends on Run's state now: a pool, the broker, saved sign-ins or origins being unavailable, or a drain.
+        const repeat = (earlier) => {
+            if (earlier.request_digest !== digest) throw new SessionError(409, 'run.idempotency.conflict', 'that idempotency key was used with another request');
+            return earlier;
+        };
         if (body.idempotency_key) {
-            const earlier = await db.maybe('SELECT * FROM run_sessions WHERE owner = $1 AND idempotency_key = $2 AND created_at > $3', [owner, body.idempotency_key, now() - 86_400_000]);
-            if (earlier) {
-                if (earlier.request_digest !== digest) throw new SessionError(409, 'run.idempotency.conflict', 'that idempotency key was used with another request');
-                return { row: await store.get(db, earlier.id), created: false };
-            }
+            const earlier = await db.maybe('SELECT * FROM run_sessions WHERE owner = $1 AND idempotency_key = $2', [owner, body.idempotency_key]);
+            if (earlier) return { row: await store.get(db, repeat(earlier).id), created: false };
         }
+        if (template === 'kept-browser' && !profiles.enabled) throw new SessionError(503, 'run.profile.unavailable', 'Saved sign-ins need an Actor and Run’s durable signing key.');
+        if (pool) { if (!broker) throw new SessionError(503, 'run.compute.off'); await broker.poolConfig(pool); }
+        if (Object.hasOwn(body, 'origins') && !cfg.originsEnabled) throw new SessionError(403, 'run.session.origins_disabled', 'Task origin boundaries are not enabled here yet.');
         if ((await store.openCount(db, owner)) >= maxOpen) throw new SessionError(429, 'run.session.limit', `at most ${maxOpen} sessions at once: end one first`);
         const at = now();
         const id = store.newSessionId();
@@ -158,9 +167,18 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             created_at: at, updated_at: at,
         };
         let out;
-        try { out = await store.insert(db, row); }
-        catch (e) { if (e.code === '23505' && actorId) throw new SessionError(409, 'run.profile.busy', 'This Actor already has an open computer.'); throw e; }
+        try {
+            out = await db.tx(async (t) => {
+                const made = await store.insert(t, row);
+                // While Run drains (server/drain.js) a new session is refused here, in the transaction that wrote its row and
+                // after the insert settled, so a drain that began while anything above awaited rolls the row back. A key
+                // another request took meanwhile is not new work: it is that row's repeat (or 409), drain or not.
+                if (made.created) drain.refuseNew();
+                return made;
+            });
+        } catch (e) { if (e.code === '23505' && actorId) throw new SessionError(409, 'run.profile.busy', 'This Actor already has an open computer.'); throw e; }
         if (!out.row && actorId) throw new SessionError(409, 'run.profile.busy', 'This Actor already has an open computer.');
+        if (!out.created && out.row) return { row: await store.get(db, repeat(out.row).id), created: false };
         if (out.created) setImmediate(() => { tick().catch((e) => log.warn(`[Run] session tick: ${e.message}`)); });
         return out;
     }
@@ -269,11 +287,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             return change(t, fresh, await expireLocked(t, fresh));
         });
     }
-    async function requestControl(row, actor) {
+    // take: false (RUN_SESSION_GRANT_OWNER_ONLY for an AI) only asks: the request is recorded, the lease never moves.
+    async function requestControl(row, actor, { take = true } = {}) {
         return changeControl(row, async (t, fresh, current) => {
             const target = actorHolder(actor, fresh);
             if (sameHolder(current.holder, target)) return current;
-            if (current.holder.kind !== 'nobody') {
+            if (current.holder.kind !== 'nobody' || !take) {
                 const prepared = outbox.events.prepare({ event_type: 'run.session.control_requested', version: 1, source: 'run', actor: ACTOR,
                     timestamp: new Date(now()).toISOString(), subject: { type: 'session', id: row.id }, visibility: 'internal', priority: 'low',
                     payload: { session_id: row.id, requester: target } }, { now: now() });

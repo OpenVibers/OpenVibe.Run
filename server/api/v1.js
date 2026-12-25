@@ -39,6 +39,7 @@ const contracts = require('openvibe-contracts');
 const { ids } = contracts;
 const { fail, iso, isJobId } = require('../util');
 const store = require('../jobs/store');
+const { createDrain } = require('../drain');
 const inputRefs = require('../jobs/input-refs');
 const startWaits = require('../jobs/start-waits');
 
@@ -121,7 +122,7 @@ function ticketResult({ ticket, expiresAtMs, expiresIn, streamUrl, jobId }) {
  * Every route is mounted with apiAuth.requireCapability('run.job.…') — exactly the capability of its
  * manifest — and the middleware of the app ran first, so req.principal is always resolved.
  */
-function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inputs = null, now = () => Date.now(), log = console }) {
+function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inputs = null, now = () => Date.now(), log = console, drain = createDrain() }) {
     const r = express.Router();
     const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
     /** The route's capability, from the token's grant list (openvibe-contracts capabilities.check). */
@@ -161,7 +162,9 @@ function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inpu
         const refs = inputRefs.recordOf(body.args, { projectId, requester, via });
         const at = now();
         startWaits.checkInputs(startsMs, refs, at);
-        const out = await db.tx(async (t) => {
+        // While Run drains for an update (server/drain.js) a new job is refused and its row rolled back; a repeat of a job
+        // already admitted (the same key and body) still answers that job, and the same key with other work is still 409.
+        const out = await drain.admit(() => db.tx(async (t) => {
             // Big inputs in the input store (server/jobs/input-refs.js): bytes already gone are refused before a row
             // exists, so the key stays free for the same request with fresh bytes. A repeat of a job already stored is
             // answered by that job, whatever became of its bytes since. Checked and inserted under the refs' lock, so
@@ -180,8 +183,9 @@ function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inpu
             // The queued event is written in the same transaction as the row (never for an idempotent repeat:
             // the row key run:<job id>:queued is already taken, and that replay is the row that exists).
             if (made.created) await events.queued(t, made.row, { traceparent: req.ov && req.ov.traceparent });
+            if (made.created) drain.refuseNew();
             return made;
-        });
+        }));
         // The job stays queued here; the dispatcher's poller places and sends it (server/dispatch/index.js
         // → server/jobs/poller.js), so a submit never waits on Network or Bot.
         if (out.created) stream.seed(out.row);
