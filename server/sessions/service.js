@@ -186,19 +186,23 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     async function finish(row, reason, detail = null, options = {}) {
         return row && row.actor_id ? profiles.lock(row.owner, row.actor_id, async () => finishLocked(await store.get(db, row.id), reason, detail, options)) : finishLocked(row, reason, detail, options);
     }
+    /** → true once Bot no longer holds this session's desk (ended, or another session's lease is there now). */
     async function releaseDesk(row) {
-        try { await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id }); }
-        catch (e) { log.warn(`[Run] session ${row.id}: the desk did not end cleanly (${e.code || e.message})`); }
+        try { await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id }); return true; }
+        catch (e) { log.warn(`[Run] session ${row.id}: the desk did not end cleanly (${e.code || e.message})`); return e.code === 'run.session.other_lease'; }
     }
-    async function finishLocked(row, reason, detail = null, { release = true, expectedLease = null, expectedPlacement = null } = {}) {
+    // retryRelease (scoped deletion): a running desk Bot did not confirm ending is queued for the durable desk cleanup
+    // (desk_cleanup_after, due now), so Run keeps the tuple and ends it later instead of forgetting it.
+    async function finishLocked(row, reason, detail = null, { release = true, save = true, retryRelease = false, expectedLease = null, expectedPlacement = null } = {}) {
         if (!row || row.state === 'ended') return row;
         if (expectedPlacement && (!samePlacement(row, expectedPlacement) || row.state !== expectedPlacement.state)) return row;
         const running = row.state === 'running';
+        let unreleased = false;
         if (release && running && row.machine && row.desk && desks.enabled) {
-            if (row.actor_id) {
+            if (row.actor_id && save) {
                 try { await saveProfile(row, true); } catch { detail = 'The last sign-in changes could not be saved; the earlier saved copy is kept.'; }
             }
-            await releaseDesk(row);
+            unreleased = !await releaseDesk(row);
         }
         const stopped = await db.tx(async (t) => {
             const fresh = await store.lock(t, row.id);
@@ -209,7 +213,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             const metered = await meter(t, ended, { final: true });
             // Stop may not have seen a POST which Bot has accepted but not answered. Preserve the
             // terminal tuple and arrange a delayed, durable cleanup as well as the immediate attempt.
-            const cleanupAt = release && fresh.state === 'starting' && fresh.machine && fresh.desk ? ended.ended_at + STARTING_STALE_MS : null;
+            const cleanupAt = release && fresh.state === 'starting' && fresh.machine && fresh.desk ? ended.ended_at + STARTING_STALE_MS
+                : retryRelease && unreleased && fresh.desk && samePlacement(fresh, row) ? ended.ended_at : null;
             const saved = await store.update(t, row.id, { state: 'ended', ended_at: ended.ended_at, end_reason: reason, end_detail: ended.end_detail, metered_minutes: metered, desk_cleanup_after: cleanupAt, updated_at: now() });
             stills.delete(row.id);
             await emit(t, saved, 'run.session.ended');
@@ -341,6 +346,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     }
     async function verifyController(t, fresh, expected, caller) {
         if (await t.maybe(fillActiveSql, [fresh.id])) throw fillActive();
+        // A person other than the owner drives the desk only while their share lasts: a command that passed the route's
+        // guest check before the share was deleted (scoped deletion) is not sent.
+        if (caller.kind === 'person' && caller.subject !== bare(fresh.owner)
+            && !await t.maybe('SELECT 1 FROM run_session_control_guests WHERE session_id = $1 AND subject = $2', [fresh.id, caller.subject])) throw noControl();
         const lease = leaseOf(fresh);
         if (!sameEpoch(lease, expected) || !sameHolder(lease.holder, caller) || expired(lease)) throw noControl();
     }
@@ -419,6 +428,17 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             if (row) { await profileCommand(row, 'profile_sign_out', { site }); await saveProfile(row, true); }
             await profiles.forget(owner, actorId, site);
             return { sites: await profiles.sites(owner, actorId) };
+        });
+    }
+
+    // Scoped deletion (server/sessions/deletion.js): under the lock a session of this agent takes to save or sign out,
+    // its open session stops without saving, then its saved sign-ins go. → { stopped, erased }
+    async function dropProfile(owner, actorId) {
+        return profiles.lock(owner, actorId, async (t) => {
+            const open = await t.maybe("SELECT id FROM run_sessions WHERE owner=$1 AND actor_id=$2 AND state<>'ended'", [owner, actorId]);
+            const ended = open ? await finishLocked(await store.get(db, open.id), 'ended', 'deleted by its person', { save: false, retryRelease: true }) : null;
+            const gone = await t.many('DELETE FROM run_actor_profiles WHERE owner=$1 AND actor_id=$2 RETURNING sealed', [owner, actorId]);
+            return { stopped: ended && ended.state === 'ended' ? 1 : 0, erased: gone.filter((r) => r.sealed).length };
         });
     }
 
@@ -848,7 +868,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     }
 
     return {
-        create, act, finish, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, tick, SessionError,
+        create, act, finish, dropProfile, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, tick, SessionError,
         createFillRequest, approveFill, decideFill, listFillRequests, getFillRequest,
         get: (id) => store.get(db, id),
         list: (owner, opts) => store.listOf(db, owner, opts),
