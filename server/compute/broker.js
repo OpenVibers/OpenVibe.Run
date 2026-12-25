@@ -13,6 +13,8 @@ const VIEW_BUDGET_MS=30000;
 // The trust classes Bot gives a desk host (OpenVibe.Bot server/api/desk-leases.js usable()). A host of any other class,
 // or none, is not one placement may choose: it is never a pool candidate, whatever label a fallback would give it.
 const BOT_TRUSTS=new Set(['user-owned','first-party','community']);
+// The start of a starting rental's last_error when more than one host carries its name and none was bound.
+const AMBIGUOUS='not bound: ';
 function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,adapters,nodeOffers=null,ownedOffers=null,log=console,choices=null}) {
  const cfg=config.compute || {pools:{},inventory:{},providers:{},operators:[],dry_run:true};
  const placementChoices=choices || require('../placement-choices').createPlacementChoices({db,now});
@@ -380,6 +382,9 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    }
   }
   if(!cfg.enabled || !cfg.owner || !desks.enabled) return;
+  // A rental bound since it was refused (by the operator, or by the release before this one, which never clears the
+  // note) no longer says it is not bound.
+  await db.query("UPDATE run_compute_rentals SET last_error=NULL WHERE machine IS NOT NULL AND starts_with(last_error,$1)",[AMBIGUOUS]);
   // strict: a reply that is not Bot's host list is a failed read, never "the pool has no free machine".
   let hosts; try {hosts=await desks.hosts(cfg.owner,'browser',{strict:true});} catch {return;}
   // Bot returns a name only for this authenticated owner's own machines. A community seller cannot
@@ -387,8 +392,25 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   for(const r of await live()) {
    if(r.state!=='starting' || r.machine || !r.remote_id)continue;
    const matches=hosts.filter(h=>h.trust==='user-owned' && h.name===r.id && h.online);
-   if(matches.length!==1)continue;
-   const updated=await db.maybe("UPDATE run_compute_rentals SET machine=$2,state='running' WHERE id=$1 AND machine IS NULL AND state='starting' RETURNING id",[r.id,matches[0].machine_id]);
+   if(matches.length>1) {
+    // More than one of the owner's machines carries this rental's name: binding either would be a guess, so none is
+    // bound. The rental says why (status().ambiguous, the compute page) and the journal says it once per set of
+    // machines, not every pass. It stays starting and is deleted at its deadline like any other unbound rental.
+    const machines=[...new Set(matches.map(h=>String(h.machine_id)))].sort();
+    const note=`${AMBIGUOUS}${matches.length} machines carry its name (${machines.join(', ')})`.slice(0,500);
+    // The note and its journal entry are one write: a failed entry leaves no note, so the next pass says it again.
+    await db.tx(async t=>{
+     const marked=await t.maybe("UPDATE run_compute_rentals SET last_error=$2 WHERE id=$1 AND machine IS NULL AND state='starting' AND last_error IS DISTINCT FROM $2 RETURNING id",[r.id,note]);
+     if(marked)await t.query('INSERT INTO run_compute_journal (at,event,rental,pool,detail) VALUES ($1,$2,$3,$4,$5)',[now(),'machine.bind_ambiguous',r.id,r.pool || null,JSON.stringify({machines,hosts:matches.length,source:'authenticated owner host label'})]);
+    });
+    continue;
+   }
+   if(!matches.length) {
+    // The twins are gone but none is left to bind: the rental no longer says it is ambiguous.
+    await db.query("UPDATE run_compute_rentals SET last_error=NULL WHERE id=$1 AND machine IS NULL AND state='starting' AND starts_with(last_error,$2)",[r.id,AMBIGUOUS]);
+    continue;
+   }
+   const updated=await db.maybe("UPDATE run_compute_rentals SET machine=$2,state='running',last_error=CASE WHEN starts_with(last_error,$3) THEN NULL ELSE last_error END WHERE id=$1 AND machine IS NULL AND state='starting' RETURNING id",[r.id,matches[0].machine_id,AMBIGUOUS]);
    if(updated)await journal('machine.bound',{machine:matches[0].machine_id,source:'authenticated owner host label'},r);
   }
 
@@ -508,6 +530,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   if(cfg.owner && desks.enabled) {try {machines=await inventory(await desks.hosts(cfg.owner),cfg.owner);} catch {machines=Object.entries(cfg.inventory).map(([id,v])=>({...v,id,health:'unknown'}));}}
   return {enabled:cfg.enabled,dry_run:cfg.dry_run,machines,pools:await Promise.all(Object.keys(cfg.pools).map(async id=>({id,...await poolConfig(id)}))),budgets,rentals,
    sessions:await db.many("SELECT machine,compute_pool,count(*)::int AS sessions FROM run_sessions WHERE state IN ('starting','running') GROUP BY machine,compute_pool"),
+   ambiguous:rentals.filter(r=>r.state==='starting' && !r.machine && String(r.last_error || '').startsWith(AMBIGUOUS)).map(r=>({rental:r.id,pool:r.pool,reason:r.last_error})),
    journal:await db.many('SELECT * FROM run_compute_journal ORDER BY id DESC LIMIT 100')};
  }
  // Hourly compute, offered (GET /api/v1/compute/offers, public): every route that could run a machine of a kind now,
@@ -588,7 +611,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
  return {decide,inventory,quotes,offers,reserve,provision,release,tick,status,poolConfig,
   async available(hosts){const blocked=new Set((await live()).filter(r=>['draining','releasing','uncertain'].includes(r.state)).map(r=>r.machine));return hosts.filter(h=>!blocked.has(h.machine_id));},
   async setStrategy(id,strategy){await poolConfig(id);if(!STRATEGIES.includes(strategy))throw Object.assign(new Error('invalid strategy'),{status:422});await db.query('INSERT INTO run_compute_pools (id,strategy) VALUES ($1,$2) ON CONFLICT(id) DO UPDATE SET strategy=EXCLUDED.strategy',[id,strategy]);await journal('strategy.changed',{strategy},{pool:id});},
-  async bind(id,machine){const r=await db.maybe("SELECT * FROM run_compute_rentals WHERE id=$1 AND state='starting'",[id]);if(!r)throw new Error('rental not starting');if(!cfg.inventory[machine] || cfg.inventory[machine].pool!==r.pool)throw new Error('machine must be in configured pool inventory');await db.query("UPDATE run_compute_rentals SET machine=$2,state='running' WHERE id=$1",[id,machine]);await journal('machine.bound',{machine},r);},
+  async bind(id,machine){const r=await db.maybe("SELECT * FROM run_compute_rentals WHERE id=$1 AND state='starting'",[id]);if(!r)throw new Error('rental not starting');if(!cfg.inventory[machine] || cfg.inventory[machine].pool!==r.pool)throw new Error('machine must be in configured pool inventory');await db.query("UPDATE run_compute_rentals SET machine=$2,state='running',last_error=CASE WHEN starts_with(last_error,$3) THEN NULL ELSE last_error END WHERE id=$1",[id,machine,AMBIGUOUS]);await journal('machine.bound',{machine},r);},
   attachSessions(fn){finish=fn;},
   attachJobs(fn){finishJobs=fn;},
   start(){if(!timer){timer=setInterval(()=>tick().catch(()=>log.warn('[Run] compute reconcile failed')),cfg.tick_ms || 30000);timer.unref?.();}},

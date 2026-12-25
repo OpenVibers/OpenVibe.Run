@@ -68,4 +68,7 @@ const {ids}=require('openvibe-contracts');
   assert.equal((await t.call('GET','/api/v1/compute?format=json')).status,403);
   console.log('compute offers: public, own nodes first, live quotes cheapest first, cached, nothing private: passed');
  } finally {await t.close();}
+ // Pooled keep-alive sockets to the stub Network outlive close() and hold the process open (~15 s under
+ // load measured); the work is done and flushed, so exit explicitly like checks.test.js's done() (MU-T1).
+ process.exit(0);
 })().catch(e=>{console.error(e);process.exit(1);});

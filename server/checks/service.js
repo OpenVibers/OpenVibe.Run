@@ -28,6 +28,7 @@ const { createGitHub } = require('./github');
 const { planWorkflows } = require('./planner');
 const { keyOf, seal, open } = require('./crypto');
 const views = require('./views');
+const { createDrain } = require('../drain');
 
 const TOKEN_MARGIN_MS = 5 * 60_000;
 const DELIVERY_TTL_MS = 7 * 24 * 3600_000;
@@ -68,7 +69,7 @@ function manifestFor({ baseUrl } = {}) {
  * createChecks({ config, db, jobsStore, events, now, fetchImpl, log, sso }) → the checks service.
  * `jobsStore` is server/jobs/store.js (mint, frameOf, …); `events` is server/jobs/events.js.
  */
-function createChecks({ config, db, jobsStore = null, events = null, now = () => Date.now(), fetchImpl = globalThis.fetch, log = console, userAuth = null, sso = null } = {}) {
+function createChecks({ config, db, jobsStore = null, events = null, now = () => Date.now(), fetchImpl = globalThis.fetch, log = console, userAuth = null, sso = null, drain = createDrain() } = {}) {
     const cfg = (config && config.checks) || {};
     const key = keyOf(cfg.secretsKey);
     const owners = (Array.isArray(cfg.owners) && cfg.owners.length ? cfg.owners : ['OpenVibers'])
@@ -373,8 +374,15 @@ function createChecks({ config, db, jobsStore = null, events = null, now = () =>
         return finishJob(plan, job, { conclusion: 'skipped', summary: `Skipped: ${reason}`, finishedAt: now() });
     }
 
-    /** Queue one waiting workflow job as a Run job (class code, openvibe-codes@1.0.0) in one transaction. */
-    async function queueJob(plan, job) {
+    /**
+     * Queue one waiting workflow job as a Run job (class code, openvibe-codes@1.0.0) in one transaction. The whole of
+     * it, from the claim to the release of a claim that minted nothing, is one admission (server/drain.js), so Run never
+     * reports drained while a claim is held or being given back.
+     */
+    function queueJob(plan, job) {
+        return drain.admit(() => queueJobAdmitted(plan, job));
+    }
+    async function queueJobAdmitted(plan, job) {
         const claimed = await store.claimQueue(db, job.id, now());
         if (!claimed) return null;
         const timeoutMs = Math.max(1, Number(claimed.timeout_minutes) || 30) * 60_000;
@@ -400,14 +408,22 @@ function createChecks({ config, db, jobsStore = null, events = null, now = () =>
         };
         const idempotencyKey = `checks:${claimed.id}:${Number(claimed.attempts) + 1}`;
         try {
+            // A Run job is new work: while Run drains for an update (server/drain.js) the mint is rolled back and the
+            // check job waits, to be queued by the first tick after the drain. The Run job this key already made is
+            // still linked, as an API repeat of an admitted job is still answered.
             const out = await db.tx(async (t) => {
                 const made = await jobsStore.mint(t, body, { projectId: project, requester: checksRequester, via: null, idempotencyKey, now: now() });
                 if (made.created && events) await events.queued(t, made.row, {});
                 await store.linkRunJob(t, claimed.id, made.row.id, now());
+                if (made.created) drain.refuseNew();
                 return made;
             });
             return out.row;
         } catch (e) {
+            if (e && e.code === 'run.draining') {
+                await store.releaseClaim(db, claimed.id, now()).catch(() => null);
+                return null;
+            }
             await store.resetJobToWaiting(db, claimed.id, now()).catch(() => null);
             log.warn(`[Run] checks: could not queue ${plan.repo} ${claimed.display_name} (${e.code || e.message})`);
             return null;
