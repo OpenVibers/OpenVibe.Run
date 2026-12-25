@@ -185,7 +185,8 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   scope: `view` (one person's share of one session), `session`, `task`, `workspace` (one agent's saved sign-ins),
   `agent` (its saved sign-ins and every session it ran) or `all` (only from their own sign-in). Run removes shares
   and stops desks before it erases, and answers what it revoked, erased and still `held` (a desk Bot is still
-  cleaning up, or for `all` a session opened while it ran; send the same request again later).
+  cleaning up, a desktop whose money Billing has not settled yet, or for `all` a session opened while it ran; send
+  the same request again later).
   Each deletion keeps a record in `run_deletions` from the moment it starts (`running`, then `done` or `failed`;
   `interrupted` if Run restarted under it), with only its scope, counts and times: no session, task, agent or person
   ids. A person who closed the page lists them; they are pruned after 30 days and erased with the account.

@@ -16,8 +16,11 @@
  *
  * A session whose desk Bot may still be finishing (desk_cleanup_after) keeps its row until that cleanup has run: the
  * record names it under `held` (reason `desk_cleanup`) and says `complete: false`, and the same request later finishes
- * it. For `all`, a session opened after the deletion stopped the others is held the same way (reason `open`). Desk time already
- * queued for Billing stays, as with account deletion: it is the money record.
+ * it. For `all`, a session opened after the deletion stopped the others is held the same way (reason `open`). A desktop
+ * whose money Billing has not settled yet (billing_state quoted or held, server/sessions/billing.js) keeps its row too
+ * (reason `billing`): settleDue retries the settle or release from that row, and erasing it would leave the minutes
+ * used uncharged and the person's hold never given back. Desk time already queued for Billing stays, as with account
+ * deletion: it is the money record.
  *
  * Each request that passes the checks keeps a record in run_deletions before it starts, so a person who closed the
  * page can list it later (`list`): `running` until it ends, then `done` with its counts, or `failed`. The stored
@@ -37,6 +40,8 @@ const DELETED = 'deleted by its person';
 const KEEP_MS = 30 * 24 * 3600 * 1000;      // records older than this are pruned
 const STALE_MS = 15 * 60 * 1000;            // a record still `running` after this was cut short (Run restarted)
 const LIST_MAX = 20;
+// The row may go: the session has ended, Bot no longer holds its desk, and Billing has settled (or never had) its money.
+const ERASABLE = "state = 'ended' AND desk_cleanup_after IS NULL AND (billing_state IS NULL OR billing_state NOT IN ('quoted', 'held'))";
 
 class DeletionError extends Error {
     constructor(status, code, detail) { super(detail); this.status = status; this.code = code; this.detail = detail; }
@@ -81,10 +86,11 @@ function createDeletion({ db, sessions, now = () => Date.now(), log = console })
         }
         rec.add('run_session_actions', await db.exec('DELETE FROM run_session_actions WHERE session_id = $1', [row.id]));
         rec.add('run_session_fill_requests', await db.exec('DELETE FROM run_session_fill_requests WHERE session_id = $1', [row.id]));
-        const gone = await db.exec("DELETE FROM run_sessions WHERE id = $1 AND owner = $2 AND state = 'ended' AND desk_cleanup_after IS NULL", [row.id, row.owner]);
-        if (gone) rec.add('run_sessions', gone);
-        // Not erased: held while its desk cleanup is due, unless another request erased it meanwhile.
-        else if (await db.maybe('SELECT id FROM run_sessions WHERE id = $1', [row.id])) rec.held.push({ session_id: row.id, reason: 'desk_cleanup' });
+        const gone = await db.exec(`DELETE FROM run_sessions WHERE id = $1 AND owner = $2 AND ${ERASABLE}`, [row.id, row.owner]);
+        if (gone) { rec.add('run_sessions', gone); return; }
+        // Not erased: held while its desk cleanup is due or its money unsettled, unless another request erased it meanwhile.
+        const kept = await db.maybe('SELECT state, desk_cleanup_after FROM run_sessions WHERE id = $1', [row.id]);
+        if (kept) rec.held.push({ session_id: row.id, reason: kept.state === 'ended' && kept.desk_cleanup_after == null ? 'billing' : 'desk_cleanup' });
     }
 
     async function sessionsWhere(owner, column, value) {
@@ -177,8 +183,8 @@ function createDeletion({ db, sessions, now = () => Date.now(), log = console })
             // A session opened while those stopped is stopped now too; a desk Bot may still be starting or holding keeps
             // its session row (and with it the cleanup that ends the desk): what it left is erased now, the row when the
             // same request comes again.
-            await each((await db.many("SELECT id FROM run_sessions WHERE owner = $1 AND (state <> 'ended' OR desk_cleanup_after IS NOT NULL) ORDER BY created_at", [owner])).map((r) => r.id), false);
-            rec.add('run_sessions', await db.exec("DELETE FROM run_sessions WHERE owner = $1 AND state = 'ended' AND desk_cleanup_after IS NULL", [owner]));
+            await each((await db.many(`SELECT id FROM run_sessions WHERE owner = $1 AND NOT (${ERASABLE}) ORDER BY created_at`, [owner])).map((r) => r.id), false);
+            rec.add('run_sessions', await db.exec(`DELETE FROM run_sessions WHERE owner = $1 AND ${ERASABLE}`, [owner]));
             // One opened after that is not erased under its running desk: it is held, and the same request stops it.
             for (const { id } of await db.many("SELECT id FROM run_sessions WHERE owner = $1 AND state <> 'ended' ORDER BY created_at", [owner])) {
                 if (!rec.held.some((h) => h.session_id === id)) rec.held.push({ session_id: id, reason: 'open' });
