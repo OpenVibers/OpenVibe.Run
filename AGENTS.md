@@ -96,7 +96,8 @@ request and every answer; errors are RFC 9457 problem+json.
 Jobs: `POST /api/v1/jobs` (201/200 idempotent), `GET /jobs/:id`, `GET /jobs`, `POST /jobs/:id/cancel`,
 `POST /jobs/:id/stream/ticket`, `GET /jobs/:id/stream?ticket=…` (SSE; Bearer with `run.job.stream` also allowed),
 `GET /admin/jobs`. Sessions: `POST /api/v1/sessions`, `GET /sessions`, `GET /sessions/:id`,
-`POST /sessions/:id/commands`, `POST /sessions/:id/end`. Compute (operator, signed-in user in
+`POST /sessions/:id/commands`, `POST /sessions/:id/end`. A person's own workflows (off unless
+`RUN_WORKFLOW_SUBMISSIONS=on`): `POST|GET /api/v1/workflows/submissions`, reviewed by `server/plays/create.js` `review()`. Compute (operator, signed-in user in
 `RUN_COMPUTE_OPERATORS`/owner, same-origin writes): `/api/v1/compute`, `/compute/pools/:pool/quotes`,
 `POST /compute/pools/:pool/strategy`, `POST /compute/rentals/:id/bind`. Machine: `/api/health`, `/api/ready`,
 `/release.json`, `/metrics` (direct loopback only).

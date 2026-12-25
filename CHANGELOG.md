@@ -6,6 +6,14 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Added
 
+- A person's own creation workflows (plan new 337): `POST /api/v1/workflows/submissions` takes `{ play, blueprint,
+  destination }` from a person (a first-party service acting for them), runs the same `review()` OpenVibe's Blog post
+  workflow passes, and answers its result: 201 with `review` when it passes, 422 `run.workflow_review_failed` with
+  `review.errors` when it does not (nothing kept). Both documents must name the person as author (422
+  `run.workflow_not_yours`), Run's own ids are taken (409), and a play version never changes (the same again is 200,
+  other documents 409). `GET /api/v1/workflows/submissions` lists the person's own that pass review today, through the
+  same project and service only; nothing is public. Off unless `RUN_WORKFLOW_SUBMISSIONS=on`; exported and erased with
+  the account (migration 0044).
 - Input refs (plan-captions-1223, step 2): a job argument sent to `POST /api/v1/jobs` whose `ref` is one the input store mints
   (`ji_` and 32 lowercase hex) and that has a `sha256` and a `bytes`, which must be openvibe-sdk/job-inputs `put()`'s descriptor (`{ ref, sha256, bytes, type }`,
   with or without its `expires_at`, no other key, each value of its own type, or 422), names bytes in the short-lived
