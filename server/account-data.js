@@ -12,6 +12,8 @@
  *   requester becomes `user:deleted`, so the job no longer leads to a person, and its arguments (what the person sent:
  *   a prompt, a clip) are removed: now for a job that has ended, on the first sweep after its end for one that has not
  *   (server/jobs/args-end.js), since a node may still be running it.
+ * - the races they started (run_races.requester, server/races/): the race holds their prompt, so the export carries
+ *   it and deletion removes the race; its child jobs are their jobs above.
  *
  * Telemetry samples that name a person are covered by the SDK itself (telemetry.json, then subject NULL).
  */
@@ -32,6 +34,13 @@ const TABLES = [
     // Placement A1's learned counts: plain weights per option key and step kind, never text. Exported and erased with
     // the person.
     { table: 'placement_outcomes', subject: 'person_id', file: 'placement-outcomes.json', order: 'updated_at' },
+    // The races they started (server/races/): the prompt is what they sent, kept here beside the child jobs that carry
+    // it in their args, so it leaves with them as those args do (server/jobs/args-end.js). The sides are left out of
+    // the export: an unjudged race's entrants are blind, even to its starter.
+    {
+        table: 'run_races', subject: 'requester', value: (usr) => `user:${usr}`, file: 'races.json', order: 'created_at',
+        columns: ['id', 'project_id', 'kind', 'prompt', 'budget', 'judgement', 'judged_at', 'created_at', 'updated_at'], erase: 'delete',
+    },
     // The jobs are handled by the service itself (the requester is tombstoned, not deleted), so they are not in the
     // table map; they are listed as covered in the test's guard.
 ];
