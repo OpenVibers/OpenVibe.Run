@@ -69,7 +69,10 @@ function createApp(opts = {}) {
     // Run cannot mint the Bot token — and nothing runs until server/index.js calls its start().
     // Whose machines run a person's work (12-13): official only until they choose community machines too. One instance
     // for the API, the sessions and the job placement, so a change is seen at once everywhere.
-    const placementChoices = require('./placement-choices').createPlacementChoices({ db, now });
+    // Contributor terms offer only the person's own machines, read afresh from the list the job placer reads, offline
+    // ones included (the dispatcher is made below; it is asked only when a save is checked).
+    const placementChoices = require('./placement-choices').createPlacementChoices({ db, now,
+        ownedMachines: () => (typeof dispatch.ownedOffers === 'function' ? dispatch.ownedOffers({ maxAgeMs: 0, withDown: true }) : []) });
     // The input store of jobs' big inputs (server/jobs/input-refs.js; openvibe-sdk/job-inputs once it is pinned).
     // Absent: refs pass through unchecked and the store's own lifetime removes the bytes.
     const inputs = opts.inputs || null;
@@ -95,7 +98,9 @@ function createApp(opts = {}) {
     const broker = opts.broker || require('./compute/broker').createBroker({ config, db, desks, now, fetchImpl, log, choices: placementChoices, ...(opts.computeAdapters ? { adapters: opts.computeAdapters } : {}),
         nodeOffers: opts.nodeOffers || (typeof dispatch.nodeOffers === 'function' ? () => dispatch.nodeOffers() : null),
         ownedOffers: opts.ownedOffers || (typeof dispatch.ownedOffers === 'function' ? () => dispatch.ownedOffers() : null) });
-    const sessions = opts.sessions || createSessions({ config, db, desks, outbox, now, log, broker, notifyFill: fillNotifier.notify, choices: placementChoices });
+    // A desktop on OpenVibe's machines: held and settled at Billing (RUN_DESKTOP_BILLING, off by default).
+    const desktopBilling = opts.desktopBilling || require('./sessions/billing').createDesktopBilling({ config, db, fetchImpl, now, log });
+    const sessions = opts.sessions || createSessions({ config, db, desks, outbox, now, log, broker, notifyFill: fillNotifier.notify, choices: placementChoices, billing: desktopBilling });
     broker.attachSessions(async (id) => { const row = await sessions.get(id); if (row) await sessions.finish(row, 'ttl', 'compute rental budget exhausted'); });
     broker.attachJobs(async (machine) => {
         const jobs = require('./jobs/store');

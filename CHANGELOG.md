@@ -14,6 +14,14 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   other documents 409). `GET /api/v1/workflows/submissions` lists the person's own that pass review today, through the
   same project and service only; nothing is public. Off unless `RUN_WORKFLOW_SUBMISSIONS=on`; exported and erased with
   the account (migration 0044).
+- Contributor terms offer only your own machines (follow-up of plan new 339): `PUT /api/v1/me/contributor` with
+  `enabled: true` checks each listed machine against Network's internal list of user-owned machines, the list job
+  placement reads, read afresh. A machine that is not yours is 422 `run.contributor.not_your_machine`, naming the
+  machine but never whose it is; an offline machine of yours still counts (Run reads Network's machines marked down too, never into placement's list). A list that cannot be read is 503
+  `run.contributor.check_unavailable` and saves nothing. Turning the offer off needs no check. A save that was checking
+  when a newer save landed (an "off") is 409 `run.contributor.changed`, so the "off" stays; the same document sent
+  twice at once is one save. `inForce(subject)` gives the terms an enforcer may use: only the machines the person owns
+  now, terms saved before this check included, and off when none is left. Nothing reads the terms yet.
 - Input refs (plan-captions-1223, step 2): a job argument sent to `POST /api/v1/jobs` whose `ref` is one the input store mints
   (`ji_` and 32 lowercase hex) and that has a `sha256` and a `bytes`, which must be openvibe-sdk/job-inputs `put()`'s descriptor (`{ ref, sha256, bytes, type }`,
   with or without its `expires_at`, no other key, each value of its own type, or 422), names bytes in the short-lived
@@ -105,6 +113,13 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Changed
 
+- Deleting an account now removes the arguments of the person's jobs, not only their name on them: an ended job
+  loses every argument (short ones too, so no guessable hash is kept) in the erasure; a queued or running one keeps
+  them until it ends, then the 10-minute sweep removes them, as it does for jobs tombstoned before this change
+  (migration 0043, an index). A repeat of such a job's idempotency key is a 409, since nothing is left to compare it to.
+  The races the person started (`run_races`, which holds the prompt beside the child jobs' args) are exported
+  (`races.json`, without the blind sides) and deleted with the account; until now they kept the prompt and the
+  person's id for good.
 - `GET /api/v1/me/placement` no longer answers a failed database read as "official only, never chosen": it is an
   error, the failure is not cached for 30 s, and the person's real choice is back on the next read. `PUT` answers
   the choice it wrote. Placement still treats a failed read as official machines only. A read that was out while the

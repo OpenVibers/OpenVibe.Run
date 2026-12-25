@@ -24,10 +24,11 @@
 const { createContributorChoices } = require('./contributor-choices');
 const SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 
-function createPlacementChoices({ db, now = () => Date.now(), ttlMs = 30_000 }) {
+function createPlacementChoices({ db, now = () => Date.now(), ttlMs = 30_000, ownedMachines = null }) {
     const cache = new Map();
     let writes = 0;   // bumped as each save starts and ends: a read that overlapped one is answered, not cached
-    const contributors = createContributorChoices({ db, now });
+    // Contributor terms name only the person's own machines: ownedMachines() is Network's internal user-owned list.
+    const contributors = createContributorChoices({ db, now, ownedMachines });
     // strict: a read that fails throws instead of answering "official machines only" (the compute autoscaler must not
     // rent a machine because a choice could not be read); placement keeps the safe answer.
     // fresh: past the cache, as the database has it now (the autoscaler's recount right before a purchase).
