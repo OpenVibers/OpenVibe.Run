@@ -9,7 +9,9 @@
  *
  *   GET /api/v1/me/contributor        { enabled, machines, kinds, models, hours, concurrency, price, audience, group,
  *                                       verification, updated_at, explain }   closed defaults until saved
- *   PUT /api/v1/me/contributor        the same complete document; 422 run.contributor.invalid on bad terms
+ *   PUT /api/v1/me/contributor        the same complete document; 422 run.contributor.invalid on bad terms,
+ *                                       422 run.contributor.not_your_machine, 409 run.contributor.changed,
+ *                                       503 run.contributor.check_unavailable (nothing saved)
  */
 const express = require('express');
 const { http } = require('openvibe-contracts');
@@ -34,7 +36,7 @@ function placementRouter({ choices }) {
     const out = (v) => ({ community: v.community, official_only: !v.community, updated_at: v.updated_at, explain: EXPLAIN });
     r.get('/me/placement', async (req, res, next) => {
         const s = person(req, res); if (!s) return;
-        try { res.json(out(await choices.get(s))); } catch (e) { next(e); }
+        try { res.json(out(await choices.get(s, { strict: true }))); } catch (e) { next(e); }
     });
     r.put('/me/placement', async (req, res, next) => {
         const s = person(req, res); if (!s) return;
@@ -49,7 +51,7 @@ function placementRouter({ choices }) {
         const s = contributorPerson(req, res); if (!s) return;
         try { res.json(withExplain(await contributors.set(s, req.body))); }
         catch (e) {
-            if (e && (e.status === 422 || e.status === 403)) return http.sendProblem(res, e.status, e.code || 'run.contributor.invalid', { detail: e.message, ctx: req.ov });
+            if (e && [403, 409, 422, 503].includes(e.status)) return http.sendProblem(res, e.status, e.code || 'run.contributor.invalid', { detail: e.message, ctx: req.ov });
             next(e);
         }
     });

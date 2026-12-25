@@ -122,11 +122,30 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         ? createServiceTokenClient({ tokenUrl: `${config.network.internalUrl}/oauth/token`, clientId, clientSecret, audience: 'openvibe.network', scope: 'network.registry.read', fetch: fetchImpl, now })
         : null;
     let owned = { at: 0, offers: [] };
-    /** Every live user-owned node offer that names its owner, from the internal list, cached like the public ones. */
-    async function ownedOffers({ maxAgeMs = offersTtlMs } = {}) {
+    /**
+     * Every live user-owned node offer that names its owner, from the internal list, cached like the public ones.
+     * withDown: who owns which machine, offline ones too (contributor terms): Network leaves an offer marked down out
+     * of that list unless asked for status=down, so both are read, always afresh and never into the cache, which
+     * placement keeps to the machines that are not down.
+     */
+    async function ownedOffers({ maxAgeMs = offersTtlMs, withDown = false } = {}) {
         if (!registryTokens) return [];
-        if (owned.at && now() - owned.at < maxAgeMs) return owned.offers;
         const href = `${config.network.internalUrl}/internal/resources?kind=node&trust=user-owned`;
+        if (withDown) {
+            const [live, down] = await Promise.all([readOwned(href), readOwned(`${href}&status=down`)]);
+            // A machine on the live list is whoever that list names; a down one only when its offers agree on the owner.
+            const isLive = new Set(live.map((o) => o.node_id));
+            const owners = new Map();
+            for (const o of down) if (!isLive.has(o.node_id)) owners.set(o.node_id, (owners.get(o.node_id) || new Set()).add(o.owner));
+            return [...live, ...down.filter((o) => !isLive.has(o.node_id) && owners.get(o.node_id).size === 1)];
+        }
+        if (owned.at && now() - owned.at < maxAgeMs) return owned.offers;
+        const good = await readOwned(href);
+        owned = { at: now(), offers: good };
+        return good;
+    }
+    /** One read of the internal user-owned list: its offers that match the contract and name their owner. */
+    async function readOwned(href) {
         let res;
         try {
             res = await fetchImpl(href, { headers: { Accept: 'application/json', ...(await registryTokens.authHeaders()) }, signal: AbortSignal.timeout(timeoutMs) });
@@ -145,7 +164,6 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
             }
             return o.trust === 'user-owned' && typeof o.owner === 'string' && o.kind === 'node' && typeof o.node_id === 'string' && o.node_id.length > 0;
         });
-        owned = { at: now(), offers: good };
         return good;
     }
 
@@ -211,8 +229,16 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
             const person = personOf(requester);
             if (!person || offer.owner !== person) return { ok: false, code: 'run.job.node_offline', detail: `machine ${nodeId} is not one of yours` };
         }
-        if (offer.trust === 'community' && !(await placementChoices.allowsCommunity(personOf(requester)))) {
-            return { ok: false, code: 'run.job.community_off', detail: `machine ${nodeId} is a community machine; turn on community machines to use it` };
+        if (offer.trust === 'community') {
+            // A failed read of the person's choice is not "community off": nothing is decided, it is a retry.
+            const person = personOf(requester);
+            let community = false;
+            if (person) {
+                try { community = (await placementChoices.get(person, { strict: true })).community; } catch (e) {
+                    throw new PlacementError('run.placement.unavailable', 'Run could not read the person\'s choice of machines');
+                }
+            }
+            if (!community) return { ok: false, code: 'run.job.community_off', detail: `machine ${nodeId} is a community machine; turn on community machines to use it` };
         }
         if (!(offer.capabilities || []).includes(want)) return { ok: false, code: 'run.job.worker_failed', detail: `machine ${nodeId} does not run ${runtimeClass} jobs` };
         if (!offer.health || offer.health.status !== 'up') return { ok: false, code: 'run.job.node_offline', detail: `machine ${nodeId} is not connected` };
@@ -386,6 +412,7 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         choose,
         pinStatus,
         offers,
+        ownedOffers,
         workerCapability,
         status: () => {
             const cache = caches.get('node') || { at: 0, fetched: 0 };
