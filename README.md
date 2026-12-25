@@ -162,7 +162,9 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   Usage stops at the TTL or idle deadline even if cleanup runs late; the end timestamp records when Run finished ending the session.
 - **Closing the desk.** A desk Bot does not confirm closed when its session stops is kept and tried again six times,
   each wait twice the last (1 to 15 minutes). Until it closes, the session's `end.detail` says the desk is still being
-  closed; after the last try it says an operator has to close it, and Run logs the desk.
+  closed; after the last try it says an operator has to close it, and Run logs the desk. The same holds when the lease
+  check, the still or a command finds the host offline (Bot's 404 other than `bot.lease_not_found` keeps the lease): the
+  session ends `host_lost` and its desk is kept for this cleanup. Only `bot.lease_not_found` counts as already closed.
 - **Desktops on OpenVibe's machines** (`RUN_DESKTOP_BILLING`, off). The person approves the most an hour they pay
   (`POST /api/v1/sessions?approved_hour_nano=`, their own token only; a service acting for them gets 403
   `run.session.consent_person_only`); without it no desktop goes to a machine that charges. Before the desk is leased
@@ -208,6 +210,11 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   for: `requirements` (required by `run.job-read-result@1` and by placement), `placed_at` (`timings.placed_at`) and
   `cancel_requested` (a cancel of a placed or running job). `store.frameOf(record)` builds the frame body from the
   `platform.job@1` keys alone, and the dispatcher bridge validates it before anything is sent.
+- **A deleted account's jobs.** The job stays as the project's record, with the requester `user:deleted`, but its
+  `args` (what the person sent) do not: an ended job loses all of them, short ones too, in the erasure itself; one still
+  queued or running keeps them, since a node may need them, and loses them on the first sweep after it ends (every
+  10 minutes, `server/jobs/args-end.js`; jobs tombstoned earlier are found the same way). `args_ended` is then
+  `"erased"`, and a repeat of the job's idempotency key is `409 run.idempotency.conflict`.
 - **Cancelling.** A **queued** job was never sent anywhere: cancelled at once (`exit` stays null, usage stays 0). A
   **placed or running** job may be on a node this instant, so it is marked `cancel_requested`, Bot is asked for its
   `job_cancel` (once per job — Bot repeats it on every reconnect until the job ends — and the poller retries the
@@ -322,7 +329,7 @@ run that kind now (our own and shared nodes first, then the pools' providers' li
 Vast, RunPod, GPU.ai), cheapest first, with the pick and why any route cannot run.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.496.0
+- openvibe-contracts: v0.497.0
 - openvibe-sdk: v0.246.0
-- openvibe-shared: v4.518.0
+- openvibe-shared: v4.519.0
 <!-- versions:end -->
