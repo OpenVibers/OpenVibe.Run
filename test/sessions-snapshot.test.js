@@ -278,6 +278,25 @@ const { boot, check, done } = require('./helpers/app');
             await must('POST', `/sessions/${latest.id}/end`, { token: owner.token, body: {} });
         });
 
+        await check('a restored desktop carries no old price approval; only the person approves one, as on POST /sessions', async () => {
+            const hour = '120000000';
+            const desk = await must('POST', `/sessions?approved_hour_nano=${hour}`, { token: owner.token, body: { kind: 'desktop' } }, 201);
+            assert.equal(String((await sessions.get(desk.id)).billing_max_hour_nano), hour);
+            await must('POST', `/sessions/${desk.id}/snapshot`, { token: owner.token, body: {} }, 201);
+            const svc = { token: t.network.signService({ sub: 'svc:actor', cap: ['run.session.create', 'run.session.control'] }), headers: { 'X-OV-Subject': subject } };
+            const denied = await call('POST', `/sessions/${desk.id}/snapshot/restore?approved_hour_nano=${hour}`, { ...svc, body: {} });
+            assert.equal(denied.status, 403, denied.text);
+            assert.equal(denied.json.code, 'run.session.consent_person_only');
+            const bad = await call('POST', `/sessions/${desk.id}/snapshot/restore?approved_hour_nano=a&approved_hour_nano=b`, { token: owner.token, body: {} });
+            assert.equal(bad.status, 422, bad.text);
+            const unapproved = await must('POST', `/sessions/${desk.id}/snapshot/restore`, { ...svc, body: {} }, 201);
+            assert.equal((await sessions.get(unapproved.id)).billing_max_hour_nano, null, 'the old session\'s approval is not carried over');
+            await must('POST', `/sessions/${unapproved.id}/end`, { token: owner.token, body: {} });
+            const approved = await must('POST', `/sessions/${desk.id}/snapshot/restore?approved_hour_nano=${hour}`, { token: owner.token, body: {} }, 201);
+            assert.equal(String((await sessions.get(approved.id)).billing_max_hour_nano), hour);
+            for (const id of [desk.id, approved.id]) await must('POST', `/sessions/${id}/end`, { token: owner.token, body: {} });
+        });
+
         await check('without the durable key an Actor snapshot stays unavailable; metadata needs no key', async () => {
             const off = await boot({ appOpts: { desks }, env: { RUN_STREAM_PRIVATE_KEY: '' } });
             try {

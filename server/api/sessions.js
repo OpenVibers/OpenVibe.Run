@@ -4,7 +4,9 @@
  * Run sessions' API (contracts 0.223.0, the Desks plan's D6), under /api/v1 behind api/auth.js:
  *
  *   POST /api/v1/sessions                    run.session.create   run.session-create-request@1 → 201 run.session@1 (200 for
- *                                                                 an idempotent repeat)
+ *                                                                 an idempotent repeat); ?approved_hour_nano= the most an
+ *                                                                 hour a desktop on OpenVibe's machines may cost (the
+ *                                                                 person's own token only, server/sessions/billing.js)
  *   GET  /api/v1/sessions                    run.session.read     ?state=running|ended|all&task_id=&limit=&cursor= → run.session-list-result@1
  *   GET  /api/v1/sessions/:id                run.session.read     → run.session@1
  *   POST /api/v1/sessions/:id/commands       run.session.control  run.session-control-request@1 → run.session-control-result@1
@@ -14,7 +16,8 @@
  *   POST /api/v1/sessions/:id/curtain        run.session.control  { up } → run.session@1
  *   GET  /api/v1/sessions/:id/snapshot       run.session.read     → { available, snapshot, snapshots } (E2)
  *   POST /api/v1/sessions/:id/snapshot       run.session.control  → 201 { snapshot }
- *   POST /api/v1/sessions/:id/snapshot/restore run.session.create   { snapshot_id? } → 201 run.session@1 + snapshot
+ *   POST /api/v1/sessions/:id/snapshot/restore run.session.create   { snapshot_id? } → 201 run.session@1 + snapshot;
+ *                                                                 ?approved_hour_nano= as on POST /sessions (person only)
  *
  * The still is the one exception to this API's "401 for a signed-out caller": anyone who is not the session's person,
  * or a first-party service holding run.session.read and naming them, gets the same 404 as a session that does not
@@ -86,7 +89,12 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
     r.post('/sessions', wrap(async (req, res) => {
         const w = who(req, res, 'run.session.create');
         if (!w) return;
-        const { row, created } = await sessions.create(w.owner, w.via, req.body && typeof req.body === 'object' ? req.body : {}, { pool: req.query.pool, strategy: req.query.strategy, template: req.query.template, actor: req.query.actor });
+        // A desktop on OpenVibe's machines spends the person's own Vibes: only the person approves its price, with
+        // their own token. A service acting for them (an AI among them) never says yes to spending for them.
+        const approvedHour = req.query.approved_hour_nano;
+        if (approvedHour !== undefined && w.actor.kind !== 'person') return problem(res, req, 403, 'run.session.consent_person_only', 'only the person approves what a desktop costs them, with their own sign-in');
+        if (approvedHour !== undefined && typeof approvedHour !== 'string') return problem(res, req, 422, 'run.session.invalid', 'approved_hour_nano is one whole number of nano-USD an hour');
+        const { row, created } = await sessions.create(w.owner, w.via, req.body && typeof req.body === 'object' ? req.body : {}, { pool: req.query.pool, strategy: req.query.strategy, template: req.query.template, actor: req.query.actor, approvedHour });
         res.status(created ? 201 : 200).json(sessions.present(row));
     }));
     r.get('/actor-profiles/:actor/sites', wrap(async (req, res) => {
@@ -175,10 +183,16 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null }) {
     }));
     // Restore opens a new (billable) session, so it needs the create scope, not merely control of the old one.
     r.post('/sessions/:id/snapshot/restore', wrap(async (req, res) => {
+        // A restored desktop is a new desktop: the old session's approval is not carried over, and only the person
+        // approves its price (?approved_hour_nano=, their own token), as on POST /sessions.
         const caller = who(req, res, 'run.session.create');
+        if (!caller) return;
+        const approvedHour = req.query.approved_hour_nano;
+        if (approvedHour !== undefined && caller.actor.kind !== 'person') return problem(res, req, 403, 'run.session.consent_person_only', 'only the person approves what a desktop costs them, with their own sign-in');
+        if (approvedHour !== undefined && typeof approvedHour !== 'string') return problem(res, req, 422, 'run.session.invalid', 'approved_hour_nano is one whole number of nano-USD an hour');
         const row = await sessionFor(req, res, caller);
         if (!row) return;
-        const out = await sessions.restoreSnapshot(row, req.body && typeof req.body === 'object' ? req.body.snapshot_id : undefined, caller.via);
+        const out = await sessions.restoreSnapshot(row, req.body && typeof req.body === 'object' ? req.body.snapshot_id : undefined, caller.via, { approvedHour });
         res.status(out.created === false ? 200 : 201).json({ ...sessions.present(out.row), snapshot: out.snapshot });
     }));
     r.post('/sessions/:id/control/grant', wrap(async (req, res) => {
