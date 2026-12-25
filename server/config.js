@@ -136,6 +136,9 @@ function loadConfig(env = process.env) {
             unknownPolls: Math.max(1, int(env.RUN_DISPATCH_UNKNOWN_POLLS, 5)),
             // Jobs one tick places and mirrors; the next tick takes the rest.
             maxPerTick: Math.max(1, int(env.RUN_DISPATCH_MAX_PER_TICK, 200)),
+            // Jobs that wait for their start time (plan 377, server/jobs/start-waits.js): RUN_JOB_START_WAITS=on turns on
+            // the deadline sweep that releases them and lets a create name starts_at. Off by default: starts_at is 422.
+            startWaits: env.RUN_JOB_START_WAITS === 'on',
         },
 
         // The checks scheduler (research-2026-11-13/shared-node-checks.md): the GitHub App made by the manifest

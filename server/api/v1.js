@@ -40,6 +40,7 @@ const { ids } = contracts;
 const { fail, iso, isJobId } = require('../util');
 const store = require('../jobs/store');
 const inputRefs = require('../jobs/input-refs');
+const startWaits = require('../jobs/start-waits');
 
 // The six capabilities this router enforces, one per route above (contracts/manifests/capabilities).
 const CAP = {
@@ -146,6 +147,8 @@ function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inpu
         const { project: projectId, requester, via } = apiAuth.requireProject(req, { delegated: true });
         const body = validCreate(req.body);
         checkLimits(body, config.limits);
+        // The earliest start (plan 377): held in a time wait until then, refused while the sweep that ends it is off.
+        const startsMs = startWaits.startOf(body, now(), { enabled: config.dispatch.startWaits });
         // A pinned machine (Codes C9c): the job is refused now when it is not connected, never placed on another one.
         if (body.node) {
             let pin;
@@ -172,7 +175,7 @@ function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inpu
                     if (gone) fail(422, 'run.input_gone', inputRefs.goneDetail(gone));
                 }
             }
-            const made = await store.mint(t, body, { projectId, requester, via, idempotencyKey: key, now: at, inputRefs: refs });
+            const made = await store.mint(t, body, { projectId, requester, via, idempotencyKey: key, now: at, inputRefs: refs, startsMs });
             // The queued event is written in the same transaction as the row (never for an idempotent repeat:
             // the row key run:<job id>:queued is already taken, and that replay is the row that exists).
             if (made.created) await events.queued(t, made.row, { traceparent: req.ov && req.ov.traceparent });

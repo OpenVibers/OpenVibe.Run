@@ -6,6 +6,12 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Added
 
+- Jobs that wait for their start (plan 377, off by default): with `RUN_JOB_START_WAITS=on`, a create naming `starts_at`
+  (at most 7 days ahead) holds the job queued in an openvibe-sdk/events time wait on the new `event_waits` table
+  (migration 0043, `waitsSchema()`), made in the create's own transaction; the wait's `onEnd` releases the job in the
+  wait's transaction and the poller places it. Its `ttl_ms` counts from the start. A held job is neither placed nor
+  counted as compute demand. Cancelling it ends its wait. Off, `starts_at` is 422 `run.job.starts_at_off`; the HTTP field
+  arrives with `run.job-create-request@1` 1.1.0 (OpenVibe.Contracts #596).
 - Input refs (plan-captions-1223, step 2): a job argument sent to `POST /api/v1/jobs` whose `ref` is one the input store mints
   (`ji_` and 32 lowercase hex) and that has a `sha256` and a `bytes`, which must be openvibe-sdk/job-inputs `put()`'s descriptor (`{ ref, sha256, bytes, type }`,
   with or without its `expires_at`, no other key, each value of its own type, or 422), names bytes in the short-lived

@@ -1,0 +1,220 @@
+'use strict';
+/**
+ * Jobs that wait for their start time (plan 377, server/jobs/start-waits.js): a create naming starts_at holds the job in
+ * an openvibe-sdk/events time wait on Run's own event_waits table; the wait's onEnd releases it in the same transaction,
+ * and the poller places it. The deadline sweep is off by default (RUN_JOB_START_WAITS), and starts_at is refused then.
+ *
+ *   node test/job-start-waits.test.js
+ *
+ * The pinned run.job-create-request@1 is 1.0.0, which has no starts_at (it is 1.1.0 in OpenVibe.Contracts #596). Until
+ * the pin moves, the validator below stands in for 1.1.0: it takes starts_at off the body, asks the real contract about
+ * the rest and requires starts_at to be a string. Remove it with the pin bump.
+ */
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const contracts = require('openvibe-contracts');
+const { ids } = contracts;
+const { waitsSchema } = require('openvibe-sdk/events');
+const { boot, check, done } = require('./helpers/app');
+const { testDb } = require('./helpers/db');
+
+const DEVICE = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2X';
+const HOUR = 3600_000;
+
+const realValidate = contracts.validate;
+contracts.validate = (id, value) => {
+    if (id !== 'run.job-create-request@1' || !value || typeof value !== 'object' || !('starts_at' in value)) return realValidate.call(contracts, id, value);
+    const { starts_at: startsAt, ...rest } = value;
+    if (typeof startsAt !== 'string') return { valid: false, errors: [{ path: '/starts_at', message: 'must be a date-time string' }] };
+    return realValidate.call(contracts, id, rest);
+};
+
+async function main() {
+    await check('the migration creates event_waits exactly as openvibe-sdk waitsSchema() writes it', async () => {
+        const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0043_job_start_waits.sql'), 'utf8');
+        assert.ok(sql.includes(waitsSchema()), 'the migration carries waitsSchema() verbatim');
+    });
+
+    {
+        const t = await boot();
+        try {
+            await check('off by default: starts_at is refused 422 and no job is stored', async () => {
+                assert.strictEqual(t.config.dispatch.startWaits, false);
+                const project = ids.newId('project');
+                const r = await t.call('POST', '/api/v1/jobs', { body: t.request({ starts_at: new Date(Date.now() + HOUR).toISOString() }), project, cap: ['run.job.submit'], key: 'off:1' });
+                assert.strictEqual(r.status, 422, r.text);
+                assert.strictEqual(r.json.code, 'run.job.starts_at_off');
+                assert.strictEqual(await t.db.value('SELECT count(*)::int FROM run_jobs WHERE project_id = $1', [project]), 0);
+            });
+            await check('off by default: the sweep ends no wait', async () => {
+                const { createStartSweep } = require('../server/jobs/start-waits');
+                const sweep = createStartSweep({ config: t.config, db: t.db });
+                assert.strictEqual(sweep.enabled, false);
+                assert.deepStrictEqual(await sweep.sweep(), []);
+            });
+        } finally { await t.close(); }
+    }
+
+    const t = await boot({ env: { RUN_JOB_START_WAITS: 'on' } });
+    try {
+        const now = () => Date.now() + t.clock.offset;
+        const store = require('../server/jobs/store');
+        const { createPoller } = require('../server/jobs/poller');
+        const { createStartSweep } = require('../server/jobs/start-waits');
+        const sent = [];
+        const poller = createPoller({
+            config: t.config, db: t.db, store, events: t.runEvents, stream: t.stream, now, log: { warn: () => {}, log: () => {} },
+            bot: { enabled: true, send: async ({ job }) => { sent.push(job.id); return { sent: true, created: true }; }, state: async () => null, cancel: async () => ({}) },
+            placement: { choose: async () => ({ kind: 'node', node_id: DEVICE, provider: null, region: 'eu-west' }) },
+            startWaits: createStartSweep({ config: t.config, db: t.db, now }),
+        });
+        const project = ids.newId('project');
+        const submit = (over, key, p = project) => t.call('POST', '/api/v1/jobs', { body: t.request(over), project: p, cap: ['run.job.submit'], key });
+        const row = (id) => t.db.maybe('SELECT * FROM run_jobs WHERE id = $1', [id]);
+        const wait = (id) => t.db.maybe('SELECT * FROM event_waits WHERE id = $1', [id]);
+        const at = (ms) => new Date(now() + ms).toISOString();
+
+        await check('a job with a later start stays queued and unsent; at its start the wait releases it once and it is placed', async () => {
+            const r = await submit({ starts_at: at(HOUR), ttl_ms: 60_000 }, 'later:1');
+            assert.strictEqual(r.status, 201, r.text);
+            const id = r.json.job.id;
+            const held = await row(id);
+            assert.match(held.held_by_wait || '', /^wai_/);
+            const w = await wait(held.held_by_wait);
+            assert.strictEqual(w.kind, 'time');
+            assert.strictEqual(w.ref, id);
+            assert.strictEqual(w.owner, `run:${project}`);
+            assert.strictEqual(Number(w.deadline_ms), Number(held.starts_ms));
+            await poller.tick();
+            assert.ok(!sent.includes(id), 'not sent before its start');
+            t.clock.offset += 30 * 60_000;
+            await poller.tick();
+            assert.strictEqual((await row(id)).state, 'queued', 'its ttl counts from its start, not its creation');
+            assert.ok(!sent.includes(id));
+            t.clock.offset += 30 * 60_000 + 1000;
+            await poller.tick();
+            assert.strictEqual(sent.filter((x) => x === id).length, 1, 'sent once at its start');
+            const after = await row(id);
+            assert.strictEqual(after.state, 'placed');
+            assert.strictEqual(after.held_by_wait, null);
+            const ended = await wait(held.held_by_wait);
+            assert.strictEqual(ended.status, 'woken');
+            assert.ok(ended.acked_at, 'handed on in the same transaction');
+            await poller.tick();
+            assert.strictEqual(sent.filter((x) => x === id).length, 1, 'never twice');
+        });
+
+        await check('a job without starts_at, or with one already past, is placed at once and holds no wait', async () => {
+            const plain = await submit({}, 'plain:1');
+            const past = await submit({ starts_at: at(-HOUR) }, 'past:1');
+            assert.strictEqual(plain.status, 201, plain.text);
+            assert.strictEqual(past.status, 201, past.text);
+            for (const r of [plain, past]) assert.strictEqual((await row(r.json.job.id)).held_by_wait, null);
+            await poller.tick();
+            assert.ok(sent.includes(plain.json.job.id) && sent.includes(past.json.job.id));
+        });
+
+        await check('a repeat answers the same job and makes no second wait; a different start with the same key is 409', async () => {
+            const startsAt = at(2 * HOUR);
+            const first = await submit({ starts_at: startsAt }, 'repeat:1');
+            const again = await submit({ starts_at: startsAt }, 'repeat:1');
+            assert.strictEqual(first.status, 201, first.text);
+            assert.strictEqual(again.status, 200, again.text);
+            assert.strictEqual(again.json.job.id, first.json.job.id);
+            assert.strictEqual(await t.db.value('SELECT count(*)::int FROM event_waits WHERE ref = $1', [first.json.job.id]), 1);
+            const moved = await submit({ starts_at: at(3 * HOUR) }, 'repeat:1');
+            assert.strictEqual(moved.status, 409, moved.text);
+            const dropped = await submit({}, 'repeat:1');
+            assert.strictEqual(dropped.status, 409, dropped.text);
+        });
+
+        await check('a start more than 7 days ahead, or unreadable, is 422 and stores nothing', async () => {
+            const far = await submit({ starts_at: at(8 * 24 * HOUR) }, 'far:1');
+            assert.strictEqual(far.status, 422, far.text);
+            assert.strictEqual(far.json.code, 'run.job.starts_too_late');
+            const bad = await submit({ starts_at: 'tomorrow' }, 'bad:1');
+            assert.strictEqual(bad.status, 422, bad.text);
+            assert.strictEqual(await t.db.value("SELECT count(*)::int FROM run_jobs WHERE idempotency_key IN ('far:1', 'bad:1')"), 0);
+        });
+
+        await check('cancelling a held job ends its wait; its start then releases and sends nothing', async () => {
+            const r = await submit({ starts_at: at(HOUR) }, 'cancel:1');
+            const id = r.json.job.id;
+            const waitId = (await row(id)).held_by_wait;
+            const c = await t.call('POST', `/api/v1/jobs/${id}/cancel`, { project, cap: ['run.job.cancel'] });
+            assert.strictEqual(c.status, 200, c.text);
+            assert.strictEqual(c.json.state, 'cancelled');
+            assert.strictEqual((await wait(waitId)).status, 'cancelled');
+            t.clock.offset += HOUR + 1000;
+            await poller.tick();
+            assert.ok(!sent.includes(id));
+            assert.strictEqual((await row(id)).state, 'cancelled');
+        });
+
+        await check('a cancel that lands after the start but before the sweep: the job stays cancelled and is never sent', async () => {
+            const r = await submit({ starts_at: at(HOUR) }, 'late-cancel:1');
+            const id = r.json.job.id;
+            const waitId = (await row(id)).held_by_wait;
+            t.clock.offset += HOUR + 1000;   // the start passed; no tick has swept it yet
+            const c = await t.call('POST', `/api/v1/jobs/${id}/cancel`, { project, cap: ['run.job.cancel'] });
+            assert.strictEqual(c.json.state, 'cancelled', c.text);
+            assert.notStrictEqual((await wait(waitId)).status, 'waiting', 'the wait ended with the cancel');
+            await poller.tick();
+            assert.ok(!sent.includes(id));
+            assert.strictEqual((await row(id)).state, 'cancelled');
+        });
+
+        await check('two sweeps at once release a due job once', async () => {
+            const r = await submit({ starts_at: at(HOUR) }, 'twice:1');
+            const id = r.json.job.id;
+            t.clock.offset += HOUR + 1000;
+            const a = createStartSweep({ config: t.config, db: t.db, now });
+            const b = createStartSweep({ config: t.config, db: t.db, now });
+            const [x, y] = await Promise.all([a.sweep(), b.sweep()]);
+            assert.strictEqual([...x, ...y].filter((w) => w.ref === id).length, 1);
+            assert.strictEqual((await row(id)).held_by_wait, null);
+        });
+
+        await check('a wait that cannot be made makes no job: past the open-wait bound the create is 429 and stores nothing', async () => {
+            const busy = ids.newId('project');
+            for (let i = 0; i < 20; i++) assert.strictEqual((await submit({ starts_at: at(HOUR) }, `bound:${i}`, busy)).status, 201);
+            const over = await submit({ starts_at: at(HOUR) }, 'bound:20', busy);
+            assert.strictEqual(over.status, 429, over.text);
+            assert.strictEqual(over.json.code, 'run.job.starts_limit');
+            assert.strictEqual(await t.db.value("SELECT count(*)::int FROM run_jobs WHERE project_id = $1 AND idempotency_key = 'bound:20'", [busy]), 0);
+            assert.strictEqual((await submit({}, 'bound:plain', busy)).status, 201, 'a job without a start is not bounded by it');
+        });
+    } finally { await t.close(); }
+
+    await check('a job held for its start rents no compute machine; the same job released does', async () => {
+        const { createBroker } = require('../server/compute/broker');
+        const { createPlacementChoices } = require('../server/placement-choices');
+        const bought = [];
+        for (const held of [true, false]) {
+            const db = await testDb();
+            try {
+                const at = Date.now();
+                const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + ids.newId('user'), job_pool: 'p', inventory: {},
+                    pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2 } },
+                    providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+                const adapters = { hetzner: {
+                    quote: async () => [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: at + 60000 }],
+                    provision: async () => { bought.push(held); return { id: 'remote-1' }; },
+                    health: async () => ({ state: 'running' }), release: async () => {},
+                } };
+                await db.db.query(`INSERT INTO run_jobs (id, project_id, requester, idempotency_key, class, job, ttl_ms, state, created_at, updated_at, held_by_wait, starts_ms)
+                    VALUES ($1, 'proj_1', $2, 'k', 'browser', $3, 3600000, 'queued', $4, $4, $5, $6)`,
+                [ids.newId('job'), 'user:' + ids.newId('user'), JSON.stringify({ requirements: { kind: 'run.browser', mobility: 'job', latency_class: 'background', objective: 'balanced' } }),
+                    at - 60000, held ? 'wai_01J8Z4M2Q0R7T9YV3K6N8P1W2X' : null, held ? at + HOUR : null]);
+                await createBroker({ db: db.db, config, adapters, desks: { enabled: true, hosts: async () => [] }, ownedOffers: async () => [],
+                    choices: createPlacementChoices({ db: db.db, now: () => at }), now: () => at, log: { warn() {} } }).tick();
+            } finally { await db.close(); }
+        }
+        assert.deepStrictEqual(bought, [false], 'only the released job rents');
+    });
+
+    done();
+}
+
+main().catch((e) => { console.error(e); process.exit(1); });
