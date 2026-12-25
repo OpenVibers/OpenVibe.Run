@@ -193,6 +193,11 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   for: `requirements` (required by `run.job-read-result@1` and by placement), `placed_at` (`timings.placed_at`) and
   `cancel_requested` (a cancel of a placed or running job). `store.frameOf(record)` builds the frame body from the
   `platform.job@1` keys alone, and the dispatcher bridge validates it before anything is sent.
+- **A deleted account's jobs.** The job stays as the project's record, with the requester `user:deleted`, but its
+  `args` (what the person sent) do not: an ended job loses all of them, short ones too, in the erasure itself; one still
+  queued or running keeps them, since a node may need them, and loses them on the first sweep after it ends (every
+  10 minutes, `server/jobs/args-end.js`; jobs tombstoned earlier are found the same way). `args_ended` is then
+  `"erased"`, and a repeat of the job's idempotency key is `409 run.idempotency.conflict`.
 - **Cancelling.** A **queued** job was never sent anywhere: cancelled at once (`exit` stays null, usage stays 0). A
   **placed or running** job may be on a node this instant, so it is marked `cancel_requested`, Bot is asked for its
   `job_cancel` (once per job — Bot repeats it on every reconnect until the job ends — and the poller retries the

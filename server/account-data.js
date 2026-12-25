@@ -9,11 +9,14 @@
  * - the sessions where they were explicitly granted controls (run_session_control_guests); deletion removes those grants.
  * - the jobs they submitted (run_jobs.requester = `user:usr_…`). The export carries the job, its result and its
  *   timings; the placement counts learned about their jobs (placement_outcomes) leave with them too; the row itself stays, because it is the project's record of the work and of what it cost, but the
- *   requester becomes `user:deleted`, so the job no longer leads to a person.
+ *   requester becomes `user:deleted`, so the job no longer leads to a person, and its arguments (what the person sent:
+ *   a prompt, a clip) are removed: now for a job that has ended, on the first sweep after its end for one that has not
+ *   (server/jobs/args-end.js), since a node may still be running it.
  *
  * Telemetry samples that name a person are covered by the SDK itself (telemetry.json, then subject NULL).
  */
 const { createAccountData, TOPICS } = require('openvibe-sdk/account-data');
+const argsEnd = require('./jobs/args-end');
 
 const TABLES = [
     { table: 'run_actor_profiles', subject: 'owner', value: usr => `user:${usr}`, file: 'saved-sites.json', columns: ['actor_id', 'updated_at'], erase: 'delete' },
@@ -40,9 +43,10 @@ async function extraExport(db, subject) {
     return jobs.length ? [{ name: 'jobs.json', content: jobs }] : [];
 }
 
-/** The requester of the person's jobs becomes a tombstone: the job stays, the person does not lead to it. */
+/** The person's jobs: their ended ones lose their arguments, then the requester of each becomes a tombstone. */
 async function extraErase(t, subjects, counts) {
     const forms = subjects.map((s) => `user:${s}`);
+    counts.add(counts.erased, 'run_job_args', await argsEnd.eraseOf(t, forms));
     counts.add(counts.retained, 'run_jobs_tombstoned', await t.exec(`UPDATE run_jobs SET requester = 'user:deleted' WHERE requester = ANY($1::text[])`, [forms]));
 }
 
