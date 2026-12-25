@@ -25,6 +25,16 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
  const month=()=>new Date(now()).toISOString().slice(0,7);
  const journal=(event,detail={},r={})=>db.query('INSERT INTO run_compute_journal (at,event,rental,pool,detail) VALUES ($1,$2,$3,$4,$5)',[now(),event,r.id || null,r.pool || null,JSON.stringify(detail)]);
  const live=()=>db.many("SELECT * FROM run_compute_rentals WHERE state <> 'released'");
+ // A confirmed release posts its charge and retires its reservation in one transaction. Read
+ // both sides in one snapshot too: a tick can release a sibling before it checks the next rental.
+ async function monthlyCommitted(t,provider) {
+  return BigInt(await t.value(`
+   SELECT COALESCE((SELECT SUM(reserved_micros) FROM run_compute_rentals
+                    WHERE provider=$1 AND state <> 'released'),0)
+        + COALESCE((SELECT SUM(c.amount_micros) FROM run_compute_charges c
+                    JOIN run_compute_rentals r ON r.id=c.rental
+                    WHERE r.provider=$1 AND c.month=$2),0)`,[provider,month()]));
+ }
  async function poolConfig(id) {
   const p=Object.hasOwn(cfg.pools,id)?cfg.pools[id]:null; if(!p) throw Object.assign(new Error('unknown compute pool'),{status:422,code:'run.compute.pool'});
   const saved=await db.maybe('SELECT * FROM run_compute_pools WHERE id=$1',[id]);
@@ -276,8 +286,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    const rows=await t.many("SELECT * FROM run_compute_rentals WHERE provider=$1 AND (month=$2 OR state <> 'released')",[q.provider,month()]);
    if(rows.some(r=>['uncertain','releasing'].includes(r.state))) return {reason:'an unresolved provider call blocks new rentals'};
    if(pc.managed && rows.filter(r=>r.state!=='released').length>=pc.max_concurrent) return {reason:'provider concurrency limit reached'};
-   const settled=await t.value('SELECT COALESCE(SUM(c.amount_micros),0) FROM run_compute_charges c JOIN run_compute_rentals r ON r.id=c.rental WHERE r.provider=$1 AND c.month=$2',[q.provider,month()]);
-   const committed=BigInt(settled)+rows.filter(r=>r.state!=='released').reduce((sum,r)=>sum+BigInt(r.reserved_micros),0n);
+   const committed=await monthlyCommitted(t,q.provider);
    if(committed+reserved>cap) return {reason:'monthly cap reached'};
    const r={id:'ov-'+randomUUID(),pool,provider:q.provider,month:month(),currency:q.currency,created_at:now(),deadline:now()+runtime,quote:q};
    await t.query("INSERT INTO run_compute_rentals (id,pool,provider,state,month,currency,hourly_micros,reserved_micros,quote,created_at,deadline) VALUES ($1,$2,$3,'provisioning',$4,$5,$6,$7,$8,$9,$10)",[r.id,pool,r.provider,r.month,r.currency,hourly.toString(),reserved.toString(),JSON.stringify(q),r.created_at,r.deadline]);
@@ -368,8 +377,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
     continue;
    }
    if(r.state==='releasing') {await release(r); continue;}
-   const settled=BigInt(await db.value('SELECT COALESCE(SUM(c.amount_micros),0) FROM run_compute_charges c JOIN run_compute_rentals p ON p.id=c.rental WHERE p.provider=$1 AND c.month=$2',[r.provider,month()]));
-   const committed=rentals.filter(x=>x.provider===r.provider).reduce((sum,x)=>sum+BigInt(x.reserved_micros),settled);
+   const committed=await monthlyCommitted(db,r.provider);
    let unhealthy=false;
    if(r.remote_id) { try { const h=await providers[r.provider].health(r.remote_id); unhealthy=h.deleted || ['error','stopped','off','dead'].includes(String(h.state).toLowerCase()); } catch { /* unknown health keeps the reservation and deadline */ } }
    const stop=!cfg.enabled || (pc.managed && (!pc.enabled || (pc.promotion_expires && now()>=Date.parse(pc.promotion_expires)))) || now()>=Number(r.deadline) || committed>micros(pc.monthly_cap || '0') || unhealthy;
