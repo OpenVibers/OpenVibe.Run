@@ -73,6 +73,17 @@ async function main() {
             for (const id of ids) assert.strictEqual((await row(id)).job.args.audio_b64, undefined);
         });
 
+        await check('an old job of a deleted account stays erased: the backfill neither counts nor rewrites it', async () => {
+            const gone = await oldJob('deleted:1');
+            await t.db.exec(`UPDATE run_jobs SET requester = 'user:deleted' WHERE id = $1`, [gone]);
+            assert.strictEqual(await argsEnd.eraseDeleted(t.db), 1);
+            assert.deepStrictEqual(await backfill(t.db, { log: quiet }), { mode: 'dry-run', due: 0, looked: 0, left: null });
+            assert.deepStrictEqual(await backfill(t.db, { apply: true, pauseMs: 0, log: quiet }), { mode: 'apply', due: 0, looked: 0, left: 0 });
+            const after = await row(gone);
+            assert.strictEqual(after.args_ended, argsEnd.ERASED);
+            assert.deepStrictEqual(after.job.args, {});
+        });
+
         await check('a database that fails is a failure, never "nothing left"', async () => {
             await oldJob('fail:1');
             const failing = { maybe: (...a) => t.db.maybe(...a), many: async () => { throw Object.assign(new Error('down'), { code: '57P01' }); } };
