@@ -5,7 +5,7 @@
  * machines and their desks; Run asks it, as the session's person (X-OV-Subject), where a desk may go, leases one,
  * acts on it and ends it:
  *
- *   hosts(subject, kind?)                       GET    /api/v1/desk-hosts[?kind=desktop]           → [{ machine_id, trust, … }]
+ *   hosts(subject, kind?, { strict }?)          GET    /api/v1/desk-hosts[?kind=desktop]           → [{ machine_id, trust, … }]
  *   lease(machine, subject, body)               POST   /api/v1/machines/:id/desk-leases            → bot.desk-lease@1
  *   get(machine, desk, subject)                 GET    /api/v1/machines/:id/desk-leases/:desk      → the lease | null (404)
  *   act(machine, desk, subject, { id, kind, value })  POST …/desk-leases/:desk/commands           → bot.command-result@1 fields
@@ -29,6 +29,21 @@ class DeskError extends Error {
         this.retryable = retryable;
         this.uncertain = uncertain;
     }
+}
+
+// One entry of Bot's GET /api/v1/desk-hosts as Bot writes it (OpenVibe.Bot server/api/desk-leases.js): the fields the
+// autoscaler weighs, each of its type, and a trust class Run knows. The machine id is Bot's device id as Bot checks it
+// (MACHINE_RE there): an id of any other shape (" ", padded, empty) names no machine Run's inventory can match, so a
+// free desk would be counted as none.
+const TRUSTS = new Set(['user-owned', 'first-party', 'community']);
+const MACHINE_ID = /^dev_[0-9A-HJKMNP-TV-Z]{26}$/;
+const count = (v) => Number.isInteger(v) && v >= 0;
+function hostEntry(h) {
+    return Boolean(h) && typeof h === 'object' && !Array.isArray(h)
+        && typeof h.machine_id === 'string' && MACHINE_ID.test(h.machine_id) && TRUSTS.has(h.trust)
+        && typeof h.shared === 'boolean' && typeof h.online === 'boolean' && count(h.free)
+        && (h.max_browser_desks === undefined || count(h.max_browser_desks))
+        && (h.free_ram_mb === undefined || (Number.isFinite(h.free_ram_mb) && h.free_ram_mb >= 0));
 }
 
 function createDeskClient({ config, fetchImpl = globalThis.fetch, now = () => Date.now() } = {}) {
@@ -86,9 +101,20 @@ function createDeskClient({ config, fetchImpl = globalThis.fetch, now = () => Da
             return out && out.pairing && typeof out.pairing.code === 'string' ? out.pairing : null;
         },
         note,
-        async hosts(subject, kind = 'browser') {
+        async hosts(subject, kind = 'browser', { strict = false } = {}) {
             // A whole desktop's hosts are only those that lend desktops (Bot, contracts 0.433.0).
             const out = await call('GET', kind === 'desktop' ? '/api/v1/desk-hosts?kind=desktop' : '/api/v1/desk-hosts', subject);
+            // Bot always answers { hosts: [...] }. strict (the compute autoscaler, which rents when a person has no free
+            // machine): a 404 or a reply without that list is a failed read, never "no machines"; placement keeps [].
+            if (strict && !(out && Array.isArray(out.hosts))) {
+                throw new DeskError(502, 'run.session.bad_hosts_reply', out ? 'Bot answered without a host list' : 'Bot answered HTTP 404 for desk hosts', { retryable: true });
+            }
+            // strict also reads every entry: one Run cannot read (no Bot machine id, an unknown trust, no free count) would be
+            // counted as no usable machine and could pay for a rental, so the whole reply is a failed read instead.
+            // Bot lists each machine once; a machine listed twice is two answers about one desk, so it is unreadable too.
+            if (strict && (!out.hosts.every(hostEntry) || new Set(out.hosts.map((h) => h.machine_id)).size !== out.hosts.length)) {
+                throw new DeskError(502, 'run.session.bad_hosts_reply', 'Bot answered a host entry Run cannot read', { retryable: true });
+            }
             const hosts = out && Array.isArray(out.hosts) ? out.hosts : [];
             // sandboxed (Bot, 12-13): the person's own machine that is also a desk host for others runs every desk in a sandbox
             // whose browser needs Network's egress plan, so it is prepared there too (the owner's ov-node-01 drew no frame).

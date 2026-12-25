@@ -153,7 +153,7 @@ const { boot, check, done } = require('./helpers/app');
             const after = alphaFinal.filter(x => !alphaActions.some(y => y.id === x.id)).map(x => [x.command_id, x.action, x.actor, x.result]);
             assert.deepEqual(after.reverse(), [
                 ['alpha-ai-early', 'read', holder, 'refused'],
-                ['control:' + released.seq, 'granted', holder, 'ack'],
+                ['control:' + released.seq, 'owner_release', holder, 'ack'],
                 ['alpha-ai-after', 'read', holder, 'ack'],
                 ['alpha-owner-late', null, { kind: 'person', subject }, 'refused'],
             ], 'A history names who acted, in order, and what was refused');

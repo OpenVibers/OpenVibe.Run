@@ -74,7 +74,7 @@ function startGitHubStub() {
     return stub;
 }
 
-async function bootChecks(gh, extraEnv = {}) {
+async function bootChecks(gh, extraEnv = {}, appOpts = {}) {
     const t = await boot({
         env: {
             RUN_JOBS: 'on',
@@ -87,7 +87,7 @@ async function bootChecks(gh, extraEnv = {}) {
             RUN_CHECKS_LIVE: 'OpenVibers/demo',
             ...extraEnv,
         },
-        appOpts: { fetchImpl: gh.fetchImpl },
+        appOpts: { fetchImpl: gh.fetchImpl, ...appOpts },
     });
     return t;
 }
@@ -585,6 +585,95 @@ async function main() {
             assert.equal(await t.db.value('SELECT COUNT(*) FROM run_jobs'), 2);
             const second = await t.db.maybe('SELECT * FROM run_jobs WHERE id <> $1', [first.id]);
             assert.deepEqual(second.job.args.matrix, { node: 20 });
+        } finally { await t.close(); }
+    });
+
+    await check('a matrix whose axes are ref and sha256 is queued as a job, not refused as an input ref', async () => {
+        // The scheduler passes the matrix as one argument (server/checks/service.js queueJob); server/jobs/input-refs.js
+        // takes an argument for an input ref only when it also has a bytes field, so this one is plain JSON as before.
+        const gh = startGitHubStub();
+        gh.setFile('.github/workflows/pins.yml', "name: Pins\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        ref: ['v1']\n        sha256: ['abc']\n");
+        const t = await bootChecks(gh);
+        try {
+            await seedApp(t, gh);
+            await postWebhook(t, 'push', pushPayload(), { delivery: crypto.randomUUID() });
+            const jobs = await t.db.many('SELECT * FROM run_jobs');
+            assert.equal(jobs.length, 1, 'the matrix job is queued');
+            assert.deepEqual(jobs[0].job.args.matrix, { ref: 'v1', sha256: 'abc' });
+            assert.equal(jobs[0].input_refs, null);
+            assert.equal(await t.db.value("SELECT COUNT(*) FROM run_checks_jobs WHERE state = 'waiting'"), 0, 'never left waiting');
+        } finally { await t.close(); }
+    });
+
+    await check('a matrix whose axes are ref, sha256 and bytes, with numbers, is queued as a job, not refused as an input ref', async () => {
+        // The planner passes the numbers intact; only an object whose ref is the input store's ji_ ref is an input ref.
+        const gh = startGitHubStub();
+        gh.setFile('.github/workflows/pins.yml', "name: Pins\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        ref: [17]\n        sha256: ['abc']\n        bytes: [128]\n");
+        const t = await bootChecks(gh);
+        try {
+            await seedApp(t, gh);
+            await postWebhook(t, 'push', pushPayload(), { delivery: crypto.randomUUID() });
+            const jobs = await t.db.many('SELECT * FROM run_jobs');
+            assert.equal(jobs.length, 1, 'the matrix job is queued');
+            assert.deepEqual(jobs[0].job.args.matrix, { ref: 17, sha256: 'abc', bytes: 128 });
+            assert.equal(jobs[0].input_refs, null);
+            assert.equal(await t.db.value("SELECT COUNT(*) FROM run_checks_jobs WHERE state = 'waiting'"), 0, 'never left waiting');
+        } finally { await t.close(); }
+    });
+
+    await check('a matrix whose ref axis is a branch beginning ji_, beside a digest, bytes and a type, is queued as a job', async () => {
+        // Only the input store's own refs (ji_ and 32 lowercase hex) make an input ref (server/jobs/input-refs.js); a
+        // branch ji_release passed at 16e09721 and was then refused 422, so the check went back to waiting on every attempt.
+        const gh = startGitHubStub();
+        const digest = 'a'.repeat(64);
+        gh.setFile('.github/workflows/pins.yml', `name: Pins\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        ref: ['ji_release']\n        sha256: ['${digest}']\n        bytes: [128]\n        type: ['audio/webm']\n`);
+        const t = await bootChecks(gh);
+        try {
+            await seedApp(t, gh);
+            await postWebhook(t, 'push', pushPayload(), { delivery: crypto.randomUUID() });
+            const jobs = await t.db.many('SELECT * FROM run_jobs');
+            assert.equal(jobs.length, 1, 'the matrix job is queued');
+            assert.deepEqual(jobs[0].job.args.matrix, { ref: 'ji_release', sha256: digest, bytes: 128, type: 'audio/webm' });
+            assert.equal(jobs[0].input_refs, null);
+            assert.equal(await t.db.value("SELECT COUNT(*) FROM run_checks_jobs WHERE state = 'waiting'"), 0, 'never left waiting');
+        } finally { await t.close(); }
+    });
+
+    await check('a check whose matrix is shaped like an input descriptor records no ref: the sweep never removes it and the send never fails it', async () => {
+        // A check's args are a repository's workflow, never the input store's (server/jobs/store.js mint records refs only
+        // for POST /api/v1/jobs, under the refs' lock). At a6382b46 the check recorded the ref without that lock, so an
+        // ended job's sweep could remove the bytes after it committed and the check failed run.job.input_gone at the send.
+        const gh = startGitHubStub();
+        const ref = `ji_${'b'.repeat(32)}`;
+        gh.setFile('.github/workflows/pins.yml', `name: Pins\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        ref: ['${ref}']\n        sha256: ['${'c'.repeat(64)}']\n        bytes: [128]\n        type: ['audio/webm']\n`);
+        const calls = [];
+        const inputs = {
+            async has(r, scope) { calls.push(['has', r, scope]); return false; },   // whatever the store holds, it is not asked
+            async remove(r, scope) { calls.push(['remove', r, scope]); },
+        };
+        const t = await bootChecks(gh, {}, { inputs });
+        try {
+            await seedApp(t, gh);
+            await postWebhook(t, 'push', pushPayload(), { delivery: crypto.randomUUID() });
+            const [job] = await t.db.many('SELECT * FROM run_jobs');
+            assert.ok(job, 'the matrix job is queued');
+            assert.equal(job.job.args.matrix.ref, ref);
+            assert.equal(job.input_refs, null, 'no ref recorded for a check');
+            const store = require('../server/jobs/store');
+            const { createPoller } = require('../server/jobs/poller');
+            const sent = [];
+            const poller = createPoller({
+                config: t.config || { dispatch: { unknownPolls: 3 } }, db: t.db, store, events: t.runEvents, stream: t.stream, log: { warn: () => {}, log: () => {} },
+                bot: { enabled: true, send: async ({ job: j }) => { sent.push(j.id); return { sent: true, created: true }; }, state: async () => null, cancel: async () => ({}) },
+                placement: { choose: async () => ({ kind: 'node', node_id: 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2X', provider: null, region: 'eu-west' }) },
+                inputs,
+            });
+            const placed = await poller.placeOne(await t.db.maybe('SELECT * FROM run_jobs WHERE id = $1', [job.id]), Date.now());
+            assert.equal(placed.state, 'placed', 'never failed run.job.input_gone');
+            assert.deepEqual(sent, [job.id]);
+            await t.db.tx((tx) => store.settle(tx, job.id, { state: 'succeeded', exit: 'exited', code: 0, at: Date.now() }));
+            assert.deepEqual(await require('../server/jobs/inputs-end').sweep(t.db, inputs, { now: Date.now() }), { removed: 0, failed: 0 });
+            assert.deepEqual(calls, [], 'the input store is never asked or emptied for a check');
         } finally { await t.close(); }
     });
 
