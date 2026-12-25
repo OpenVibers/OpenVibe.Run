@@ -6,6 +6,10 @@ const { ids } = require('openvibe-contracts');
 const { boot, check, done } = require('./helpers/app');
 const { createDeskClient, DeskError } = require('../server/sessions/desks');
 
+// A close takes more turns than the test's settle() gives, as a real Bot or PostgreSQL may: a check of the lane's result
+// has to wait for the lane's own try (sessions.deskCleanups), not for a count of turns.
+const turns = async (n) => { for (let i = 0; i < n; i++) await new Promise(r => setImmediate(r)); };
+
 (async () => {
     const machine = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2D';
     const leases = new Map(), endCalls = [];
@@ -39,6 +43,7 @@ const { createDeskClient, DeskError } = require('../server/sessions/desks');
             endCalls.push(desk);
             if (viaBot) return bot.end(host, desk, subject, options);
             if (botDown) throw new DeskError(503, 'run.session.bot_unavailable', 'Bot did not answer', { retryable: true });
+            await turns(40);
             return leases.delete(desk) ? { ended: true, stopped: true } : null;
         },
         async act(host, desk, subject, command) { return { result: 'ack', id: command.id }; },
@@ -67,6 +72,7 @@ const { createDeskClient, DeskError } = require('../server/sessions/desks');
         const row = await sessions.get(id);
         if (row.desk_cleanup_after != null) t.clock.offset += Math.max(0, row.desk_cleanup_after - (Date.now() + t.clock.offset)) + 1;
         await sessions.tick();
+        await sessions.deskCleanups();
         await settle();
     }
 

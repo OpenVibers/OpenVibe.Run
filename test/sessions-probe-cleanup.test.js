@@ -8,6 +8,10 @@ const { ids } = require('openvibe-contracts');
 const { boot, check, done } = require('./helpers/app');
 const { createDeskClient } = require('../server/sessions/desks');
 
+// A close takes more turns than the test's settle() gives, as a real Bot or PostgreSQL may: a check of the lane's result
+// has to wait for the lane's own try (sessions.deskCleanups), not for a count of turns.
+const turns = async (n) => { for (let i = 0; i < n; i++) await new Promise(r => setImmediate(r)); };
+
 (async () => {
     const machine = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2D';
     const leases = new Map(), calls = [];
@@ -27,7 +31,7 @@ const { createDeskClient } = require('../server/sessions/desks');
             const lease = leases.get(desk);
             if (!lease) return Response.json({ code: 'bot.lease_not_found', detail: 'no such desk lease for you' }, { status: 404 });
             if (m[2]) return Response.json({ id: 'c', result: 'ack', data: { format: 'jpeg', content_b64: Buffer.from('frame').toString('base64'), width: 640, height: 360 } });
-            if (init.method === 'DELETE') { leases.delete(desk); return Response.json({ machine_id: machine, desk, ended: true, stopped: true }); }
+            if (init.method === 'DELETE') { await turns(40); leases.delete(desk); return Response.json({ machine_id: machine, desk, ended: true, stopped: true }); }
             return Response.json({ ...lease, machine_id: machine, shared: false });
         },
     });
@@ -69,6 +73,7 @@ const { createDeskClient } = require('../server/sessions/desks');
         const row = await sessions.get(id);
         if (row.desk_cleanup_after != null) t.clock.offset += Math.max(0, row.desk_cleanup_after - (Date.now() + t.clock.offset)) + 1;
         await sessions.tick();
+        await sessions.deskCleanups();
         await settle();
     }
     const deletes = (desk) => calls.filter(c => c[0] === 'DELETE' && c[1] === desk).length;

@@ -828,7 +828,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             if (tries > DESK_CLEANUP_TRIES) { if (await store.endDeskCleanup(db, row.id, row.desk_cleanup_after, now())) gaveUp(); continue; }
             const retry = now() + cleanupWait(tries);
             if (!await store.claimDeskCleanup(db, row.id, row.desk_cleanup_after, retry)) continue;
-            void (async () => {
+            const attempt = (async () => {
                 try { await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id, exactAbsence: true }); }
                 catch (e) {
                     if (tries < DESK_CLEANUP_TRIES) { log.warn(`[Run] session ${row.id}: desk cleanup will retry (${e.code || e.message})`); return; }
@@ -836,9 +836,15 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
                     return;
                 }
                 await store.endDeskCleanup(db, row.id, retry, null);
-            })().catch((e) => log.warn(`[Run] session ${row.id}: desk cleanup will retry (${e.code || e.message})`));
+            })().catch((e) => log.warn(`[Run] session ${row.id}: desk cleanup will retry (${e.code || e.message})`))
+                .finally(() => { cleaning.delete(attempt); });
+            cleaning.add(attempt);
         }
     }
+    /** The cleanup tries the lane has started and not finished, each through its own last write: stop() lets them
+     *  end before the pool closes, and a caller that must see their result (a test on a real database) awaits them. */
+    const cleaning = new Set();
+    const deskCleanups = () => Promise.allSettled([...cleaning]).then(() => undefined);
     /** Desktop money in its own single flight (server/sessions/billing.js): holds kept alive and settles retried in
      *  their own turn, never behind placement or the sweep's page, and never holding them up. */
     function tickMoney() {
@@ -865,7 +871,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     }
 
     return {
-        create, act, finish, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, tick, SessionError,
+        create, act, finish, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, tick, deskCleanups, SessionError,
         createFillRequest, approveFill, decideFill, listFillRequests, getFillRequest,
         get: (id) => store.get(db, id),
         list: (owner, opts) => store.listOf(db, owner, opts),
@@ -881,6 +887,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             if (timer) clearInterval(timer);
             timer = null;
             await Promise.allSettled([running, again, expiring, renewing, charging]);
+            await deskCleanups();
         },
         status: () => ({ enabled: desks.enabled, note: desks.note, tick_ms: tickMs, max_open: maxOpen, desktop_billing: { enabled: money.enabled, note: money.note } }),
     };
