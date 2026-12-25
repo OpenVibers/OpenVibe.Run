@@ -12,8 +12,9 @@
  * What stays: args_ended keeps the SHA-256 and size of each text under its name, so a repeat of the request is still the
  * same request (identity below). '{}' means nothing in the row was long; NULL, that it has not been looked at.
  *
- * Jobs created before SINCE are left alone, whatever touches their row later. A person's export of their jobs shows the
- * hashes in args_ended once the texts are gone (server/account-data.js).
+ * Jobs created before SINCE are left alone by this sweep, whatever touches their row later; only the one-off
+ * scripts/backfill-args-end.js, which an operator runs by hand, takes them, through this same statement (`before`). A
+ * person's export of their jobs shows the hashes in args_ended once the texts are gone (server/account-data.js).
  */
 const { createHash } = require('crypto');
 const { looksLikeRef } = require('./input-refs');
@@ -50,7 +51,7 @@ const SWEEP = `
     WITH due AS MATERIALIZED (
         SELECT id, job FROM run_jobs
         WHERE args_ended IS NULL AND state IN ('succeeded', 'failed', 'cancelled', 'expired') AND updated_at >= $1 AND updated_at <= $2
-          AND created_at >= $1 AND created_at + COALESCE((job->>'ttl_ms')::bigint, 86400000) <= $2
+          AND created_at >= $1 AND created_at < $4 AND created_at + COALESCE((job->>'ttl_ms')::bigint, 86400000) <= $2
         ORDER BY updated_at, id LIMIT $3 FOR UPDATE SKIP LOCKED
     ), cut AS (
         SELECT due.id, array_agg(a.k) FILTER (WHERE a.k IS NOT NULL) AS names,
@@ -64,11 +65,14 @@ const SWEEP = `
            job = CASE WHEN cut.names IS NULL THEN r.job ELSE jsonb_set(r.job, '{args}', (r.job->'args') - cut.names) END
     FROM cut WHERE r.id = cut.id RETURNING r.id`;
 
-/** Every due row, a batch per statement, oldest first; at most `batches` of them in one go. → rows looked at */
-async function sweep(db, { now = Date.now(), since = SINCE, batch = BATCH, batches = 400 } = {}) {
+/**
+ * Every due row created in [since, before), a batch per statement, oldest first; at most `batches` of them in one go.
+ * → rows looked at
+ */
+async function sweep(db, { now = Date.now(), since = SINCE, before = Number.MAX_SAFE_INTEGER, batch = BATCH, batches = 400 } = {}) {
     let rows = 0;
     for (let i = 0; i < batches; i++) {
-        const done = await db.many(SWEEP, [since, now - KEEP_MS, batch]);
+        const done = await db.many(SWEEP, [since, now - KEEP_MS, batch, before]);
         rows += done.length;
         if (done.length < batch) break;
     }

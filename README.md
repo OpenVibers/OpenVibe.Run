@@ -193,6 +193,11 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   for: `requirements` (required by `run.job-read-result@1` and by placement), `placed_at` (`timings.placed_at`) and
   `cancel_requested` (a cancel of a placed or running job). `store.frameOf(record)` builds the frame body from the
   `platform.job@1` keys alone, and the dispatcher bridge validates it before anything is sent.
+- **Long arguments end.** Six hours after a job ended (and after its own ttl), each text argument over 4096 bytes
+  leaves its row and `args_ended` keeps its SHA-256 and size, so a repeat is still the same request
+  (`server/jobs/args-end.js`, every 10 minutes). That sweep skips jobs created before 2026-12-22 13:00 UTC; the
+  one-off `node scripts/backfill-args-end.js` (a dry run that counts them) and `--apply` (removes them with the same
+  statement, 50 rows at a time, safe to stop and run again) are for the operator to run by hand.
 - **Cancelling.** A **queued** job was never sent anywhere: cancelled at once (`exit` stays null, usage stays 0). A
   **placed or running** job may be on a node this instant, so it is marked `cancel_requested`, Bot is asked for its
   `job_cancel` (once per job — Bot repeats it on every reconnect until the job ends — and the poller retries the

@@ -6,6 +6,10 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Added
 
+- `scripts/backfill-args-end.js`: a one-off for jobs created before 2026-12-22 13:00 UTC, which the sweep of ended
+  jobs' long arguments never takes, so their stream sound (~54 GB) stays. A dry run by default (counts the old ended
+  rows still due); `--apply` removes their long texts through the sweep's own statement (`sweep({ before })`), keeping
+  each one's hash and size, and exits 2 if rows are still due afterwards. Nothing runs it on its own.
 - Input refs (plan-captions-1223, step 2): a job argument sent to `POST /api/v1/jobs` whose `ref` is one the input store mints
   (`ji_` and 32 lowercase hex) and that has a `sha256` and a `bytes`, which must be openvibe-sdk/job-inputs `put()`'s descriptor (`{ ref, sha256, bytes, type }`,
   with or without its `expires_at`, no other key, each value of its own type, or 422), names bytes in the short-lived
