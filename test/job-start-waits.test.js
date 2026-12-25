@@ -244,6 +244,33 @@ async function main() {
         });
     } finally { await t.close(); }
 
+    // Drain before an update (server/drain.js, from main): a job held for its start is new work like any other. The
+    // refusal comes after mint() made its wait, so the wait must roll back with the row, and a repeat of a job already
+    // admitted still answers that job.
+    {
+        const os = require('os');
+        const flag = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'run-drain-waits-')), 'drain');
+        const d = await boot({ env: { RUN_JOB_START_WAITS: 'on', RUN_DRAIN_FILE: flag } });
+        try {
+            await check('while Run drains, a job with a later start is 503 run.draining and leaves neither a job nor a wait', async () => {
+                const project = ids.newId('project');
+                const body = d.request({ starts_at: new Date(Date.now() + HOUR).toISOString() });
+                const first = await d.call('POST', '/api/v1/jobs', { body, project, cap: ['run.job.submit'], key: 'drain:1' });
+                assert.strictEqual(first.status, 201, first.text);
+                fs.writeFileSync(flag, '');
+                const refused = await d.call('POST', '/api/v1/jobs', { body: d.request({ starts_at: new Date(Date.now() + HOUR).toISOString() }), project, cap: ['run.job.submit'], key: 'drain:2' });
+                assert.strictEqual(refused.status, 503, refused.text);
+                assert.strictEqual(refused.json.code, 'run.draining');
+                assert.strictEqual(await d.db.value('SELECT count(*)::int FROM run_jobs WHERE project_id = $1', [project]), 1, 'the refused job rolled back');
+                assert.strictEqual(await d.db.value('SELECT count(*)::int FROM event_waits WHERE owner = $1', [`run:${project}`]), 1, 'its wait rolled back with it');
+                const repeat = await d.call('POST', '/api/v1/jobs', { body, project, cap: ['run.job.submit'], key: 'drain:1' });
+                assert.strictEqual(repeat.status, 200, repeat.text);
+                assert.strictEqual(repeat.json.job.id, first.json.job.id);
+                assert.strictEqual(await d.db.value('SELECT count(*)::int FROM event_waits WHERE owner = $1', [`run:${project}`]), 1, 'the repeat made no second wait');
+            });
+        } finally { fs.rmSync(flag, { force: true }); await d.close(); }
+    }
+
     await check('a job held for its start rents no compute machine; the same job released does', async () => {
         const { createBroker } = require('../server/compute/broker');
         const { createPlacementChoices } = require('../server/placement-choices');
