@@ -16,8 +16,8 @@
  *   verification  opt-in safe checks: known-answer canaries and spot re-runs
  *
  * Saving terms records the person's choices only: it does not publish an offer, place any request or move
- * credits; placement and earnings are separate slices. An invalid document is refused 422
- * run.contributor.invalid and leaves the previous terms untouched.
+ * credits; placement and earnings are separate slices. An enabled offer names only the person's own machines.
+ * An invalid document is refused 422 run.contributor.invalid and leaves the previous terms untouched.
  */
 const SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const MACHINE = /^dev_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -166,35 +166,81 @@ function present(row, updatedAt) {
     };
 }
 
+const problem = (status, code, detail) => Object.assign(new Error(detail), { status, code });
+const unavailable = () => problem(503, 'run.contributor.check_unavailable', 'Run could not read which machines are yours; nothing was saved, try again');
+
 /**
- * createContributorChoices({ db, now }) → { get(subject), set(subject, body), explain }
+ * createContributorChoices({ db, now, ownedMachines }) → { get(subject), set(subject, body), inForce(subject), explain }
  * get returns the closed defaults when the person has never saved terms. set validates the complete document
  * and writes it in one statement; a refused document writes nothing.
+ *
+ * Only the person's own machines (Network's internal trust=user-owned list, the one job placement reads, owner
+ * included): ownedMachines() answers those offers, read past any cache. An enabled document naming a machine
+ * the list does not give this person is 422 run.contributor.not_your_machine; a list that cannot be read is 503
+ * run.contributor.check_unavailable, never "none of yours" and never "all of them", and nothing is saved.
+ * Turning the offer off needs no check. A save that waited on the check writes only if the terms did not change
+ * meanwhile (409 run.contributor.changed), so a slow "on" never lands over the person's later "off".
+ * inForce(subject) is what an enforcer may use: the saved terms with only the machines the person owns now
+ * (terms saved before this check existed, or a machine that changed hands since, included), off when none is left.
  */
-function createContributorChoices({ db, now = () => Date.now() }) {
+function createContributorChoices({ db, now = () => Date.now(), ownedMachines = null }) {
+    const bare = (subject) => String(subject || '').replace(/^user:/, '');
+    async function owned(person) {
+        let list;
+        try { list = typeof ownedMachines === 'function' ? await ownedMachines() : []; } catch { throw unavailable(); }
+        if (!Array.isArray(list)) throw unavailable();
+        return new Set(list.filter((o) => o && o.trust === 'user-owned' && o.kind === 'node' && o.owner === person
+            && typeof o.node_id === 'string').map((o) => o.node_id));
+    }
     async function get(subject) {
-        const s = String(subject || '').replace(/^user:/, '');
+        const s = bare(subject);
         if (!SUBJECT.test(s)) return present(null);
         const row = await db.maybe('SELECT enabled, terms, updated_at FROM run_contributor_choices WHERE subject = $1', [s]);
         return present(row, row && row.updated_at);
     }
     async function set(subject, body) {
-        const s = String(subject || '').replace(/^user:/, '');
-        if (!SUBJECT.test(s)) {
-            const e = new Error('a person chooses contributor terms for themselves');
-            e.status = 403;
-            e.code = 'run.contributor.person_only';
-            throw e;
-        }
+        const s = bare(subject);
+        if (!SUBJECT.test(s)) throw problem(403, 'run.contributor.person_only', 'a person chooses contributor terms for themselves');
         const terms = normalize(body);
-        const at = now();
         const { enabled, ...rest } = terms;
-        await db.query(`INSERT INTO run_contributor_choices (subject, enabled, terms, updated_at) VALUES ($1, $2, $3, $4)
-            ON CONFLICT (subject) DO UPDATE SET enabled = EXCLUDED.enabled, terms = EXCLUDED.terms, updated_at = EXCLUDED.updated_at`,
-            [s, enabled, JSON.stringify(rest), at]);
-        return present({ enabled, terms: rest }, at);
+        const values = [s, enabled, JSON.stringify(rest), now()];
+        let row;
+        if (!enabled) {
+            // Each save moves updated_at forward, so a save that waited on the check can see it was overtaken.
+            row = await db.maybe(`INSERT INTO run_contributor_choices (subject, enabled, terms, updated_at) VALUES ($1, $2, $3, $4)
+                ON CONFLICT (subject) DO UPDATE SET enabled = EXCLUDED.enabled, terms = EXCLUDED.terms,
+                updated_at = GREATEST(EXCLUDED.updated_at, run_contributor_choices.updated_at + 1) RETURNING updated_at`, values);
+        } else {
+            const before = await db.maybe('SELECT updated_at FROM run_contributor_choices WHERE subject = $1', [s]);
+            const mine = await owned(s);
+            const notYours = terms.machines.filter((m) => !mine.has(m));
+            if (notYours.length) {
+                throw problem(422, 'run.contributor.not_your_machine', `not one of your machines: ${notYours.join(', ')}; only a machine you paired with OpenVibe Link can be offered`);
+            }
+            row = before
+                ? await db.maybe(`UPDATE run_contributor_choices SET enabled = $2, terms = $3, updated_at = GREATEST($4, updated_at + 1)
+                    WHERE subject = $1 AND updated_at = $5 RETURNING updated_at`, [...values, before.updated_at])
+                : await db.maybe(`INSERT INTO run_contributor_choices (subject, enabled, terms, updated_at) VALUES ($1, $2, $3, $4)
+                    ON CONFLICT (subject) DO NOTHING RETURNING updated_at`, values);
+            if (!row) {
+                // The same document sent twice at once (a double click, a retry) is one save, not a conflict.
+                const { updated_at: at, ...current } = await get(s);
+                let same = false;
+                try { same = JSON.stringify(normalize(current)) === JSON.stringify(terms); } catch { same = false; }
+                if (same) return present({ enabled, terms: rest }, at);
+                throw problem(409, 'run.contributor.changed', 'your terms changed while your machines were checked; nothing was saved, read them and try again');
+            }
+        }
+        return present({ enabled, terms: rest }, row.updated_at);
     }
-    return { get, set, explain: EXPLAIN };
+    async function inForce(subject) {
+        const terms = await get(subject);
+        if (!terms.enabled) return { ...terms, dropped: [] };
+        const mine = await owned(bare(subject));
+        const machines = terms.machines.filter((m) => mine.has(m));
+        return { ...terms, machines, enabled: machines.length > 0, dropped: terms.machines.filter((m) => !mine.has(m)) };
+    }
+    return { get, set, inForce, explain: EXPLAIN };
 }
 
 module.exports = { createContributorChoices, normalize, EXPLAIN };
