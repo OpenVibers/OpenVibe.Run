@@ -335,7 +335,7 @@ run that kind now (our own and shared nodes first, then the pools' providers' li
 Vast, RunPod, GPU.ai), cheapest first, with the pick and why any route cannot run.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.499.0
+- openvibe-contracts: v0.501.0
 - openvibe-sdk: v0.247.0
 - openvibe-shared: v4.523.0
 <!-- versions:end -->
