@@ -209,6 +209,8 @@ function loadConfig(env = process.env) {
             audience: env.RUN_BILLING_AUDIENCE || 'openvibe.billing',
             intervalMs: Math.max(100, int(env.RUN_BILLING_INTERVAL_MS, 5000)),
             timeoutMs: Math.max(100, int(env.RUN_BILLING_TIMEOUT_MS, 8000)),
+            // A desktop on OpenVibe's machines held and settled at Billing (server/sessions/billing.js). Off by default.
+            desktops: bool(env.RUN_DESKTOP_BILLING),
         },
     };
 }

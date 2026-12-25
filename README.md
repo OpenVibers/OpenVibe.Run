@@ -160,6 +160,18 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
 - **Metering.** One `platform.usage-sample@1` per minute of desk time (`run:<session>:<minute>`, operation
   `browser.desk`, the last one the remainder) in `run_usage_outbox`, posted to Billing by the usage relay.
   Usage stops at the TTL or idle deadline even if cleanup runs late; the end timestamp records when Run finished ending the session.
+- **Desktops on OpenVibe's machines** (`RUN_DESKTOP_BILLING`, off). The person approves the most an hour they pay
+  (`POST /api/v1/sessions?approved_hour_nano=`, their own token only; a service acting for them gets 403
+  `run.session.consent_person_only`); without it no desktop goes to a machine that charges. Before the desk is leased
+  Run writes down the quote (their own `computer.hour`, never above the approved one, for the whole `ttl_s`), then asks
+  Billing for that hold with the same request every time, so a lost reply is replayed, never doubled; only a receipt
+  holding the full quote lets the desk start. Its own lane extends the hold while the session is open and stops a desk
+  whose hold Billing closed or cannot extend before it runs unpaid. When the session ends, the metered desk time is
+  settled (`computer-second@1`, never more than the hold) and Billing's own receipt is kept; an answer that is not one,
+  or a hold already closed, is kept `unresolved`. A settle Billing cannot take waits its own turn (5 s doubling to
+  15 min). The switch governs new holds only. Not enough Vibes ends it `failed` with the reason; Billing unreachable
+  keeps it `placing`; paying not open to the person yet runs it free. Your own machine and community hosts are not
+  charged here. [server/sessions/billing.js](server/sessions/billing.js).
 - **Events.** `run.session.started` and `run.session.ended`, in the transaction that records each.
 
 ## Jobs
@@ -332,5 +344,5 @@ Vast, RunPod, GPU.ai), cheapest first, with the pick and why any route cannot ru
 <!-- versions:start -->
 - openvibe-contracts: v0.496.0
 - openvibe-sdk: v0.246.0
-- openvibe-shared: v4.515.0
+- openvibe-shared: v4.518.0
 <!-- versions:end -->
