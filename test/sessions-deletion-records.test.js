@@ -153,6 +153,22 @@ function fakeDesks() {
             assert.deepEqual((await rows()).map((r) => r.id), [rec.deletion_id]);
         });
 
+        await check('a desktop whose money Billing has not settled is held: the record says done, not complete, without its ids', async () => {
+            const s = await open();
+            await request('POST', '/sessions/' + s.id + '/end');
+            const hold = 'hld_01JZ0000000000000000000002';
+            await t.db.exec("UPDATE run_sessions SET billing_state = 'held', billing_hold_id = $2, billing_retry_at = 0 WHERE id = $1", [s.id, hold]);
+            const answer = await remove({ scope: 'session', session_id: s.id });
+            assert.deepEqual([answer.complete, answer.held], [false, [{ session_id: s.id, reason: 'billing' }]]);
+            const [last] = await list();
+            assert.deepEqual([last.deletion_id, last.state, last.complete, last.held], [answer.deletion_id, 'done', false, 1]);
+            const kept = JSON.stringify(await rows());
+            for (const id of [s.id, hold]) assert.ok(!kept.includes(id), 'the stored record holds ' + id);
+            await t.db.exec("UPDATE run_sessions SET billing_state = 'settled' WHERE id = $1", [s.id]);
+            const again = await remove({ scope: 'session', session_id: s.id });
+            assert.deepEqual([(await list())[0].deletion_id, (await list())[0].complete, (await list())[0].held], [again.deletion_id, true, 0]);
+        });
+
         await check('a deletion that finished answers its record even when the record cannot be closed', async () => {
             const exec = t.db.exec;
             const broken = (pattern) => async (sql, params) => {
