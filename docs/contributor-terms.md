@@ -34,7 +34,8 @@ document untouched.
 
 Only your own machines can be offered. While `enabled` is true, every listed machine must be one that Network's
 internal list of user-owned machines (the list job placement reads) names you as the owner of. An offline machine of
-yours still counts. A machine that is not yours, or that Network does not know, is
+yours still counts: Network leaves a machine marked down out of that list, so Run reads those too, and a machine the
+live list names belongs to whoever it names. A machine that is not yours, or that Network does not know, is
 `422 run.contributor.not_your_machine`. The answer names the machine, never whose it is. When Run cannot read that
 list, the answer is `503 run.contributor.check_unavailable` and nothing is saved. Turning the offer off
 (`enabled: false`) never needs the check. If a newer save lands while an enabled save is being checked (for example

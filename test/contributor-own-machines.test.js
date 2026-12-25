@@ -13,7 +13,19 @@ const { boot, check, done } = require('./helpers/app');
 const { createContributorChoices } = require('../server/contributor-choices');
 
 (async () => {
-    const t = await boot({ env: { OV_OAUTH_CLIENT_SECRET: 'run-test-secret' } });
+    // Network's internal list as Network answers it (OpenVibe.Network server/registry/offers.js list()): without a
+    // status filter a machine marked down is left out; status=down lists only those. The stub lists every offer.
+    let downListFails = false;
+    const asNetwork = async (url, init) => {
+        if (downListFails && String(url).includes('status=down')) return new Response('{}', { status: 502, headers: { 'Content-Type': 'application/json' } });
+        const res = await fetch(url, init);
+        if (!String(url).includes('/internal/resources') || !res.ok) return res;
+        const doc = await res.json();
+        const status = new URL(String(url)).searchParams.get('status');
+        const offers = doc.offers.filter((o) => (status ? o.health.status === status : o.health.status !== 'down'));
+        return new Response(JSON.stringify({ ...doc, offers, count: offers.length }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+    const t = await boot({ env: { OV_OAUTH_CLIENT_SECRET: 'run-test-secret' }, appOpts: { fetchImpl: asNetwork } });
     // A Run whose read of the people's own machines fails (Network answers 500 to that list only; sign-in still works).
     const listFails = async (url, init) => (String(url).includes('trust=user-owned')
         ? new Response('{}', { status: 500, headers: { 'Content-Type': 'application/json' } }) : fetch(url, init));
@@ -53,6 +65,37 @@ const { createContributorChoices } = require('../server/contributor-choices');
             const r = await put(ada, terms([adaLaptop, adaHome]));
             assert.strictEqual(r.status, 200, r.text);
             assert.deepStrictEqual([r.json.enabled, r.json.machines], [true, [adaHome, adaLaptop].sort()]);
+            // Only her offline laptop, with the list read again: still hers.
+            const alone = await put(ada, terms([adaLaptop], { concurrency: 2 }));
+            assert.strictEqual(alone.status, 200, alone.text);
+            assert.deepStrictEqual(alone.json.machines, [adaLaptop]);
+        });
+
+        await check('the check that counts an offline machine leaves placement\'s live list as it was', async () => {
+            const all = await t.dispatch.ownedOffers({ maxAgeMs: 0, withDown: true });
+            assert.ok(all.some((o) => o.node_id === adaLaptop), 'the offline machine is read for the ownership check');
+            const live = await t.dispatch.ownedOffers();
+            assert.ok(!live.some((o) => o.node_id === adaLaptop), 'placement never sees a machine that is down');
+            assert.ok(live.some((o) => o.node_id === adaHome));
+        });
+
+        await check('the offline machines\' list counts only when it is read, and never over the live owner', async () => {
+            downListFails = true;
+            try {
+                const r = await put(ada, terms([adaHome]));
+                assert.strictEqual(r.status, 503, r.text);
+                assert.strictEqual(r.json.code, 'run.contributor.check_unavailable');
+            } finally { downListFails = false; }
+            // An old record, marked down, still names Ada for Bea's machine: the live list says whose it is now.
+            const offers = [own(ada, adaHome), own(ada, adaLaptop, 'down'), own(bea, beaTower), { ...own(ada, beaTower, 'down'), offer_id: `old:${beaTower}` }];
+            t.network.setOffers(offers);
+            try {
+                const r = await put(ada, terms([beaTower]));
+                assert.strictEqual(r.status, 422, r.text);
+                // Down on both records, naming two people: it is nobody's.
+                t.network.setOffers([own(ada, adaHome), own(ada, adaLaptop, 'down'), own(bea, beaTower, 'down'), offers[3]]);
+                for (const who of [ada, bea]) assert.strictEqual((await put(who, terms([beaTower]))).status, 422);
+            } finally { t.network.setOffers([own(ada, adaHome), own(ada, adaLaptop, 'down'), own(bea, beaTower)]); }
         });
 
         await check('a list that cannot be read saves nothing, and turning off still works', async () => {

@@ -9,7 +9,7 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 - Contributor terms offer only your own machines (follow-up of plan new 339): `PUT /api/v1/me/contributor` with
   `enabled: true` checks each listed machine against Network's internal list of user-owned machines, the list job
   placement reads, read afresh. A machine that is not yours is 422 `run.contributor.not_your_machine`, naming the
-  machine but never whose it is; an offline machine of yours still counts. A list that cannot be read is 503
+  machine but never whose it is; an offline machine of yours still counts (Run reads Network's machines marked down too, never into placement's list). A list that cannot be read is 503
   `run.contributor.check_unavailable` and saves nothing. Turning the offer off needs no check. A save that was checking
   when a newer save landed (an "off") is 409 `run.contributor.changed`, so the "off" stays; the same document sent
   twice at once is one save. `inForce(subject)` gives the terms an enforcer may use: only the machines the person owns
