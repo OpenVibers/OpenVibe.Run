@@ -1,7 +1,7 @@
 'use strict';
 // Scoped deletion (plan new 53): a session held because Bot may still hold its desk is erased by the desk cleanup sweep
-// once the desk has closed, so nobody has to send the request again. A failed cleanup erases nothing, and a session
-// nobody deleted keeps its row.
+// once the desk has closed, so nobody has to send the request again. A failed cleanup erases nothing, a session
+// nobody deleted keeps its row, and a desktop whose money Billing has not settled keeps its row for settleDue.
 const assert = require('node:assert/strict');
 const { ids } = require('openvibe-contracts');
 const { boot, check, done } = require('./helpers/app');
@@ -112,6 +112,27 @@ function fakeDesks() {
             await sweep();
             await until(async () => Number((await t.db.one('SELECT count(*)::int AS n FROM run_sessions WHERE owner = $1', ['user:' + subject])).n) === 0);
             assert.ok(!desks.desktops.has(s.desk));
+        });
+
+        await check('a desktop whose money Billing has not settled: the sweep ends its desk but keeps the row, a resend once settled erases it', async () => {
+            const s = await open();
+            // As main's desktop billing leaves an ended desktop until settleDue has settled its hold (server/sessions/billing.js).
+            await t.db.exec("UPDATE run_sessions SET billing_state = 'held', billing_hold_id = 'hold_1' WHERE id = $1", [s.id]);
+            desks.failEnd = 1;
+            const rec = await remove({ scope: 'session', session_id: s.id });
+            assert.deepEqual([rec.complete, rec.held], [false, [{ session_id: s.id, reason: 'desk_cleanup' }]]);
+            await sweep();
+            await until(async () => (await t.db.one('SELECT desk_cleanup_after FROM run_sessions WHERE id = $1', [s.id])).desk_cleanup_after == null);
+            assert.ok(!desks.desktops.has(s.desk), 'the desk closed');
+            const kept = await t.db.one('SELECT billing_state, billing_hold_id FROM run_sessions WHERE id = $1', [s.id]);
+            assert.deepEqual([kept.billing_state, kept.billing_hold_id], ['held', 'hold_1'], 'the unsettled money row stays for settleDue');
+            const again = await remove({ scope: 'session', session_id: s.id });
+            assert.deepEqual([again.complete, again.held], [false, [{ session_id: s.id, reason: 'billing' }]]);
+            await t.db.exec("UPDATE run_sessions SET billing_state = 'settled' WHERE id = $1", [s.id]);
+            const last = await remove({ scope: 'session', session_id: s.id });
+            assert.deepEqual([last.complete, last.held], [true, []]);
+            assert.equal(await count('run_sessions', s.id), 0);
+            await request('GET', '/sessions/' + s.id, { status: 404 });
         });
 
         await check('the erase after the cleanup fails once: the cleanup stays due, and the next sweep erases the session', async () => {

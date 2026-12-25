@@ -14,8 +14,8 @@ const { ids } = require('openvibe-contracts');
 
 const COLUMNS = ['id', 'owner', 'via', 'kind', 'state', 'width', 'height', 'ttl_s', 'idle_s', 'machine_asked', 'requirements', 'idempotency_key', 'task_origins',
     'compute_pool', 'compute_strategy', 'compute_decision', 'request_digest', 'machine', 'desk', 'trust', 'offer_id', 'reasons', 'created_at', 'started_at', 'last_used_at', 'ended_at', 'end_reason',
-    'end_detail', 'metered_minutes', 'lease_checked_at', 'desk_cleanup_after', 'task_id', 'curtain', 'control_lease', 'template', 'actor_id', 'egress_label', 'updated_at'];
-const JSON_COLUMNS = new Set(['requirements', 'reasons', 'compute_decision', 'control_lease', 'task_origins']);
+    'end_detail', 'metered_minutes', 'lease_checked_at', 'desk_cleanup_after', 'task_id', 'curtain', 'control_lease', 'template', 'actor_id', 'egress_label', 'billing_max_hour_nano', 'updated_at'];
+const JSON_COLUMNS = new Set(['requirements', 'reasons', 'compute_decision', 'control_lease', 'task_origins', 'billing_receipt']);
 
 const iso = (ms) => (ms == null ? null : new Date(Number(ms)).toISOString());
 const json = (v, dflt) => { if (v == null) return dflt; if (typeof v === 'object') return v; try { return JSON.parse(v); } catch { return dflt; } };
@@ -102,14 +102,16 @@ async function advanceDeskCleanup(db, id, previous, next) {
 /** The desk cleanup that `previous` claimed has ended the desk: the cleanup is cleared, and a session its person deleted
  *  while it was due (server/sessions/deletion.js marks it erase_after_cleanup, read fresh here) is erased with what it
  *  left, all in one transaction. A failed erase rolls the clearing back too, so the cleanup stays due and the next sweep
- *  comes back to it. → false when another pass owns the cleanup now (or the row is gone), else { erased } */
+ *  comes back to it. A desktop whose money Billing has not settled (billing_state quoted or held) keeps its row, as the
+ *  deletion keeps it: settleDue retries from that row (server/sessions/billing.js), and the same deletion request
+ *  finishes it once settled. → false when another pass owns the cleanup now (or the row is gone), else { erased } */
 async function closeDeskCleanup(db, id, previous) {
     return db.tx(async (t) => {
         const row = await t.maybe("UPDATE run_sessions SET desk_cleanup_after = NULL WHERE id = $1 AND state = 'ended' AND desk_cleanup_after = $2 RETURNING erase_after_cleanup", [id, previous]);
         if (!row) return false;
         if (row.erase_after_cleanup == null) return { erased: false };
         for (const table of ['run_session_control_guests', 'run_session_actions', 'run_session_fill_requests']) await t.exec(`DELETE FROM ${table} WHERE session_id = $1`, [id]);
-        return { erased: await t.exec('DELETE FROM run_sessions WHERE id = $1', [id]) > 0 };
+        return { erased: await t.exec("DELETE FROM run_sessions WHERE id = $1 AND (billing_state IS NULL OR billing_state NOT IN ('quoted', 'held'))", [id]) > 0 };
     });
 }
 

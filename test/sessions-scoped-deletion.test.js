@@ -291,6 +291,25 @@ function fakeDesks() {
             assert.deepEqual(await late, { code: 'run.session.control_held' }, 'the command was sent after the share was revoked');
             await request('POST', '/sessions/' + s.id + '/end');
         });
+
+        // A desktop on OpenVibe's machines whose settle Billing could not take yet (server/sessions/billing.js): its row is
+        // what settleDue retries from, so erasing it would leave the minutes uncharged and the hold never given back.
+        for (const scope of ['session', 'all']) await check(`${scope}: a session whose money Billing has not settled yet keeps its row until it is settled`, async () => {
+            const s = await open();
+            await request('POST', '/sessions/' + s.id + '/end');
+            await t.db.exec("UPDATE run_sessions SET billing_state = 'held', billing_hold_id = $2, billing_retry_at = 0 WHERE id = $1", [s.id, 'hld_01JZ0000000000000000000001']);
+            const body = scope === 'all' ? { scope } : { scope, session_id: s.id };
+            const rec = await remove(body);
+            assert.deepEqual([rec.complete, rec.held], [false, [{ session_id: s.id, reason: 'billing' }]]);
+            const kept = await t.db.one('SELECT billing_state, billing_hold_id FROM run_sessions WHERE id = $1', [s.id]);
+            assert.deepEqual(kept, { billing_state: 'held', billing_hold_id: 'hld_01JZ0000000000000000000001' }, 'the row settleDue retries from is kept');
+            assert.equal(await count('run_session_actions', s.id), 0, 'the timeline is erased already');
+            // Billing settles it on a later try; the same request then finishes.
+            await t.db.exec("UPDATE run_sessions SET billing_state = 'settled' WHERE id = $1", [s.id]);
+            const again = await remove(body);
+            assert.deepEqual([again.complete, again.held], [true, []]);
+            assert.equal(await count('run_sessions', s.id), 0);
+        });
     } finally { await t.close(); }
     done();
 })();
