@@ -19,7 +19,7 @@ A `PUT` replaces the complete document with:
 | Field | Meaning |
 |---|---|
 | `enabled` | boolean; an offer needs machines, kinds and at least one availability window |
-| `machines` | explicit host scope: `dev_…` machine ids, at most 16 |
+| `machines` | explicit host scope: `dev_…` machine ids, at most 16, each one of your own while `enabled` |
 | `kinds` | what may run there: `browser`, `desktop`, `code`, `linux`, `function`, `ai` |
 | `models` | models offered when `ai` is among the kinds |
 | `hours` | UTC windows `[{ start, end }]`, `0 ≤ start < end ≤ 24`, non-overlapping |
@@ -30,7 +30,18 @@ A `PUT` replaces the complete document with:
 | `verification` | opt-in flags `{ canaries, spot_reruns }` |
 
 An unknown field, missing choice or invalid value is `422 run.contributor.invalid` and leaves the previous
-document untouched. Saving terms records choices only: it does not publish an offer, place a request, turn on
+document untouched.
+
+Only your own machines can be offered. While `enabled` is true, every listed machine must be one that Network's
+internal list of user-owned machines (the list job placement reads) names you as the owner of. An offline machine of
+yours still counts. A machine that is not yours, or that Network does not know, is
+`422 run.contributor.not_your_machine`. The answer names the machine, never whose it is. When Run cannot read that
+list, the answer is `503 run.contributor.check_unavailable` and nothing is saved. Turning the offer off
+(`enabled: false`) never needs the check. If a newer save lands while an enabled save is being checked (for example
+you turned the offer off), the enabled save is `409 run.contributor.changed` and the newer one stays. The same
+document sent twice at once is saved once. When terms are enforced, Run uses only the machines you own at that
+moment. Terms saved before this check existed, and machines that have changed owners since, are left out, and an
+offer with none of your machines left is off. Saving terms records choices only: it does not publish an offer, place a request, turn on
 any production setting or move credits. Placement and payout enforcement are separate slices. Contributor terms
 are included in the owner's account export as `contributor-terms.json` and deleted with the account by account
 deletion.
