@@ -257,12 +257,14 @@ then the route answers `404 run.workflow_not_open` and the `/workflows` card sho
 - **Who.** A person, through a first-party service (`X-OV-Subject` + `X-OV-Project`); a service for itself is `403
   run.workflow_person_required`. An id that is not a listed creation workflow is `404 run.workflow_not_found`.
 - **The form and the run.** openvibe-sdk/agents/blueprint `compile()` fills the form (a missing, unknown or wrong
-  field is `422 run.invalid_input` with each field's `at` and `why`). It compiles the blueprint with no install, so
+  field, or one sent as null, an object or a list, is `422 run.invalid_input` with each field's `at` and `why`). It compiles the blueprint with no install, so
   every tool asks first and the money budget is the SDK's cap for a one-time run. The Writer gets its `budget.split`
   share of that cap, and the job's wall time is that share's seconds. The args carry the `agents.run-start@1` start,
   the loop, the dispatch need and the destination tool. A model the person picks wins over the blueprint's pick.
 - **Twice.** The `Idempotency-Key` header is permanent, as on `POST /jobs`: a repeat (even two at once) answers the
-  first run, and other inputs under the same key are `409 run.idempotency.conflict`.
+  first run, and other inputs under the same key are `409 run.idempotency.conflict`. Run keeps it as
+  `workflow:<id>:<key>`, so a key is at most 128 characters less that prefix (109 for `blog-post`); a longer one is
+  `422 run.invalid_input` before anything is stored.
 
 ## Tests
 

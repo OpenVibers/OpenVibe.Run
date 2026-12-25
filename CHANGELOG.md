@@ -23,7 +23,9 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   `POST /api/v1/workflows/:id/runs` takes a person's filled-in form (`{ inputs, model? }`, through a service acting
   for them) and starts one run of the Writer role as a `linux` job. openvibe-sdk/agents/blueprint `compile()` fills the
   form with no install, so every tool asks first and the money budget is the SDK's one-time cap, of which the Writer
-  gets its share. The Idempotency-Key is permanent, as on `POST /jobs`. When starts are on and a machine can take the
+  gets its share. A field sent as null, an object or a list is 422, never a run on the words "null". The
+  Idempotency-Key is permanent, as on `POST /jobs`, and is at most 109 characters here (it is kept as
+  `workflow:<id>:<key>`), checked before anything is stored. When starts are on and a machine can take the
   job, the `/workflows` card shows the start call.
 - A creation workflow next to the race (plan new 337): `blog-post`, an `agents.play@1` whose writer role runs the
   `agents.blueprint@1` `bp_run-blog-post@1` (its form: blog, topic, length; a medium-size model; the Blog MCP tools

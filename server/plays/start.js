@@ -18,7 +18,7 @@
 const contracts = require('openvibe-contracts');
 const blueprints = require('openvibe-sdk/agents/blueprint');
 const { fail } = require('../util');
-const { checkLimits } = require('../api/v1');
+const { checkLimits, IDEMPOTENCY_RE } = require('../api/v1');
 const create = require('./create');
 const { MACHINE_CLASS } = require('./race');
 
@@ -65,6 +65,11 @@ function jobOf(workflow, body) {
     const given = body.inputs === undefined ? {} : body.inputs;
     if (!given || typeof given !== 'object' || Array.isArray(given)) fail(400, 'run.invalid_request', 'inputs must be an object of the form\'s fields');
     const { play, blueprint, destination } = workflow;
+    // A field is words, a number or yes/no. compile() would turn null, an object or a list into the words "null",
+    // "[object Object]" or "a,b" (a required field left null would pass as "null"), and a run would start on them.
+    const mistyped = blueprint.inputs.filter((i) => given[i.id] !== undefined && !['string', 'number', 'boolean'].includes(typeof given[i.id]))
+        .map((i) => ({ at: `/inputs/${i.id}`, why: `${i.label} is words, a number or yes or no, never null, an object or a list` }));
+    if (mistyped.length) fail(422, 'run.invalid_input', `the form is not filled in right: ${mistyped.map((e) => `${e.at}: ${e.why}`).join('; ')}`, { errors: mistyped });
     let compiled;
     try { compiled = blueprints.compile(blueprint, { inputs: given, text: textOf(blueprint, given) }); } catch (e) {
         if (e && e.name === 'BlueprintError') fail(422, 'run.invalid_input', `the form is not filled in right: ${e.message}`, { errors: e.errors });
@@ -102,11 +107,18 @@ function createWorkflowStarts({ config, db, jobs, events, stream, now = () => Da
         }
         const workflow = create.listed().find((w) => w.play.id === id);
         if (!workflow) fail(404, 'run.workflow_not_found', 'no creation workflow by that id is listed here');
+        // The key is stored as workflow:<id>:<key>, and the job's read result holds it to the contract's 128 characters:
+        // a longer one would be stored and queued, then answered 500 on this call, every retry and every read of the job.
+        const prefix = `workflow:${id}:`;
+        const key = `${prefix}${idempotencyKey}`;
+        if (!IDEMPOTENCY_RE.test(key)) {
+            fail(422, 'run.invalid_input', `the Idempotency-Key is at most ${128 - prefix.length} characters for this workflow (Run keeps it as ${prefix}<key>)`);
+        }
         const made = jobOf(workflow, body);
         checkLimits({ ...made.body, inputs: [] }, config.limits);
         const at = now();
         const out = await db.tx(async (t) => {
-            const minted = await jobs.mint(t, made.body, { projectId, requester, via, idempotencyKey: `workflow:${id}:${idempotencyKey}`, now: at });
+            const minted = await jobs.mint(t, made.body, { projectId, requester, via, idempotencyKey: key, now: at });
             if (minted.created) await events.queued(t, minted.row, { traceparent });
             return minted;
         });

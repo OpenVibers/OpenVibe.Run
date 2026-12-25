@@ -140,6 +140,39 @@ function people(t) {
             assert.strictEqual((await p.rows()).length, 0, 'no job from a refused start');
         });
 
+        await check('a field sent as null, an object or a list is 422 and makes no job, never a run on the words "null"', async () => {
+            const p = people(t);
+            for (const topic of [null, { about: 'rain' }, ['rain', 'smell']]) {
+                const r = await p.start({ inputs: { ...FORM, topic } });
+                assert.strictEqual(r.status, 422, `${JSON.stringify(topic)}: ${r.text}`);
+                assert.strictEqual(r.json.code, 'run.invalid_input');
+                assert.deepStrictEqual(r.json.errors.map((e) => e.at), ['/inputs/topic'], r.text);
+            }
+            assert.strictEqual((await p.rows()).length, 0, 'no job from a field that is not words');
+        });
+
+        await check('an Idempotency-Key too long once kept as workflow:<id>:<key> is 422 before any job; the longest that fits starts and reads back', async () => {
+            const p = people(t);
+            for (const n of [110, 128]) {
+                const r = await p.start({ inputs: FORM }, { 'Idempotency-Key': 'k'.repeat(n) });
+                assert.strictEqual(r.status, 422, `${n}: ${r.text}`);
+                assert.strictEqual(r.json.code, 'run.invalid_input');
+                assert.ok(r.text.includes('at most 109 characters'), r.text);
+            }
+            assert.strictEqual((await p.rows()).length, 0, 'no job is stored and queued under a key its read result cannot hold');
+            const fits = 'k'.repeat(109);
+            const r = await p.start({ inputs: FORM }, { 'Idempotency-Key': fits });
+            assert.strictEqual(r.status, 201, r.text);
+            assert.strictEqual(r.json.job.idempotency_key, `workflow:blog-post:${fits}`);
+            const again = await p.start({ inputs: FORM }, { 'Idempotency-Key': fits });
+            assert.strictEqual(again.status, 200, again.text);
+            const read = await t.call('GET', `/api/v1/jobs/${r.json.job.id}`, {
+                token: t.network.signService({ sub: 'svc:blog', cap: ['run.job.read'] }),
+                headers: { 'X-OV-Subject': p.person, 'X-OV-Project': p.project },
+            });
+            assert.strictEqual(read.status, 200, read.text);
+        });
+
         await check('only a person, through a service acting for them, starts a listed creation workflow', async () => {
             const project = ids.newId('project');
             const self = await t.call('POST', '/api/v1/workflows/blog-post/runs', {
