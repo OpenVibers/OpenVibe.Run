@@ -80,7 +80,10 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null, grantOwn
         return row;
     }
     const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch((err) => {
-        if (err && err.status && err.code) return problem(res, req, err.status, err.code, err.detail || err.message);
+        if (err && err.status && err.code) {
+            if (err.retryAfterS) res.setHeader('Retry-After', String(err.retryAfterS));   // run.draining (server/drain.js)
+            return problem(res, req, err.status, err.code, err.detail || err.message);
+        }
         return next(err);
     });
 
