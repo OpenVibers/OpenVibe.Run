@@ -21,7 +21,7 @@
  * run.job.* event (server/jobs/events.js) exists if and only if the change committed.
  */
 const contracts = require('openvibe-contracts');
-const { identity } = require('./args-end');
+const { identity, ERASED } = require('./args-end');
 const startWaits = require('./start-waits');
 const { fail, iso, readCursor, cursorOf, requirementsDefault, newJobId } = require('../util');
 
@@ -163,6 +163,9 @@ async function mint(db, body, { projectId, requester, via = null, idempotencyKey
     if ((via || out.row.via) && (out.row.requester !== requester || (out.row.via || null) !== via)) {
         fail(409, 'run.idempotency.conflict', `idempotency_key ${idempotencyKey} was already used in this project`);
     }
+    // The first job's arguments left with its requester's account (server/jobs/args-end.js): nothing says this is the
+    // same request, so it is not answered as one.
+    if (out.row.args_ended === ERASED) fail(409, 'run.idempotency.conflict', `idempotency_key ${idempotencyKey} was already used in this project`);
     if (canonical(recordOf(out.row)) !== canonical(recordOf(row))) {
         fail(409, 'run.idempotency.conflict', `idempotency_key ${idempotencyKey} was first used by ${out.row.id} with a different body`);
     }

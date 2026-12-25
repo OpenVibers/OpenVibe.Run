@@ -33,7 +33,7 @@ contracts.validate = (id, value) => {
 
 async function main() {
     await check('the migration creates event_waits exactly as openvibe-sdk waitsSchema() writes it', async () => {
-        const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0043_job_start_waits.sql'), 'utf8');
+        const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0044_job_start_waits.sql'), 'utf8');
         assert.ok(sql.includes(waitsSchema()), 'the migration carries waitsSchema() verbatim');
     });
 
