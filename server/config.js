@@ -127,6 +127,8 @@ function loadConfig(env = process.env) {
             // first-party service acting for them is refused, so an AI cannot grant itself a desk its person took back.
             // Off by default until Actor's open and "give back" steps stop granting through its service token.
             grantOwnerOnly: env.RUN_SESSION_GRANT_OWNER_ONLY === '1',
+            // Scoped deletion (plan new 53, server/sessions/deletion.js): POST /api/v1/deletions. Off unless 1.
+            deletionEnabled: env.RUN_SCOPED_DELETION === '1',
             tickMs: Math.max(200, int(env.RUN_SESSION_TICK_MS, 2000)),
             maxOpen: Math.max(1, int(env.RUN_SESSIONS_PER_PERSON, 3)),
             leaseCheckMs: Math.max(1000, int(env.RUN_SESSION_LEASE_CHECK_MS, 30000)),
