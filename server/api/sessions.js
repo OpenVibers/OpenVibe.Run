@@ -12,12 +12,17 @@
  *   POST /api/v1/sessions/:id/commands       run.session.control  run.session-control-request@1 → run.session-control-result@1
  *   POST /api/v1/sessions/:id/end            run.session.control  → run.session@1, ended
  *   GET  /api/v1/sessions/:id/still          run.session.read     the newest frame (JPEG, at most 640 px, at most 1/s);
- *                                                                 the curtain picture while "Curtain now" is up
+ *                                                                 the curtain picture while "Curtain now" is up; when the
+ *                                                                 desk says what its picture is (plan item 170), also
+ *                                                                 X-OV-Frame-Seq, X-OV-Frame-Changed, X-OV-Frame-Blank
  *   POST /api/v1/sessions/:id/curtain        run.session.control  { up } → run.session@1
  *   POST /api/v1/sessions/:id/control/grant  run.session.control  { holder } → { lease }; with RUN_SESSION_GRANT_OWNER_ONLY=1
  *                                                                 the person's own sign-in only (a svc: caller is 403)
  *   POST /api/v1/sessions/:id/control/request run.session.control → { lease }; takes an unheld desk, except that with
  *                                                                 RUN_SESSION_GRANT_OWNER_ONLY=1 an AI's request is only recorded
+ *   POST /api/v1/deletions                   run.session.control  { scope, … } → the completion record (server/sessions/
+ *                                                                 deletion.js); only with RUN_SCOPED_DELETION=1, and
+ *                                                                 `all` only from the person's own sign-in
  *
  * The still is the one exception to this API's "401 for a signed-out caller": anyone who is not the session's person,
  * or a first-party service holding run.session.read and naming them, gets the same 404 as a session that does not
@@ -34,7 +39,7 @@ const USER_SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SESSION_RE = /^ses_[0-9A-HJKMNP-TV-Z]{26}$/;
 const TASK_RE = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 
-function sessionsRouter({ sessions, verifyFillToken = async () => null, grantOwnerOnly = false }) {
+function sessionsRouter({ sessions, deletion = null, verifyFillToken = async () => null, grantOwnerOnly = false }) {
     const r = express.Router();
     const problem = (res, req, status, code, detail) => http.sendProblem(res, status, code, { detail, ctx: req.ov });
 
@@ -210,6 +215,14 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null, grantOwn
         res.set('X-Content-Type-Options', 'nosniff');
         res.set('Content-Type', shot.type);
         res.set('Content-Length', String(shot.bytes.length));
+        // Plan item 170: a viewer skips a picture whose seq it already has, and says "nothing has loaded" when blank.
+        // Each header is sent only when the desk said it; the curtain says none.
+        const f = shot.frame;
+        if (f) {
+            res.set('X-OV-Frame-Seq', String(f.seq));
+            if (typeof f.changed === 'boolean') res.set('X-OV-Frame-Changed', String(f.changed));
+            if (typeof f.blank === 'boolean') res.set('X-OV-Frame-Blank', String(f.blank));
+        }
         res.status(200).end(shot.bytes);
     }));
     // Curtain now: the privacy screen, so the next still is the curtain picture and never the desk.
@@ -220,6 +233,12 @@ function sessionsRouter({ sessions, verifyFillToken = async () => null, grantOwn
         if (up === null) return problem(res, req, 422, 'run.session.invalid', 'up is true (raise the curtain) or false (lift it)');
         const saved = await sessions.setCurtain(row, up);
         res.json(sessions.present(saved));
+    }));
+    if (deletion) r.post('/deletions', wrap(async (req, res) => {
+        const w = who(req, res, 'run.session.control');
+        if (!w) return;
+        if (req.body && req.body.scope === 'all' && w.via) return problem(res, req, 403, 'run.deletion.person_only', 'Only you can delete everything, from your own sign-in.');
+        res.json(await deletion.run(w.owner, req.body));
     }));
     return r;
 }
