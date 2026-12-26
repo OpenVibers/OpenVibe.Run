@@ -252,7 +252,9 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   (`GET {OV_NETWORK_URL}/api/v1/offers?kind=node`) by `openvibe-sdk/placement` `plan()`, on the job's own
   `requirements`; `node_id`, `provider` and `region` are recorded on Run's row. A class no node offers keeps the job
   queued until an offer appears or its `ttl_ms` ends it `expired` with `run.job.unplaceable`. Offers are cached for `RUN_OFFERS_TTL_MS`; a Network that does not answer
-  is retried, never a reason to fail a job.
+  is retried, never a reason to fail a job. With `RUN_INTERACTIVE_RESERVE_SLOTS` (0, off, by default) a background or bulk job
+  leaves that many of a machine's free worker slots to interactive, realtime and critical jobs and waits queued
+  instead; a machine Run knows only one slot of is never held back from anyone.
 
 ## Races (the Arena on the one engine)
 
