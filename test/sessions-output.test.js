@@ -71,9 +71,9 @@ await check('retention cap evicts oldest whole chunks and a lagging reader is to
     } finally { await t.close(); }
 });
 
-await check('a database already migrated through every other migration takes the output migration on upgrade', async () => {
+await check('a database already migrated through every migration numbered below it takes the output migration on upgrade', async () => {
     // Production runs main's migrations first; the SDK refuses a migration numbered below one already applied
-    // ("older than applied migration …"), so this one has to come after all of them.
+    // ("older than applied migration …"), so this one has to come after all of them (and the test copies only those).
     const fs = require('fs');
     const os = require('os');
     const path = require('path');
@@ -84,10 +84,14 @@ await check('a database already migrated through every other migration takes the
     const before = fs.mkdtempSync(path.join(os.tmpdir(), 'run-mig-'));
     const db = createDb({ pglite: true, service: 'run-migrate-test', max: 1, log: { log() {}, warn() {}, error() {} } });
     try {
-        for (const f of fs.readdirSync(MIGRATIONS)) if (f.endsWith('.sql') && f !== mine) fs.copyFileSync(path.join(MIGRATIONS, f), path.join(before, f));
+        // Only the migrations numbered below this one: copying every other file would also copy the next migration
+        // anyone adds, and then the SDK refuses this one as older than an applied one.
+        const num = (f) => parseInt(f, 10);
+        for (const f of fs.readdirSync(MIGRATIONS)) if (f.endsWith('.sql') && num(f) < num(mine)) fs.copyFileSync(path.join(MIGRATIONS, f), path.join(before, f));
         await db.migrate({ dir: before, log: { log() {} } });
         const out = await db.migrate({ dir: MIGRATIONS, log: { log() {} } });
-        assert.deepStrictEqual(out.applied.map((m) => m.name), ['session_output']);
+        // It applies first; any migration numbered after it (someone's next) may follow it here.
+        assert.strictEqual(out.applied.map((m) => m.name)[0], 'session_output');
         assert.strictEqual(Number(await db.value('SELECT count(*)::int FROM session_output_chunks')), 0);
     } finally { await db.close(); fs.rmSync(before, { recursive: true, force: true }); }
 });

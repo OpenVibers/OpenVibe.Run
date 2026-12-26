@@ -154,7 +154,11 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
 - **Placement.** The request's own `machine`, or nowhere. Otherwise the hosts Bot lists for the person: online with
   room, in the trust classes the requirements allow (first-party, then community, by default; user-owned only when
   the requirements name it), most free desks first. A full host is skipped; with none, the session waits `placing`
-  until its `ttl_s`, then ends `unplaceable`.
+  until its `ttl_s`, then ends `unplaceable`. A `machine` whose name another of the person's own desk hosts also has
+  (in Bot's browser or desktop list; names folded as OpenVibe.Computer folds them: Unicode-equivalent spellings,
+  marks that draw nothing, blanks that take room read as a space, case and extra spaces) is refused `409 run.session.machine_ambiguous` rather than guessed;
+  a placing session that meets such a clash ends `unplaceable` before any desk is leased (plan 282). The request
+  waits at most 3 s for Bot's lists; placement checks again. Bot lists no machine that is offline or runs no desks.
 - **Its life.** `ttl_s` (default 3600) bounds it. `idle_s` (default 900) without a command ends it. Every
   `RUN_SESSION_LEASE_CHECK_MS` (30 s) Run asks Bot whether the desk is still leased: a host that dropped it ends the
   session `host_lost`. A person holds `RUN_SESSIONS_PER_PERSON` (3) at once.
@@ -167,6 +171,11 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
 - **Metering.** One `platform.usage-sample@1` per minute of desk time (`run:<session>:<minute>`, operation
   `browser.desk`, the last one the remainder) in `run_usage_outbox`, posted to Billing by the usage relay.
   Usage stops at the TTL or idle deadline even if cleanup runs late; the end timestamp records when Run finished ending the session.
+- **Closing the desk.** A desk Bot does not confirm closed when its session stops is kept and tried again six times,
+  each wait twice the last (1 to 15 minutes). Until it closes, the session's `end.detail` says the desk is still being
+  closed; after the last try it says an operator has to close it, and Run logs the desk. The same holds when the lease
+  check, the still or a command finds the host offline (Bot's 404 other than `bot.lease_not_found` keeps the lease): the
+  session ends `host_lost` and its desk is kept for this cleanup. Only `bot.lease_not_found` counts as already closed.
 - **Desktops on OpenVibe's machines** (`RUN_DESKTOP_BILLING`, off). The person approves the most an hour they pay
   (`POST /api/v1/sessions?approved_hour_nano=`, their own token only; a service acting for them gets 403
   `run.session.consent_person_only`); without it no desktop goes to a machine that charges. Before the desk is leased
@@ -350,7 +359,7 @@ run that kind now (our own and shared nodes first, then the pools' providers' li
 Vast, RunPod, GPU.ai), cheapest first, with the pick and why any route cannot run.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.501.0
-- openvibe-sdk: v0.247.0
-- openvibe-shared: v4.524.0
+- openvibe-contracts: v0.503.0
+- openvibe-sdk: v0.249.0
+- openvibe-shared: v4.526.0
 <!-- versions:end -->
