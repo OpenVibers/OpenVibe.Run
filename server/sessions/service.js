@@ -988,8 +988,31 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         return Promise.all([again, paid]).then(() => undefined);
     }
 
+    const OUTPUT_STREAMS = new Set(['stdout', 'stderr', 'system']);
+    const OUTPUT_CAP_BYTES = Math.max(1024, Number(cfg.outputCapBytes) || 1048576);
+    const OUTPUT_CHUNK_MAX_BYTES = 262144;
+
+    /** Append producer output to the session's ring (item 125). Offsets are monotonic per session. */
+    async function appendOutput(id, stream, data) {
+        if (!OUTPUT_STREAMS.has(stream)) throw new SessionError(422, 'run.session.output_stream', 'stream must be one of stdout|stderr|system');
+        const text = String(data == null ? '' : data);
+        if (!text) return null;
+        if (Buffer.byteLength(text, 'utf8') > OUTPUT_CHUNK_MAX_BYTES) throw new SessionError(422, 'run.session.output_too_large', `one chunk is at most ${OUTPUT_CHUNK_MAX_BYTES} bytes`);
+        const row = await store.get(db, id);
+        if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        return await store.appendOutput(db, id, stream, text, { capBytes: OUTPUT_CAP_BYTES, now });
+    }
+
+    /** Read from a byte offset: exactly the bytes after it, or `truncated` when retention already evicted them. */
+    async function readOutput(id, opts = {}) {
+        const row = await store.get(db, id);
+        if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        return await store.readOutput(db, id, opts);
+    }
+
     return {
         create, act, finish, dropProfile, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, tick, deskCleanups, SessionError,
+        appendOutput, readOutput,
         createFillRequest, approveFill, decideFill, listFillRequests, getFillRequest,
         get: (id) => store.get(db, id),
         list: (owner, opts) => store.listOf(db, owner, opts),

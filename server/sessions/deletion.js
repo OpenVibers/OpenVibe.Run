@@ -5,8 +5,8 @@
  *
  *   view       { session_id, subject }  one person's share of one session: the grant goes, and the controls come back
  *                                       to the owner if that person held them
- *   session    { session_id }           one session: its shares go, its desk stops, then its timeline, fill requests
- *                                       and the session itself are erased
+ *   session    { session_id }           one session: its shares go, its desk stops, then its timeline, fill requests,
+ *                                       process output and the session itself are erased
  *   task       { task_id }              every session of one task, each as `session`
  *   workspace  { actor_id }             one agent's saved sign-ins: its open session stops without saving, then the
  *                                       sealed copy is erased (its past sessions stay)
@@ -77,6 +77,8 @@ function createDeletion({ db, sessions, now = () => Date.now() }) {
         }
         rec.add('run_session_actions', await db.exec('DELETE FROM run_session_actions WHERE session_id = $1', [row.id]));
         rec.add('run_session_fill_requests', await db.exec('DELETE FROM run_session_fill_requests WHERE session_id = $1', [row.id]));
+        // Its process output too (item 125): a held row keeps no output, so it goes now and not with the row.
+        rec.add('session_output_chunks', await db.exec('DELETE FROM session_output_chunks WHERE session_id = $1', [row.id]));
         const gone = await db.exec(`DELETE FROM run_sessions WHERE id = $1 AND owner = $2 AND ${ERASABLE}`, [row.id, row.owner]);
         if (gone) { rec.add('run_sessions', gone); return; }
         // Not erased: held while its desk cleanup is due or its money unsettled, unless another request erased it meanwhile.
@@ -131,6 +133,7 @@ function createDeletion({ db, sessions, now = () => Date.now() }) {
             // its session row (and with it the cleanup that ends the desk): what it left is erased now, the row when the
             // same request comes again.
             await each((await db.many(`SELECT id FROM run_sessions WHERE owner = $1 AND NOT (${ERASABLE}) ORDER BY created_at`, [owner])).map((r) => r.id), false);
+            rec.add('session_output_chunks', await db.exec(`DELETE FROM session_output_chunks WHERE session_id IN (SELECT id FROM run_sessions WHERE owner = $1 AND ${ERASABLE})`, [owner]));
             rec.add('run_sessions', await db.exec(`DELETE FROM run_sessions WHERE owner = $1 AND ${ERASABLE}`, [owner]));
             // One opened after that is not erased under its running desk: it is held, and the same request stops it.
             for (const { id } of await db.many("SELECT id FROM run_sessions WHERE owner = $1 AND state <> 'ended' ORDER BY created_at", [owner])) {

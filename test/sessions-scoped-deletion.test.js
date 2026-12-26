@@ -150,8 +150,11 @@ function fakeDesks() {
         await check('all: only from the person’s own sign-in; every desk stops and nothing of theirs is left', async () => {
             await remove({ scope: 'all' }, { as: actor, status: 403 });
             const s = await open();
+            await t.app.locals.sessions.appendOutput(s.id, 'stderr', 'oops\n');
             const rec = await remove({ scope: 'all' });
             assert.equal(rec.revoked.sessions_stopped, 1);
+            assert.equal(rec.erased.session_output_chunks, 1, 'the record names the erased output');
+            assert.equal(await count('session_output_chunks', s.id), 0);
             assert.ok(rec.erased.run_sessions >= 1);
             assert.ok(rec.complete);
             assert.equal(desks.desktops.size, 0);
@@ -182,9 +185,12 @@ function fakeDesks() {
         await check('Bot answers 503 to the desk end: the session is held and its cleanup queued, not erased as done', async () => {
             const s = await open();
             const desk = (await request('GET', '/sessions/' + s.id)).placement.desk;
+            await t.app.locals.sessions.appendOutput(s.id, 'stdout', 'what the desk printed');
             desks.failEnd = 1;
             const rec = await remove({ scope: 'session', session_id: s.id });
             assert.deepEqual([rec.complete, rec.held], [false, [{ session_id: s.id, reason: 'desk_cleanup' }]]);
+            assert.equal(rec.erased.session_output_chunks, 1, 'the record names the erased output');
+            assert.equal(await count('session_output_chunks', s.id), 0, 'its process output is erased already, not kept with the held row');
             assert.ok(desks.desktops.has(desk), 'the desk is still running on its machine');
             const row = await t.db.one('SELECT machine, desk, desk_cleanup_after FROM run_sessions WHERE id = $1', [s.id]);
             assert.ok(row.machine && row.desk && row.desk_cleanup_after != null, 'Run still knows the desk and will end it');
