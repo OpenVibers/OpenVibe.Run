@@ -206,9 +206,9 @@ function view(row, childRows, { config, stream }) {
 function createRaces({ config, db, jobs, events, stream, bench, now = () => Date.now(), log = console, random = Math.random, drain = createDrain() } = {}) {
     const hashKey = (config.races && config.races.hashKey) || 'run-race-unsafe-default';
 
-    /** GET /api/v1/plays: the race play (with the most sides it supports) as agents.play@1. */
+    /** GET /api/v1/plays: the race play (with the most sides it supports) and the creation plays, as agents.play@1. */
     function plays() {
-        return require('../plays/race').plays();
+        return require('../plays').plays();
     }
 
     /** POST /api/v1/races: one parent race and one child job per side, in one transaction. */
