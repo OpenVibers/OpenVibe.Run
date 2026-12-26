@@ -60,7 +60,7 @@ openvibe.network) until Run has a product surface — the vhost is installed the
   account data [server/account-data.js](server/account-data.js).
 - **Network client:** [server/network.js](server/network.js) — offers and project-membership checks.
 - **Database:** [server/db.js](server/db.js) and [migrations/](migrations/): `run_jobs`, `run_events_outbox`,
-  `run_usage_outbox`, `run_sessions`, `run_session_actions`, `run_session_control_guests`,
+  `run_usage_outbox`, `event_waits` (jobs held for their start, [server/jobs/start-waits.js](server/jobs/start-waits.js)), `run_sessions`, `run_session_actions`, `run_session_control_guests`,
   `run_session_fill_requests`, `run_actor_profiles`, compute pools/rentals/journal/charges/credits/outcomes,
   `config_keys`, `config_snapshots`, `account_data_events`, `telemetry_samples`.
 - **Deploy:** [deploy/systemd/openvibe-run.service](deploy/systemd/openvibe-run.service) (`/etc/openvibe/run.env`,

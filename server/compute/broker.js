@@ -362,9 +362,10 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
  // A pool's rental demand now: its sessions waiting for a machine and, for the job pool, its queued jobs. Rental demand
  // is only what a rental could serve. A session with an origin list runs only on the person's own unshared desk
  // (sessions/service.js candidates()), never on a pool machine, so it never pays for one.
+ // A job held for its start time (jobs/start-waits.js) is not demand until its wait releases it.
  async function waitingIn(id,p) {
   const waiting=(await db.many("SELECT id,owner,kind,created_at,ttl_s,compute_strategy,requirements FROM run_sessions WHERE compute_pool=$1 AND state='placing' AND machine_asked IS NULL AND task_origins IS NULL AND (compute_strategy IS NULL OR compute_strategy <> 'own') ORDER BY created_at",[id])).map(s=>({...s,job:false}));
-  if(cfg.job_pool===id) waiting.push(...await db.many("SELECT id,requester AS owner,true AS job,created_at,job->'requirements' AS requirements FROM run_jobs WHERE state='queued' AND class=$1 AND job->>'node' IS NULL AND COALESCE(job->'requirements'->>'objective','') NOT IN ('private','first-party-only')",[p.kind]));
+  if(cfg.job_pool===id) waiting.push(...await db.many("SELECT id,requester AS owner,true AS job,created_at,job->'requirements' AS requirements FROM run_jobs WHERE state='queued' AND held_by_wait IS NULL AND class=$1 AND job->>'node' IS NULL AND COALESCE(job->'requirements'->>'objective','') NOT IN ('private','first-party-only')",[p.kind]));
   return waiting.sort((a,b)=>Number(a.created_at)-Number(b.created_at));
  }
  async function tickOnce() {

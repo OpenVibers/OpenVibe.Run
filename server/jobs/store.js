@@ -22,6 +22,7 @@
  */
 const contracts = require('openvibe-contracts');
 const { identity, ERASED } = require('./args-end');
+const startWaits = require('./start-waits');
 const { fail, iso, readCursor, cursorOf, requirementsDefault, newJobId } = require('../util');
 
 // Run's own error code per platform.job-frame@1 job_exit reason (run.job-read-result@1 $defs.error).
@@ -70,6 +71,8 @@ function recordOf(row) {
         // A pinned machine (Codes C9c): part of what an idempotent repeat is compared on, so a repeat that adds or
         // drops the pin with the same key is a different request, never silently the first job.
         node: job.node ?? null,
+        // The earliest start (plan 377): a repeat that moves it, adds it or drops it is a different request.
+        starts_at: job.starts_at ?? null,
     };
 }
 
@@ -78,7 +81,7 @@ function recordOf(row) {
  * inputs [], egress none, requirements the contract's default, ttl_ms limits.wall_ms + 600000), the id
  * minted by Run (job_<ULID>; Run owns run.job.* and passes it to Bot unchanged).
  */
-function normalize(body, { projectId, requester, via = null, idempotencyKey, now, inputRefs: refs = null }) {
+function normalize(body, { projectId, requester, via = null, idempotencyKey, now, inputRefs: refs = null, startsMs = null }) {
     const job = {
         id: newJobId(now),
         class: body.class,
@@ -91,6 +94,8 @@ function normalize(body, { projectId, requester, via = null, idempotencyKey, now
         requirements: body.requirements || requirementsDefault(body.class),
         // The machine the caller pinned (Codes C9c): kept on the job record, never in the platform.job@1 frame.
         ...(body.node ? { node: body.node } : {}),
+        // The earliest start the caller named (server/jobs/start-waits.js), as Run read it; never in the frame.
+        ...(startsMs != null ? { starts_at: iso(startsMs) } : {}),
     };
     // The platform.job@1 body the node will be sent (frameOf drops requirements — platform.job@1 has no
     // field for it), validated here once so a node can never be handed something off-contract.
@@ -112,18 +117,19 @@ function normalize(body, { projectId, requester, via = null, idempotencyKey, now
         // The refs of the job's big inputs and whose they are (server/jobs/input-refs.js): what the end removes. Only
         // the caller that checked them under their lock passes them (POST /api/v1/jobs); a job Run makes itself has none.
         input_refs: refs || null,
+        starts_ms: startsMs,
     };
 }
 
 /** Insert a new job. The same (project_id, idempotency_key) already there returns that row, created:false. */
 async function put(db, row) {
     const inserted = await db.maybe(
-        `INSERT INTO run_jobs (id, project_id, requester, via, idempotency_key, class, job, ttl_ms, state, created_at, updated_at, wall_ms, usage_read, input_refs)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+        `INSERT INTO run_jobs (id, project_id, requester, via, idempotency_key, class, job, ttl_ms, state, created_at, updated_at, wall_ms, usage_read, input_refs, starts_ms)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
          ON CONFLICT (project_id, idempotency_key) DO NOTHING
          RETURNING *`,
         [row.id, row.project_id, row.requester, row.via, row.idempotency_key, row.class, JSON.stringify(row.job), row.ttl_ms, row.state, row.created_at, row.updated_at, row.wall_ms, row.usage_read,
-            row.input_refs ? JSON.stringify(row.input_refs) : null]);
+            row.input_refs ? JSON.stringify(row.input_refs) : null, row.starts_ms ?? null]);
     if (inserted) return { row: inserted, created: true };
     const existing = await db.maybe('SELECT * FROM run_jobs WHERE project_id = $1 AND idempotency_key = $2', [row.project_id, row.idempotency_key]);
     if (!existing) throw new Error('run_jobs: the insert conflicted but no row is visible');   // only a crashed transaction does this
@@ -149,10 +155,11 @@ async function put(db, row) {
  * and asked the input store in this transaction (POST /api/v1/jobs). Without it the row records none, so the sweep
  * never removes bytes for it and the send never checks them: a check's matrix or a race's side is plain JSON.
  */
-async function mint(db, body, { projectId, requester, via = null, idempotencyKey, now, inputRefs: refs = null }) {
-    const row = normalize(body, { projectId, requester, via, idempotencyKey, now, inputRefs: refs });
+async function mint(db, body, { projectId, requester, via = null, idempotencyKey, now, inputRefs: refs = null, startsMs = null }) {
+    const row = normalize(body, { projectId, requester, via, idempotencyKey, now, inputRefs: refs, startsMs });
     const out = await put(db, row);
-    if (out.created) return out;
+    // A job whose start is still ahead is held in a wait in this same transaction: no wait, no job.
+    if (out.created) return { row: await startWaits.hold(db, out.row, now), created: true };
     if ((via || out.row.via) && (out.row.requester !== requester || (out.row.via || null) !== via)) {
         fail(409, 'run.idempotency.conflict', `idempotency_key ${idempotencyKey} was already used in this project`);
     }
@@ -210,14 +217,17 @@ function list(db, projectId, { state = null, limit = 50, cursor = null } = {}) {
  * of a small table; the poller bounds how much of it one tick takes.
  */
 
-/** Jobs still waiting for a node, oldest first: what the poller places and sends. */
-const waiting = (db, limit) => db.many(`SELECT * FROM run_jobs WHERE state = 'queued' ORDER BY created_at, id LIMIT $1`, [limit]);
+/** Jobs still waiting for a node, oldest first: what the poller places and sends. A job held for its start is not one yet. */
+const waiting = (db, limit) => db.many(`SELECT * FROM run_jobs WHERE state = 'queued' AND held_by_wait IS NULL ORDER BY created_at, id LIMIT $1`, [limit]);
 
 /** Jobs a node may hold — placed or running — oldest first: what the poller mirrors from Bot. */
 const active = (db, limit) => db.many(`SELECT * FROM run_jobs WHERE state IN ('placed', 'running') ORDER BY created_at, id LIMIT $1`, [limit]);
 
-/** Jobs whose lifetime ran out (created_at + ttl_ms <= at) and that have not ended, oldest first: the sweeper. */
-const dueTtl = (db, at, limit = 500) => db.many(`SELECT * FROM run_jobs WHERE state IN ('queued', 'placed', 'running') AND created_at + ttl_ms <= $1 ORDER BY created_at, id LIMIT $2`, [at, limit]);
+/**
+ * Jobs whose lifetime ran out and that have not ended, oldest first: the sweeper. The lifetime counts from the job's
+ * start when it named a later one (starts_ms), else from its creation (GREATEST skips a NULL starts_ms).
+ */
+const dueTtl = (db, at, limit = 500) => db.many(`SELECT * FROM run_jobs WHERE state IN ('queued', 'placed', 'running') AND GREATEST(created_at, starts_ms) + ttl_ms <= $1 ORDER BY created_at, id LIMIT $2`, [at, limit]);
 
 /** Every project's jobs: GET /api/v1/admin/jobs (run.job.admin); project_id narrows it. */
 function adminList(db, { project_id: projectId = null, state = null, limit = 50, cursor = null } = {}) {
@@ -241,7 +251,11 @@ async function cancel(db, id, projectId, at) {
         `UPDATE run_jobs SET state = 'cancelled', updated_at = $3, finished_ms = $3
          WHERE id = $1 AND project_id = $2 AND state = 'queued' RETURNING *`,
         [id, projectId, at]);
-    if (moved) return { row: moved, cancelled: true, cancelRequested: false };
+    if (moved) {
+        // A job held for its start: its wait ends with it (after the job left queued, so nothing is released).
+        await startWaits.endHold(db, moved, at);
+        return { row: moved, cancelled: true, cancelRequested: false };
+    }
     const asked = await db.maybe(
         `UPDATE run_jobs SET job = jsonb_set(job, '{cancel_requested}', 'true'::jsonb), updated_at = $3
          WHERE id = $1 AND project_id = $2 AND state IN ('placed', 'running')

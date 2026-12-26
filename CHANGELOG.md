@@ -14,6 +14,15 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   when a newer save landed (an "off") is 409 `run.contributor.changed`, so the "off" stays; the same document sent
   twice at once is one save. `inForce(subject)` gives the terms an enforcer may use: only the machines the person owns
   now, terms saved before this check included, and off when none is left. Nothing reads the terms yet.
+- Jobs that wait for their start (plan 377, off by default): with `RUN_JOB_START_WAITS=on`, a create naming `starts_at`
+  (at most 7 days ahead) holds the job queued in an openvibe-sdk/events time wait on the new `event_waits` table
+  (migration 0045, `waitsSchema()`), made in the create's own transaction; the wait's `onEnd` releases the job in the
+  wait's transaction and the poller places it. Its `ttl_ms` counts from the start. A held job is neither placed nor
+  counted as compute demand. Cancelling it ends its wait. A job whose inputs are in the 2 h input store may start at
+  most 2 hours ahead (422 `run.job.starts_after_inputs`). Off, `starts_at` is 422 `run.job.starts_at_off`, and jobs held
+  while it was on are still released at their start. The released `run.job-create-request@1` (1.0.0) has no
+  `starts_at` and refuses extras, so Run reads `starts_at` itself before the contract, in 1.1.0's own form
+  (OpenVibe.Contracts #596; any other form is 400), and the contract checks the rest; remove that with the pin to 1.1.0.
 - `scripts/backfill-args-end.js`: a one-off for jobs created before 2026-12-22 13:00 UTC, which the sweep of ended
   jobs' long arguments never takes, so their stream sound (~54 GB) stays. A dry run by default (counts the old ended
   rows still due); `--apply` removes their long texts through the sweep's own statement (`sweep({ before })`), keeping

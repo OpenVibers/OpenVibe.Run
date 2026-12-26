@@ -34,6 +34,7 @@ const { createBotClient } = require('./bot');
 const { createBrowserProviderAdapter, PROVIDER: BROWSER_PROVIDER } = require('./browser-provider');
 const { createPlacement, workerCapability } = require('./placement');
 const { createPoller } = require('../jobs/poller');
+const { createStartSweep } = require('../jobs/start-waits');
 const { createOutcomes } = require('./outcomes');
 const { createPriors } = require('./priors');
 const { createUsageRelay } = require('../jobs/usage');
@@ -54,7 +55,8 @@ function createDispatcher({ choices = null, config = null, db = null, store = nu
     const benchPriors = priors || createPriors({ config, fetchImpl, now, log, ttlMs: config && config.bench ? config.bench.priorsTtlMs : undefined });
     // Provider offers are placement candidates only while the adapter can be called.
     const placer = placement || createPlacement({ config, db, fetchImpl, now, log, choices, providers: adapter.enabled ? { [BROWSER_PROVIDER]: ['browser'] } : {}, outcomes: learned, priors: benchPriors });
-    const poller = createPoller({ config, db, store, events, stream, bot: botClient, provider: adapter, usageRelay: relay, placement: placer, outcomes: learned, inputs, now, log });
+    const poller = createPoller({ config, db, store, events, stream, bot: botClient, provider: adapter, usageRelay: relay, placement: placer, outcomes: learned, inputs, now, log,
+        startWaits: db ? createStartSweep({ config, db, now, log }) : null });
     const enabled = Boolean(botClient.enabled || adapter.enabled);
     const note = botClient.enabled
         ? (adapter.enabled ? `${botClient.note}; ${adapter.note}` : botClient.note)
