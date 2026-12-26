@@ -1,6 +1,7 @@
 'use strict';
 const crypto = require('crypto');
 const { createStreamTickets } = require('../jobs/ticket');
+const { sitesOf } = require('./profile-categories');
 const error = (status, message) => Object.assign(new Error(message), { status, code: 'run.profile.unavailable' });
 function createProfiles({ config, db, now = Date.now, log = console }) {
     const tickets = createStreamTickets({ config, log, now });
@@ -33,8 +34,8 @@ function createProfiles({ config, db, now = Date.now, log = console }) {
             ON CONFLICT(owner,actor_id) DO UPDATE SET sealed=EXCLUDED.sealed,updated_at=EXCLUDED.updated_at`, [owner, actor, seal(owner, actor, value), now()]);
     }
     async function sites(owner, actor) {
-        const p = await read(owner, actor);
-        return [...new Set([...p.cookies.map(c => String(c.domain || '').replace(/^\./, '').toLowerCase()), ...p.origins.map(o => { try { return new URL(o.origin).hostname; } catch { return ''; } })].filter(Boolean))].sort();
+        // Tab data kept from before Link stopped carrying it counts too, so its site can be seen and signed out of.
+        return sitesOf(await read(owner, actor));
     }
     async function forget(owner, actor, site) {
         const p = await read(owner, actor);
@@ -42,7 +43,10 @@ function createProfiles({ config, db, now = Date.now, log = console }) {
         // google.com): a cookie or a storage origin on the site or under it goes.
         const under = (host) => { const h = String(host || '').replace(/^\./, '').toLowerCase(); return h === site || h.endsWith(`.${site}`); };
         p.cookies = p.cookies.filter(c => !under(c.domain));
-        p.origins = p.origins.filter(o => { try { return !under(new URL(o.origin).hostname); } catch { return true; } });
+        const keep = (o) => { try { return !under(new URL(o.origin).hostname); } catch { return true; } };
+        p.origins = p.origins.filter(keep);
+        // Kept tab data of the site is removed too.
+        if (Array.isArray(p.session_origins)) p.session_origins = p.session_origins.filter(keep);
         await write(owner, actor, p);
     }
     async function lock(owner, actor, fn) {
