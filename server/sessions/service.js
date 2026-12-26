@@ -681,12 +681,19 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const tl = await db.maybe('SELECT MAX(id) AS max FROM run_session_actions WHERE session_id = $1', [fresh.id]);
         const id = `snap_${require('openvibe-contracts').ids.ulid()}`;
         const at = now();
-        await db.query(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, actor_id, width, height, ttl_s, idle_s, requirements, machine_asked, compute_pool, machine_id, desk, profile_updated_at, timeline_last_id, task_origins, created_at, profile_digest, compute_strategy)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+        // The session may have been erased (scoped deletion, account erasure) since it was read above. The
+        // cascading foreign key (migrations/0049) refuses a snapshot whose session is gone, also when the delete
+        // commits while this insert runs, so the capture is a 404 and leaves nothing of the erased session behind.
+        let made = true;
+        try {
+            await db.query(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, actor_id, width, height, ttl_s, idle_s, requirements, machine_asked, compute_pool, machine_id, desk, profile_updated_at, timeline_last_id, task_origins, created_at, profile_digest, compute_strategy)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
             [id, fresh.id, fresh.owner, fresh.kind, fresh.template || 'browser', fresh.actor_id || null, Number(fresh.width), Number(fresh.height), Number(fresh.ttl_s), Number(fresh.idle_s),
              fresh.requirements ? JSON.stringify(fresh.requirements) : null, fresh.machine_asked || null, fresh.compute_pool || null, fresh.machine || null, fresh.desk || null,
              prof ? Number(prof.updated_at) : null, tl && tl.max != null ? Number(tl.max) : null,
              fresh.task_origins != null ? JSON.stringify(fresh.task_origins) : null, at, profileDigest, fresh.compute_strategy || null]);
+        } catch (e) { if (e.code === '23503') made = false; else throw e; }
+        if (!made) throw new SessionError(404, 'run.session.not_found', 'no such session');
         return presentSnapshot(await db.maybe('SELECT * FROM run_session_snapshots WHERE id = $1', [id]));
     }
     async function restoreSnapshot(row, snapshotId, via = null, { approvedHour } = {}) {

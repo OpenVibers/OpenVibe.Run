@@ -22,12 +22,14 @@ const argsEnd = require('./jobs/args-end');
 
 const TABLES = [
     { table: 'run_actor_profiles', subject: 'owner', value: usr => `user:${usr}`, file: 'saved-sites.json', columns: ['actor_id', 'updated_at'], erase: 'delete' },
+    // Before run_sessions: their rows also go with the session (ON DELETE CASCADE, migrations/0049), and erasing them
+    // first is what counts them in the completion record.
+    { table: 'run_session_snapshots', subject: 'owner', value: usr => `user:${usr}`, file: 'snapshots.json', order: 'created_at',
+        columns: ['id', 'session_id', 'kind', 'template', 'actor_id', 'width', 'height', 'ttl_s', 'idle_s', 'requirements', 'task_origins', 'machine_asked', 'compute_pool', 'machine_id', 'desk', 'profile_updated_at', 'timeline_last_id', 'created_at'] },
     {
         table: 'run_sessions', subject: 'owner', value: (usr) => `user:${usr}`, file: 'sessions.json', order: 'created_at',
         columns: ['id', 'via', 'kind', 'state', 'width', 'height', 'ttl_s', 'idle_s', 'machine_asked', 'requirements', 'machine', 'created_at', 'started_at', 'last_used_at', 'ended_at', 'end_reason', 'end_detail', 'metered_minutes', 'updated_at'],
     },
-    { table: 'run_session_snapshots', subject: 'owner', value: usr => `user:${usr}`, file: 'snapshots.json', order: 'created_at',
-        columns: ['id', 'session_id', 'kind', 'template', 'actor_id', 'width', 'height', 'ttl_s', 'idle_s', 'requirements', 'task_origins', 'machine_asked', 'compute_pool', 'machine_id', 'desk', 'profile_updated_at', 'timeline_last_id', 'created_at'] },
     { table: 'run_session_control_guests', subject: 'subject', file: 'shared-session-controls.json', order: 'created_at', columns: ['session_id', 'created_at'] },
     // Whose machines run their work (12-13): official only, or community machines too. Exported, and erased with the account.
     { table: 'run_placement_choices', subject: 'subject', file: 'machine-choice.json', columns: ['community', 'updated_at'], erase: 'delete' },
