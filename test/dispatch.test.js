@@ -508,7 +508,7 @@ async function main() {
             const read1 = await read(job.id, project);
             assert.strictEqual(read1.json.state, 'expired');
             assert.strictEqual(read1.json.error.code, 'run.job.unplaceable');
-            assert.match(read1.json.error.detail, /worker:function/);
+            assert.strictEqual(read1.json.error.detail, 'No computer was free for this job in the time it had. Try again in a while.');
             assert.strictEqual(read1.json.placement, null);
             assert.ok(contracts.validate('run.job-read-result@1', read1.json).valid, read1.text);
             assert.ok(contracts.validate('run.job.expired@1', (await t.outboxRows('run.job.expired', job.id))[0].payload).valid);
