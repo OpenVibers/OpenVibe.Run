@@ -28,5 +28,10 @@ CREATE INDEX IF NOT EXISTS event_waits_topic ON event_waits (split_part(topic, '
 CREATE INDEX IF NOT EXISTS event_waits_due ON event_waits (deadline_ms) WHERE status = 'waiting';
 CREATE INDEX IF NOT EXISTS event_waits_owner ON event_waits (owner, created_at) WHERE status = 'waiting';
 CREATE INDEX IF NOT EXISTS event_waits_unacked ON event_waits (lease_until) WHERE status <> 'waiting' AND acked_at IS NULL;
+ALTER TABLE event_waits ADD COLUMN IF NOT EXISTS http jsonb;
+ALTER TABLE event_waits ADD COLUMN IF NOT EXISTS next_check_ms bigint;
+ALTER TABLE event_waits ADD COLUMN IF NOT EXISTS checks integer NOT NULL DEFAULT 0;
+ALTER TABLE event_waits ADD COLUMN IF NOT EXISTS last_check jsonb;
+CREATE INDEX IF NOT EXISTS event_waits_check ON event_waits (next_check_ms) WHERE status = 'waiting' AND kind = 'http';
 ALTER TABLE run_jobs ADD COLUMN IF NOT EXISTS held_by_wait text;
 ALTER TABLE run_jobs ADD COLUMN IF NOT EXISTS starts_ms bigint;
