@@ -37,6 +37,11 @@ const TRUST_ORDER = ['user-owned', 'first-party', 'partner', 'community'];
 const DEFAULT_TRUST = ['first-party'];
 const STARTING_STALE_MS = 60_000;
 const DESK_CLEANUP_RETRY_MS = 60_000;
+// A desk that will not close is tried this many times, each wait twice the last (1, 2, 4, 8, 15 min), then given up:
+// about half an hour in all. The session's status says so the whole time (store.present).
+const DESK_CLEANUP_TRIES = 6;
+const DESK_CLEANUP_MAX_WAIT_MS = 15 * 60_000;
+const cleanupWait = (tries) => Math.min(DESK_CLEANUP_RETRY_MS * 2 ** (tries - 1), DESK_CLEANUP_MAX_WAIT_MS);
 const SESSIONS_PER_TICK = 200;
 const DUE_PER_LANE = 32;
 const DUE_CONCURRENCY = 8;
@@ -121,7 +126,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
 
     // ── events and usage, inside the caller's transaction ─────────────────────────────────────────────────────
     async function emit(t, row, event) {
-        const payload = store.present(row, now());
+        const payload = store.present(row, now(), { cleanup: false });   // an event is kept: no note that soon goes stale
         contracts.assertValid(`${event}@1`, payload);
         const prepared = outbox.events.prepare({
             event_type: event, version: 1, source: 'run', actor: ACTOR, timestamp: new Date(now()).toISOString(),
@@ -236,23 +241,41 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     async function finish(row, reason, detail = null, options = {}) {
         return row && row.actor_id ? profiles.lock(row.owner, row.actor_id, async () => finishLocked(await store.get(db, row.id), reason, detail, options)) : finishLocked(row, reason, detail, options);
     }
-    /** → true once Bot no longer holds this session's desk (ended, or another session's lease is there now). */
+    /** Close the session's desk now. → true once Bot no longer holds this session's desk (ended, or another session's
+     *  lease is there now). → false when Bot did not confirm it; an ended row then keeps the desk for the bounded
+     *  cleanup lane, so the failed close is retried and shows in the session's status until it is done.
+     *  Only Bot's own bot.lease_not_found counts as closed (exactAbsence, as in the lane): a host whose Link is not
+     *  connected answers 404 bot.device_not_found and keeps its lease, so that is a close still to do. */
     async function releaseDesk(row) {
-        try { await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id }); return true; }
-        catch (e) { log.warn(`[Run] session ${row.id}: the desk did not end cleanly (${e.code || e.message})`); return e.code === 'run.session.other_lease'; }
+        try { await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id, exactAbsence: true }); return true; }
+        catch (e) {
+            log.warn(`[Run] session ${row.id}: the desk did not end cleanly (${e.code || e.message})`);
+            if (e.code === 'run.session.other_lease') return true;
+            await store.retainDeskCleanup(db, row, now() + DESK_CLEANUP_RETRY_MS).catch(() => {});
+            return false;
+        }
     }
-    // retryRelease (scoped deletion): a running desk Bot did not confirm ending is queued for the durable desk cleanup
-    // (desk_cleanup_after, due now), so Run keeps the tuple and ends it later instead of forgetting it.
-    async function finishLocked(row, reason, detail = null, { release = true, save = true, retryRelease = false, expectedLease = null, expectedPlacement = null } = {}) {
+    // A probe of a running desk (the lease check, the still, a command) asks Bot for an exact answer. Only Bot's own
+    // 404 bot.lease_not_found says the lease is gone. Any other 404 (bot.device_not_found: the host is offline or no
+    // longer lent to the person) leaves the lease on the machine. The session still ends host_lost, so its time stops,
+    // but its desk is kept for the bounded cleanup lane until that desk's close is confirmed.
+    const hostUnreachable = (e) => Boolean(e) && e.name === 'DeskError' && e.status === 404;
+    function hostLost(row, { unreachable = false, expectedLease = null } = {}) {
+        return finish(row, 'host_lost', unreachable ? 'its machine can no longer be reached' : 'its machine no longer holds the desk',
+            { release: false, keepDesk: unreachable, expectedLease });
+    }
+    // retryRelease (scoped deletion): a running desk Bot did not confirm ending is queued for the cleanup lane due now,
+    // not after the usual wait, so Run keeps the tuple and ends it soon instead of forgetting it.
+    async function finishLocked(row, reason, detail = null, { release = true, save = true, retryRelease = false, keepDesk = false, expectedLease = null, expectedPlacement = null } = {}) {
         if (!row || row.state === 'ended') return row;
         if (expectedPlacement && (!samePlacement(row, expectedPlacement) || row.state !== expectedPlacement.state)) return row;
         const running = row.state === 'running';
-        let unreleased = false;
+        let closeFailed = false;
         if (release && running && row.machine && row.desk && desks.enabled) {
             if (row.actor_id && save) {
                 try { await saveProfile(row, true); } catch { detail = 'The last sign-in changes could not be saved; the earlier saved copy is kept.'; }
             }
-            unreleased = !await releaseDesk(row);
+            closeFailed = !await releaseDesk(row);
         }
         const stopped = await db.tx(async (t) => {
             const fresh = await store.lock(t, row.id);
@@ -263,8 +286,9 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             const metered = await meter(t, ended, { final: true });
             // Stop may not have seen a POST which Bot has accepted but not answered. Preserve the
             // terminal tuple and arrange a delayed, durable cleanup as well as the immediate attempt.
+            // A running desk Bot did not confirm closed is kept the same way, so the failed close is retried.
             const cleanupAt = release && fresh.state === 'starting' && fresh.machine && fresh.desk ? ended.ended_at + STARTING_STALE_MS
-                : retryRelease && unreleased && fresh.desk && samePlacement(fresh, row) ? ended.ended_at : null;
+                : (closeFailed || keepDesk) && samePlacement(fresh, row) && fresh.machine && fresh.desk ? ended.ended_at + (retryRelease ? 0 : DESK_CLEANUP_RETRY_MS) : null;
             const saved = await store.update(t, row.id, { state: 'ended', ended_at: ended.ended_at, end_reason: reason, end_detail: ended.end_detail, metered_minutes: metered, desk_cleanup_after: cleanupAt, updated_at: now(),
                 ...(fresh.restore_profile_digest != null ? { restore_profile_digest: null } : {}) });
             turnStill(row.id);
@@ -408,8 +432,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     const startingFence = (row) => dispatchFence(row, (_t, fresh) => {
         if (fresh.updated_at !== row.updated_at) throw notRunning();
     });
-    async function fencedDeskCall(name, args, dispatch) {
-        if (desks.fencesDispatch) return desks[name](...args, { dispatch });
+    async function fencedDeskCall(name, args, dispatch, options = {}) {
+        if (desks.fencesDispatch) return desks[name](...args, { ...options, dispatch });
         // The injected in-process transport has no separate auth phase.
         return (await dispatch(() => desks[name](...args))).response;
     }
@@ -427,13 +451,14 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const caller = actorHolder(actor, row);
         let r;
         try {
-            r = await fencedDeskCall('act', [row.machine, row.desk, bare(row.owner), { id, kind: cmd.kind, value: cmd.value }], controllerFence(row, lease, caller));
+            r = await fencedDeskCall('act', [row.machine, row.desk, bare(row.owner), { id, kind: cmd.kind, value: cmd.value }], controllerFence(row, lease, caller), { exactAbsence: true });
         } catch (e) {
             if (e.code === 'run.session.control_held') await logAction(row, id, cmd, caller, 'refused', e.code);
-            throw e;
+            if (!hostUnreachable(e)) throw e;
+            r = false;
         }
-        if (r === null) {
-            const ended = await finish(row, 'host_lost', 'its machine no longer holds the desk', { release: false, expectedLease: lease });
+        if (r === null || r === false) {
+            const ended = await hostLost(row, { unreachable: r === false, expectedLease: lease });
             return { session_id: row.id, id, result: 'refused', code: 'run.session.host_lost', reason: 'the session\'s machine went away', state: ended ? ended.state : 'ended', delivery: 'not_delivered', retry: { safe: true, reason: 'The machine no longer holds this desk' } };
         }
         const at = now();
@@ -728,9 +753,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (pending.has(row.id)) return pending.get(row.id);
         const turn = stillTurn.get(row.id) || 0;
         const shot = (async () => {
-            const r = await desks.act(row.machine, row.desk, bare(row.owner), { id: `still-${Math.floor(now() / 1000)}`, kind: 'screen', value: { max_width: STILL_WIDTH } });
-            if (r === null) {
-                await finish(row, 'host_lost', 'its machine no longer holds the desk', { release: false });
+            const r = await desks.act(row.machine, row.desk, bare(row.owner), { id: `still-${Math.floor(now() / 1000)}`, kind: 'screen', value: { max_width: STILL_WIDTH } }, { exactAbsence: true })
+                .catch((e) => { if (hostUnreachable(e)) return false; throw e; });
+            if (r === null || r === false) {
+                await hostLost(row, { unreachable: r === false });
                 throw new SessionError(404, 'run.session.no_still', 'this session has no picture');
             }
             const d = r && r.result === 'ack' && r.data ? r.data : null;
@@ -953,8 +979,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!renewing) renewing = dueLease(db, at, at - leaseCheckMs, DUE_PER_LANE).then(rows => maintain(rows, async (row) => {
             const nowAt = now();
             if (deskDeadline(row) <= nowAt || nowAt - (row.lease_checked_at || 0) < leaseCheckMs) return;
-            const lease = await desks.get(row.machine, row.desk, bare(row.owner)).catch(() => undefined);
-            if (lease === null) { await finish(row, 'host_lost', 'its machine no longer holds the desk', { release: false }); return; }
+            const lease = await desks.get(row.machine, row.desk, bare(row.owner), { exactAbsence: true }).catch((e) => (hostUnreachable(e) ? false : undefined));
+            if (lease === null || lease === false) { await hostLost(row, { unreachable: lease === false }); return; }
             // Count failed checks as attempts too: a failing host must not keep
             // occupying the head of the renewal lane while healthy desks wait.
             const stillRunning = await noteLeaseCheck(db, row.id, now());
@@ -1010,15 +1036,32 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         }
         // Bounded, non-blocking cleanup of stopped allocations; a failed lookup/release retains
         // the tuple and next check even across a Run restart. Do not delay other session work.
+        // At most DESK_CLEANUP_TRIES tries, counted when taken, so a restart mid-try cannot make the count endless.
         if (desks.enabled) for (const row of await store.dueDeskCleanup(db, now())) {
-            const retry = now() + DESK_CLEANUP_RETRY_MS;
-            if (!await store.advanceDeskCleanup(db, row.id, row.desk_cleanup_after, retry)) continue;
-            void (async () => {
-                await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id, exactAbsence: true });
-                await store.advanceDeskCleanup(db, row.id, retry, null);
-            })().catch((e) => log.warn(`[Run] session ${row.id}: desk cleanup will retry (${e.code || e.message})`));
+            const tries = (Number(row.desk_cleanup_attempts) || 0) + 1;
+            const gaveUp = () => log.warn(`[Run] session ${row.id}: desk ${row.desk} on ${String(row.machine).slice(0, 40)} did not close after ${DESK_CLEANUP_TRIES} tries; an operator has to close it`);
+            if (tries > DESK_CLEANUP_TRIES) { if (await store.endDeskCleanup(db, row.id, row.desk_cleanup_after, now())) gaveUp(); continue; }
+            const retry = now() + cleanupWait(tries);
+            if (!await store.claimDeskCleanup(db, row.id, row.desk_cleanup_after, retry)) continue;
+            const attempt = (async () => {
+                try { await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id, exactAbsence: true }); }
+                catch (e) {
+                    // Another session's lease on that desk: Bot no longer holds this one's (as releaseDesk), so it is closed.
+                    if (e.code === 'run.session.other_lease') { await store.endDeskCleanup(db, row.id, retry, null); return; }
+                    if (tries < DESK_CLEANUP_TRIES) { log.warn(`[Run] session ${row.id}: desk cleanup will retry (${e.code || e.message})`); return; }
+                    if (await store.endDeskCleanup(db, row.id, retry, now())) gaveUp();
+                    return;
+                }
+                await store.endDeskCleanup(db, row.id, retry, null);
+            })().catch((e) => log.warn(`[Run] session ${row.id}: desk cleanup will retry (${e.code || e.message})`))
+                .finally(() => { cleaning.delete(attempt); });
+            cleaning.add(attempt);
         }
     }
+    /** The cleanup tries the lane has started and not finished, each through its own last write: stop() lets them
+     *  end before the pool closes, and a caller that must see their result (a test on a real database) awaits them. */
+    const cleaning = new Set();
+    const deskCleanups = () => Promise.allSettled([...cleaning]).then(() => undefined);
     /** Desktop money in its own single flight (server/sessions/billing.js): holds kept alive and settles retried in
      *  their own turn, never behind placement or the sweep's page, and never holding them up. */
     function tickMoney() {
@@ -1045,7 +1088,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     }
 
     return {
-        create, act, finish, dropProfile, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, takeSnapshot, restoreSnapshot, tick, SessionError,
+        create, act, finish, dropProfile, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, takeSnapshot, restoreSnapshot, tick, deskCleanups, SessionError,
         createFillRequest, approveFill, decideFill, listFillRequests, getFillRequest,
         get: (id) => store.get(db, id),
         list: (owner, opts) => store.listOf(db, owner, opts),
@@ -1061,6 +1104,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             if (timer) clearInterval(timer);
             timer = null;
             await Promise.allSettled([running, again, expiring, renewing, charging]);
+            await deskCleanups();
         },
         status: () => ({ enabled: desks.enabled, note: desks.note, tick_ms: tickMs, max_open: maxOpen, desktop_billing: { enabled: money.enabled, note: money.note } }),
     };
