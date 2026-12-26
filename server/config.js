@@ -149,6 +149,9 @@ function loadConfig(env = process.env) {
             // Jobs that wait for their start time (plan 377, server/jobs/start-waits.js): RUN_JOB_START_WAITS=on
             // lets a create name starts_at. Off by default: starts_at is 422 (jobs held while it was on are still released).
             startWaits: env.RUN_JOB_START_WAITS === 'on',
+            // Worker slots per machine and class kept for interactive, realtime and critical jobs (live captions)
+            // while background and bulk ones (CI checks) wait queued. 0, the default, keeps none.
+            interactiveReserve: Math.max(0, int(env.RUN_INTERACTIVE_RESERVE_SLOTS, 0)),
         },
 
         // The checks scheduler (research-2026-11-13/shared-node-checks.md): the GitHub App made by the manifest
