@@ -2,7 +2,9 @@
 
 /**
  * /workflows: the public catalogue of the agent workflows Run lists (plan new 337, Q18). Every card is built from the
- * plays Run lists (server/plays: GET /api/v1/plays answers the same agents.play@1 documents), at the version it runs.
+ * plays Run lists (server/plays: GET /api/v1/plays answers the same agents.play@1 documents), at the version it runs:
+ * the race, and each creation workflow that passed review (server/plays/create.js), whose card also shows its form,
+ * model, tools and destination from its agents.blueprint@1.
  * A listed play is not a promise that it runs here: each card reads this deployment's own state (the job loop, the
  * dispatcher that sends its class to a machine, the race matchmaker) and says whether it runs now, what it needs,
  * and offers a start call only when one would run, shaped so this deployment accepts it. The price is not Run's to
@@ -19,6 +21,9 @@ const appIcon = require('openvibe-shared/app-icon');
 const ovServe = require('openvibe-shared/serve');
 const home = require('./home');
 const plays = require('../plays/race');
+const listedPlays = require('../plays').plays;
+const create = require('../plays/create');
+const blueprints = require('openvibe-sdk/agents/blueprint');
 const races = require('../races/service');
 const matchmaker = require('../races/matchmaker');
 
@@ -92,26 +97,67 @@ const RUNS = {
     }),
 };
 
+const RUNGS = { machine: 'your own machine', plan: 'your plan', key: 'your own key', allowance: 'the free allowance', credits: 'credits' };
+const INPUT_WORDS = { text: 'words', number: 'a number', boolean: 'yes or no', url: 'an https link' };
+
+/** A creation workflow's card: its form, model, tools and destination, read from its blueprint; no start call yet. */
+function creationRun({ blueprint, destination }) {
+    const b = blueprint.brain;
+    const notes = new Map(blueprint.hands.tools.map((t) => [t.tool, t.note]));
+    const tools = blueprints.asks(blueprint, { describe: (tool) => notes.get(tool) })
+        .filter((a) => a.part === 'hands').map((a) => `${a.words[0].toUpperCase()}${a.words.slice(1)}.`);
+    const said = (t) => `${t[0].toLowerCase()}${t.slice(1)}`.replace(/\.$/, '');
+    const fields = blueprint.inputs.map((i) => `${i.label}${i.required ? '' : ' (optional)'}: `
+        + `${i.type === 'choice' ? `one of ${i.choices.join(', ')}${i.default ? `; ${i.default} if you leave it` : ''}` : i.help ? said(i.help) : INPUT_WORDS[i.type] || i.type}.`);
+    return {
+        status: 'Not open to start yet: Run checks and lists this workflow, but has no call that starts it on this deployment.',
+        needs: [destination.needs],
+        extra: [
+            { title: 'What you fill in', text: fields.join(' ') },
+            { title: 'Model', text: `${b.pick === 'exact' ? b.model : `The cheapest ${b.size ? `${b.size}-size ` : ''}model that can do it`}; a model you pick yourself always wins.` },
+            { title: 'Tools', text: tools.join(' ') },
+            { title: 'Where it goes', text: `${destination.name}. ${destination.lands}` },
+            { title: 'How it got listed', text: 'It passed the review every workflow passes before Run lists it, whoever wrote it: a form, a model, '
+                + 'a check by a model of another family against a written bar, and a tool that asks you before it writes to your site.' },
+        ],
+        price: `Each step is billed for the model it uses, on the first of these it may use: ${(b.rungs || []).map((r) => RUNGS[r]).join(', ')}. `
+            + 'Run does not set those rates, so no amount is given here. Its blueprint sets the most one run may spend '
+            + '(rules.budget in the document below).',
+        start: null,
+        blueprint,
+    };
+}
+
 /** catalogue(base, { config, dispatch }) → [{ play, state, status, needs, price, start }]: one card per listed play. */
 function catalogue(base, deps = {}) {
     const state = availability(deps);
-    return plays.plays().filter((p) => RUNS[p.id]).map((play) => ({ play, ...RUNS[play.id](base, state) }));
+    const made = new Map(create.listed().map((w) => [w.play.id, w]));
+    return listedPlays().filter((p) => RUNS[p.id] || made.has(p.id))
+        .map((play) => ({ play, ...(RUNS[play.id] ? RUNS[play.id](base, state) : creationRun(made.get(play.id))) }));
 }
 
 function roleText(play) {
     const n = play.roles.length;
     const blind = play.blind ? ', and none sees another\'s work until the end' : '';
-    return `${n > 1 ? `Up to ${n}` : 'One'}: ${play.roles.map((r) => r.name || r.id).join(', ')}${blind}.`;
+    return `${n > 1 ? (play.blind ? `Up to ${n}` : `${n} roles`) : 'One'}: ${play.roles.map((r) => r.name || r.id).join(', ')}${blind}.`;
 }
 
+const roleName = (play, id) => `the ${((play.roles.find((r) => r.id === id) || {}).name || id).toLowerCase()}`;
+
 function phaseText(play) {
-    return (play.phases || []).map((ph) => `${ph.name || ph.id}: ${ph.roles.length > 1 && ph.parallel ? 'all at once' : 'in turn'}`).join('; ')
+    return (play.phases || []).map((ph) => `${ph.name || ph.id}: ${ph.roles.length > 1 && ph.parallel ? 'all at once' : ph.roles.length === 1 ? roleName(play, ph.roles[0]) : 'in turn'}`).join('; ')
         + '.';
 }
 
-const STOPS = { person: 'When a person picks the best answer. Then the names are shown.' };
+const STOPS = {
+    person: 'When a person picks the best answer. Then the names are shown.',
+    done: 'When the last step ends.',
+    passes: 'When the checks pass.',
+};
+const checkText = (play) => (play.checks || []).map((c) => `${roleName(play, c.by)} checks ${roleName(play, c.of)} against this bar: ${c.bar ? `${c.bar[0].toLowerCase()}${c.bar.slice(1)}` : 'none given'}`)
+    .map((t) => `${t[0].toUpperCase()}${t.slice(1)}`).join(' ');
 
-function card({ play, status, needs, price, start }, base) {
+function card({ play, status, needs, price, start, extra = [], blueprint = null }, base) {
     const listCode = `curl ${base}/api/v1/plays -H "Authorization: Bearer $PROJECT_TOKEN"`;
     return showcase.features({
         id: play.id,
@@ -120,8 +166,10 @@ function card({ play, status, needs, price, start }, base) {
         items: [
             { title: 'Here now', text: status },
             { title: 'What it needs', text: needs.join(' ') },
+            ...extra,
             { title: 'Who works on it', text: roleText(play) },
             { title: 'How it runs', text: phaseText(play) },
+            ...((play.checks || []).length ? [{ title: 'Who checks it', text: checkText(play) }] : []),
             { title: 'When it ends', text: STOPS[play.stop.when] || `When the ${play.stop.when} says so.` },
             { title: 'How it is billed', text: price },
         ],
@@ -131,10 +179,12 @@ function card({ play, status, needs, price, start }, base) {
         samples: [{ label: 'Start it (curl)', lang: 'bash', code: start.code }],
     }) : '') + showcase.code({
         title: `The ${play.name.toLowerCase()} play, version ${play.version}`,
-        lede: 'The same agents.play@1 document GET /api/v1/plays answers to a project token with run.job.list.',
+        lede: 'The same agents.play@1 document GET /api/v1/plays answers to a project token with run.job.list'
+            + (blueprint ? ', and the agents.blueprint@1 one of its roles runs.' : '.'),
         samples: [
             { label: 'List the plays (curl)', lang: 'bash', code: listCode },
             { label: `${play.id} v${play.version} · agents.play@1`, lang: 'json', code: JSON.stringify(play, null, 2) },
+            ...(blueprint ? [{ label: `${blueprints.ref(blueprint)} · agents.blueprint@1`, lang: 'json', code: JSON.stringify(blueprint, null, 2) }] : []),
         ],
     });
 }

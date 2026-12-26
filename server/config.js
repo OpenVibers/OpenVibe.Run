@@ -115,10 +115,20 @@ function loadConfig(env = process.env) {
         // The dispatcher bridge to Bot (plan T14 step 6, R1c): Bot holds the node link and the per-second
         // metering; Run calls it as the service principal `svc:run` for audience openvibe.bot. Without
         // OV_OAUTH_CLIENT_SECRET Run cannot mint that token and nothing is sent (jobs stay queued).
+        // Drain before an update (server/drain.js): off unless RUN_DRAIN_FILE names a path; while a file is there, no
+        // producer admits new work (sessions, jobs, races, the checks tick) and what is already admitted carries on.
+        drain: { file: env.RUN_DRAIN_FILE ? String(env.RUN_DRAIN_FILE) : null },
+
         // Run sessions (contracts 0.223.0, server/sessions/): one pass over the open ones every tickMs; a person holds at
         // most maxOpen at once; a running one's lease is checked on Bot every leaseCheckMs.
         sessions: {
             originsEnabled: env.RUN_SESSION_ORIGINS_ENABLED === '1',
+            // On: only the person's own sign-in may hand their desk's control to someone (POST …/control/grant); a
+            // first-party service acting for them is refused, so an AI cannot grant itself a desk its person took back.
+            // Off by default until Actor's open and "give back" steps stop granting through its service token.
+            grantOwnerOnly: env.RUN_SESSION_GRANT_OWNER_ONLY === '1',
+            // Scoped deletion (plan new 53, server/sessions/deletion.js): POST /api/v1/deletions. Off unless 1.
+            deletionEnabled: env.RUN_SCOPED_DELETION === '1',
             tickMs: Math.max(200, int(env.RUN_SESSION_TICK_MS, 2000)),
             maxOpen: Math.max(1, int(env.RUN_SESSIONS_PER_PERSON, 3)),
             leaseCheckMs: Math.max(1000, int(env.RUN_SESSION_LEASE_CHECK_MS, 30000)),
@@ -136,6 +146,9 @@ function loadConfig(env = process.env) {
             unknownPolls: Math.max(1, int(env.RUN_DISPATCH_UNKNOWN_POLLS, 5)),
             // Jobs one tick places and mirrors; the next tick takes the rest.
             maxPerTick: Math.max(1, int(env.RUN_DISPATCH_MAX_PER_TICK, 200)),
+            // Worker slots per machine and class kept for interactive, realtime and critical jobs (live captions)
+            // while background and bulk ones (CI checks) wait queued. 0, the default, keeps none.
+            interactiveReserve: Math.max(0, int(env.RUN_INTERACTIVE_RESERVE_SLOTS, 0)),
         },
 
         // The checks scheduler (research-2026-11-13/shared-node-checks.md): the GitHub App made by the manifest
@@ -203,6 +216,8 @@ function loadConfig(env = process.env) {
             audience: env.RUN_BILLING_AUDIENCE || 'openvibe.billing',
             intervalMs: Math.max(100, int(env.RUN_BILLING_INTERVAL_MS, 5000)),
             timeoutMs: Math.max(100, int(env.RUN_BILLING_TIMEOUT_MS, 8000)),
+            // A desktop on OpenVibe's machines held and settled at Billing (server/sessions/billing.js). Off by default.
+            desktops: bool(env.RUN_DESKTOP_BILLING),
         },
     };
 }

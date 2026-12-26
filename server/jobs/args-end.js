@@ -12,8 +12,18 @@
  * What stays: args_ended keeps the SHA-256 and size of each text under its name, so a repeat of the request is still the
  * same request (identity below). '{}' means nothing in the row was long; NULL, that it has not been looked at.
  *
- * Jobs created before SINCE are left alone, whatever touches their row later. A person's export of their jobs shows the
- * hashes in args_ended once the texts are gone (server/account-data.js).
+ * Jobs created before SINCE are left alone by sweep(), whatever touches their row later; only the one-off
+ * scripts/backfill-args-end.js, which an operator runs by hand, takes their long texts, through this same statement
+ * (`before`); a deleted account's jobs are erased whatever their age (below). A person's export of their jobs shows
+ * the hashes in args_ended once the texts are gone (server/account-data.js).
+ *
+ * A deleted account's jobs (requester `user:deleted`, server/account-data.js) lose every argument, short ones too, as
+ * soon as they have ended, however old they are: what a person sent (a prompt, a clip, a page's text) leaves with them,
+ * and a hash of a short text would only be a guessable copy of it. args_ended is then the string ERASED, and a repeat
+ * of such a job's idempotency key is a conflict (server/jobs/store.js mint()), because nothing is left to compare it to.
+ * The erasure does it at once for the jobs that have ended; one that has not keeps its arguments, since a node may still
+ * need them, and eraseDeleted() takes them on the first tick after it ends. Rows tombstoned before this was written are
+ * found the same way.
  */
 const { createHash } = require('crypto');
 const { looksLikeRef } = require('./input-refs');
@@ -23,6 +33,9 @@ const KEEP_MS = 6 * 3600_000;
 const SINCE = Date.UTC(2026, 11, 22, 13);
 const BATCH = 50;          // ~20 MB of sound read at a time
 const EVERY_MS = 10 * 60_000;
+
+const ERASED = 'erased';
+const END = "('succeeded', 'failed', 'cancelled', 'expired')";
 
 const isObject = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
 const digest = (v) => ({ sha256: createHash('sha256').update(v, 'utf8').digest('hex'), bytes: Buffer.byteLength(v, 'utf8') });
@@ -50,7 +63,7 @@ const SWEEP = `
     WITH due AS MATERIALIZED (
         SELECT id, job FROM run_jobs
         WHERE args_ended IS NULL AND state IN ('succeeded', 'failed', 'cancelled', 'expired') AND updated_at >= $1 AND updated_at <= $2
-          AND created_at >= $1 AND created_at + COALESCE((job->>'ttl_ms')::bigint, 86400000) <= $2
+          AND created_at >= $1 AND created_at < $4 AND created_at + COALESCE((job->>'ttl_ms')::bigint, 86400000) <= $2
         ORDER BY updated_at, id LIMIT $3 FOR UPDATE SKIP LOCKED
     ), cut AS (
         SELECT due.id, array_agg(a.k) FILTER (WHERE a.k IS NOT NULL) AS names,
@@ -64,23 +77,51 @@ const SWEEP = `
            job = CASE WHEN cut.names IS NULL THEN r.job ELSE jsonb_set(r.job, '{args}', (r.job->'args') - cut.names) END
     FROM cut WHERE r.id = cut.id RETURNING r.id`;
 
-/** Every due row, a batch per statement, oldest first; at most `batches` of them in one go. → rows looked at */
-async function sweep(db, { now = Date.now(), since = SINCE, batch = BATCH, batches = 400 } = {}) {
+/**
+ * Every due row created in [since, before), a batch per statement, oldest first; at most `batches` of them in one go.
+ * → rows looked at
+ */
+async function sweep(db, { now = Date.now(), since = SINCE, before = Number.MAX_SAFE_INTEGER, batch = BATCH, batches = 400 } = {}) {
     let rows = 0;
     for (let i = 0; i < batches; i++) {
-        const done = await db.many(SWEEP, [since, now - KEEP_MS, batch]);
+        const done = await db.many(SWEEP, [since, now - KEEP_MS, batch, before]);
         rows += done.length;
         if (done.length < batch) break;
     }
     return rows;
 }
 
-/** The sweep every ten minutes, never two at once. → its timer, for clearInterval */
+// The same statement for the account being erased (its own subjects) and for every tombstoned row since.
+const ERASE_SET = `job = jsonb_set(job, '{args}', '{}'::jsonb), args_ended = '"${ERASED}"'::jsonb`;
+const ERASE_DUE = `state IN ${END} AND args_ended IS DISTINCT FROM '"${ERASED}"'::jsonb`;
+const ERASE_DELETED = `
+    WITH due AS MATERIALIZED (
+        SELECT id FROM run_jobs WHERE requester = 'user:deleted' AND ${ERASE_DUE}
+        ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED
+    )
+    UPDATE run_jobs r SET ${ERASE_SET} FROM due WHERE r.id = due.id RETURNING r.id`;
+
+/** Inside the account erasure's transaction: the ended jobs of these requesters lose their arguments. → rows */
+const eraseOf = (t, requesters) => t.exec(`UPDATE run_jobs SET ${ERASE_SET} WHERE requester = ANY($1::text[]) AND ${ERASE_DUE}`, [requesters]);
+
+/** Every ended job of a deleted account that still holds arguments, a batch per statement. → rows */
+async function eraseDeleted(db, { batch = BATCH, batches = 400 } = {}) {
+    let rows = 0;
+    for (let i = 0; i < batches; i++) {
+        const done = await db.many(ERASE_DELETED, [batch]);
+        rows += done.length;
+        if (done.length < batch) break;
+    }
+    return rows;
+}
+
+/** Both sweeps every ten minutes, never two at once; one failing does not stop the other. → its timer, for clearInterval */
 function start(db, { log = console } = {}) {
     let running = false;
     const timer = setInterval(async () => {
         if (running) return;
         running = true;
+        try { await eraseDeleted(db); } catch (e) { log.warn(`[Run] deleted accounts' job arguments: ${e.code || e.message}`); }
         try { await sweep(db); } catch (e) { log.warn(`[Run] ended jobs' arguments: ${e.code || e.message}`); }
         running = false;
     }, EVERY_MS);
@@ -88,4 +129,4 @@ function start(db, { log = console } = {}) {
     return timer;
 }
 
-module.exports = { identity, sweep, start, LONG_BYTES, KEEP_MS, SINCE };
+module.exports = { identity, sweep, eraseOf, eraseDeleted, start, ERASED, LONG_BYTES, KEEP_MS, SINCE };

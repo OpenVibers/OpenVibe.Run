@@ -6,6 +6,18 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Added
 
+- Contributor terms offer only your own machines (follow-up of plan new 339): `PUT /api/v1/me/contributor` with
+  `enabled: true` checks each listed machine against Network's internal list of user-owned machines, the list job
+  placement reads, read afresh. A machine that is not yours is 422 `run.contributor.not_your_machine`, naming the
+  machine but never whose it is; an offline machine of yours still counts (Run reads Network's machines marked down too, never into placement's list). A list that cannot be read is 503
+  `run.contributor.check_unavailable` and saves nothing. Turning the offer off needs no check. A save that was checking
+  when a newer save landed (an "off") is 409 `run.contributor.changed`, so the "off" stays; the same document sent
+  twice at once is one save. `inForce(subject)` gives the terms an enforcer may use: only the machines the person owns
+  now, terms saved before this check included, and off when none is left. Nothing reads the terms yet.
+- `scripts/backfill-args-end.js`: a one-off for jobs created before 2026-12-22 13:00 UTC, which the sweep of ended
+  jobs' long arguments never takes, so their stream sound (~54 GB) stays. A dry run by default (counts the old ended
+  rows still due); `--apply` removes their long texts through the sweep's own statement (`sweep({ before })`), keeping
+  each one's hash and size, and exits 2 if rows are still due afterwards. Nothing runs it on its own.
 - Input refs (plan-captions-1223, step 2): a job argument sent to `POST /api/v1/jobs` whose `ref` is one the input store mints
   (`ji_` and 32 lowercase hex) and that has a `sha256` and a `bytes`, which must be openvibe-sdk/job-inputs `put()`'s descriptor (`{ ref, sha256, bytes, type }`,
   with or without its `expires_at`, no other key, each value of its own type, or 422), names bytes in the short-lived
@@ -19,6 +31,14 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   30 s (migrations 0035, 0036). The submit's check and insert and the sweep's last look for a live job naming the
   bytes and their removal hold one lock per ref, so a job is never accepted on bytes another job's end is removing.
   Without one, refs pass through unchecked.
+- A creation workflow next to the race (plan new 337): `blog-post`, an `agents.play@1` whose writer role runs the
+  `agents.blueprint@1` `bp_run-blog-post@1` (its form: blog, topic, length; a medium-size model; the Blog MCP tools
+  `blog_feed` and `blog_draft`, each asking first), a reviewer on another model family that checks the notes against a
+  written bar, and a destination: a draft on the person's OpenVibe.Blog that nothing publishes. `review()` in
+  `server/plays/create.js` is the one path to the list and never reads the author, so a workflow by OpenVibe and one
+  by a person pass the same checks. `GET /api/v1/plays` lists it after the race, and `/workflows` shows its card with
+  the form, model, tools, destination, check and billing, and its blueprint. No call starts it yet, and the card says
+  so.
 - `/workflows`, the public catalogue of the agent workflows Run lists (plan new 337): one card per play (today the
   `race`) with its roles, steps and stop rule; whether this deployment can run it now, read from its own state (the
   job loop, a dispatcher that can send a `linux` job to a machine, the matchmaker's entrants) with what it still needs;
@@ -28,6 +48,13 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   matchmaker can pair and otherwise naming the entrants; and the very `agents.play@1` document `GET /api/v1/plays`
   answers. In the navbar, the sitemap, `llms.txt`, the IndexNow batch and as a Markdown twin. The dispatcher answers
   `places(class)`: whether a job of that class can leave the queue here at all.
+- A session's still says what its picture is (plan item 170): when the desk's `screen` answer carries Link's `frame`,
+  `GET /api/v1/sessions/{id}/still` also answers `X-OV-Frame-Seq` (how many different pictures this run of the desk
+  has shown), `X-OV-Frame-Changed` and `X-OV-Frame-Blank` (one flat colour, such as an empty white page), each only
+  when the desk said it and well formed. A viewer can skip a picture it already has and say "nothing has loaded yet"
+  instead of showing a white box. A desk without `frame` and the curtain picture answer no such header. A desk that
+  answers late is checked again first: a picture whose capture began before the curtain went up (or up and down), a
+  sign-in fill began or the session ended is never shown or kept, even when another Run process made the change.
 - The Arena's race on the one engine (compare-arena-ecosystem.md §3, contracts 0.422.0): the `race` play as
   `agents.play@1` (one role per side, one parallel phase, an even budget split, `blind: true`, stop on person), listed
   by `GET /api/v1/plays`; `POST /api/v1/races` starts one child `linux` job per side (2–4) under one parent race with
@@ -89,6 +116,13 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Changed
 
+- Deleting an account now removes the arguments of the person's jobs, not only their name on them: an ended job
+  loses every argument (short ones too, so no guessable hash is kept) in the erasure; a queued or running one keeps
+  them until it ends, then the 10-minute sweep removes them, as it does for jobs tombstoned before this change
+  (migration 0043, an index). A repeat of such a job's idempotency key is a 409, since nothing is left to compare it to.
+  The races the person started (`run_races`, which holds the prompt beside the child jobs' args) are exported
+  (`races.json`, without the blind sides) and deleted with the account; until now they kept the prompt and the
+  person's id for good.
 - `GET /api/v1/me/placement` no longer answers a failed database read as "official only, never chosen": it is an
   error, the failure is not cached for 30 s, and the person's real choice is back on the next read. `PUT` answers
   the choice it wrote. Placement still treats a failed read as official machines only. A read that was out while the

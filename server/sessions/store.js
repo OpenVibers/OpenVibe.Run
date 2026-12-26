@@ -3,7 +3,8 @@
 /**
  * Run sessions' rows (migrations/0005_sessions.sql) and their run.session@1 shape (contracts 0.223.0).
  *
- *   present(row, now)              → run.session@1 (billable desk seconds, capped by the session deadline)
+ *   present(row, now, { cleanup })  → run.session@1 (billable desk seconds, capped by the session deadline); with
+ *                                    cleanup (the default) an ended session's detail also says its desk is not closed yet
  *   insert(db, row)                → the row, or the earlier one with the same (owner, idempotency_key)
  *   get(db, id) / listOf(db, owner, { state, limit, cursor })
  *   open(db, limit)                → sessions not ended, oldest first (the tick's work)
@@ -14,8 +15,8 @@ const { ids } = require('openvibe-contracts');
 
 const COLUMNS = ['id', 'owner', 'via', 'kind', 'state', 'width', 'height', 'ttl_s', 'idle_s', 'machine_asked', 'requirements', 'idempotency_key', 'task_origins',
     'compute_pool', 'compute_strategy', 'compute_decision', 'request_digest', 'machine', 'desk', 'trust', 'offer_id', 'reasons', 'created_at', 'started_at', 'last_used_at', 'ended_at', 'end_reason',
-    'end_detail', 'metered_minutes', 'lease_checked_at', 'desk_cleanup_after', 'task_id', 'curtain', 'control_lease', 'template', 'actor_id', 'egress_label', 'updated_at'];
-const JSON_COLUMNS = new Set(['requirements', 'reasons', 'compute_decision', 'control_lease', 'task_origins']);
+    'end_detail', 'metered_minutes', 'lease_checked_at', 'desk_cleanup_after', 'task_id', 'curtain', 'control_lease', 'template', 'actor_id', 'egress_label', 'billing_max_hour_nano', 'updated_at'];
+const JSON_COLUMNS = new Set(['requirements', 'reasons', 'compute_decision', 'control_lease', 'task_origins', 'billing_receipt']);
 
 const iso = (ms) => (ms == null ? null : new Date(Number(ms)).toISOString());
 const json = (v, dflt) => { if (v == null) return dflt; if (typeof v === 'object') return v; try { return JSON.parse(v); } catch { return dflt; } };
@@ -44,8 +45,19 @@ function deskSeconds(row, now) {
     return Math.max(0, Math.round((end - Number(row.started_at)) / 100) / 10);
 }
 
+// What a status check says while a stopped session's desk is not closed yet. It goes only in the detail string: the
+// released run.session@1 allows no other field, and the note leaves as soon as the cleanup finishes.
+const DESK_CLOSING = 'Its desk is still being closed; Run will try again.';
+const DESK_NOT_CLOSED = 'Run could not close its desk after several tries; an operator has to close it.';
+function endOf(row, cleanup) {
+    const base = row.end_detail ? String(row.end_detail) : '';
+    const note = !cleanup ? '' : row.desk_cleanup_after != null ? DESK_CLOSING : row.desk_cleanup_failed_at != null ? DESK_NOT_CLOSED : '';
+    const detail = note ? (base ? `${base.slice(0, 500 - note.length - 1)} ${note}` : note) : base.slice(0, 500);
+    return { reason: row.end_reason || 'ended', detail: detail || null };
+}
+
 /** The row as run.session@1. */
-function present(row, now = Date.now()) {
+function present(row, now = Date.now(), { cleanup = true } = {}) {
     const placed = row.machine && row.desk;
     return {
         id: row.id,
@@ -61,7 +73,7 @@ function present(row, now = Date.now()) {
             reasons: [row.egress_label || require('./link-egress').goingOutThrough(row.id), ...json(row.reasons, [])].filter(Boolean).slice(0, 8).map((r) => String(r).slice(0, 200)),
         } : null,
         timings: { created_at: iso(row.created_at), started_at: iso(row.started_at), last_used_at: iso(row.last_used_at), ended_at: iso(row.ended_at) },
-        end: row.state === 'ended' ? { reason: row.end_reason || 'ended', detail: row.end_detail ? String(row.end_detail).slice(0, 500) : null } : null,
+        end: row.state === 'ended' ? endOf(row, cleanup) : null,
         usage: { desk_seconds: deskSeconds(row, now) },
         idempotency_key: row.idempotency_key || null,
         // One Computer (contracts 0.327.0): the Actor task that asked for this session, and whether its privacy
@@ -75,7 +87,7 @@ const fromDb = (row) => {
     if (!row) return null;
     const out = { ...row };
     for (const k of JSON_COLUMNS) out[k] = json(row[k], k === 'reasons' ? [] : null);
-    for (const k of ['created_at', 'started_at', 'last_used_at', 'ended_at', 'lease_checked_at', 'desk_cleanup_after', 'updated_at']) if (out[k] != null) out[k] = Number(out[k]);
+    for (const k of ['created_at', 'started_at', 'last_used_at', 'ended_at', 'lease_checked_at', 'desk_cleanup_after', 'desk_cleanup_failed_at', 'updated_at']) if (out[k] != null) out[k] = Number(out[k]);
     return out;
 };
 
@@ -96,8 +108,20 @@ const lock = async (t, id) => fromDb(await t.maybe('SELECT * FROM run_sessions W
 async function dueDeskCleanup(db, now) {
     return (await db.many("SELECT * FROM run_sessions WHERE state = 'ended' AND desk_cleanup_after <= $1 ORDER BY desk_cleanup_after, id LIMIT 4", [now])).map(fromDb);
 }
-async function advanceDeskCleanup(db, id, previous, next) {
-    return Boolean(await db.maybe("UPDATE run_sessions SET desk_cleanup_after = $3 WHERE id = $1 AND state = 'ended' AND desk_cleanup_after = $2 RETURNING id", [id, previous, next]));
+/** Take one cleanup try: move its next check to `next` and count it. False when another pass took it first. */
+async function claimDeskCleanup(db, id, previous, next) {
+    return Boolean(await db.maybe(`UPDATE run_sessions SET desk_cleanup_after = $3, desk_cleanup_attempts = desk_cleanup_attempts + 1
+        WHERE id = $1 AND state = 'ended' AND desk_cleanup_after = $2 RETURNING id`, [id, previous, next]));
+}
+/** The cleanup is over: closed (failedAt null), or given up at failedAt. Only the try that owns `previous` may say so. */
+async function endDeskCleanup(db, id, previous, failedAt = null) {
+    return Boolean(await db.maybe(`UPDATE run_sessions SET desk_cleanup_after = NULL, desk_cleanup_failed_at = $3
+        WHERE id = $1 AND state = 'ended' AND desk_cleanup_after = $2 RETURNING id`, [id, previous, failedAt]));
+}
+/** A desk that did not close when its ended session stopped: keep its tuple for the cleanup lane (an earlier check stays). */
+async function retainDeskCleanup(db, row, at) {
+    return Boolean(await db.maybe(`UPDATE run_sessions SET desk_cleanup_after = COALESCE(desk_cleanup_after, $4)
+        WHERE id = $1 AND state = 'ended' AND machine = $2 AND desk = $3 AND desk_cleanup_failed_at IS NULL RETURNING id`, [row.id, row.machine, row.desk, at]));
 }
 
 
@@ -181,6 +205,6 @@ async function update(t, id, fields, expected = null) {
     return fromDb(row);
 }
 
-module.exports = { present, insert, get, lock, listOf, open, openCount, dueDeskCleanup, advanceDeskCleanup, update, noteCommand, newSessionId, deskOf, digestOf, deskSeconds };
+module.exports = { present, insert, get, lock, listOf, open, openCount, dueDeskCleanup, claimDeskCleanup, endDeskCleanup, retainDeskCleanup, update, noteCommand, newSessionId, deskOf, digestOf, deskSeconds };
 
 module.exports.maintenance = { ttlDeadline, idleDeadline, deskDeadline, dueExpiry, dueLease, noteLeaseCheck };
