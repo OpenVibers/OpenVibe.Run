@@ -94,6 +94,59 @@ function fakeDesks() {
             await request('GET', '/sessions/' + s.id, { status: 404 });
         });
 
+        await check('session and task: the session’s snapshots are erased with it, another session’s stay', async () => {
+            const s = await open({ task_id: BETA });
+            const other = await open();
+            await request('POST', '/sessions/' + s.id + '/snapshot', { status: 201 });
+            await request('POST', '/sessions/' + s.id + '/snapshot', { status: 201 });
+            await request('POST', '/sessions/' + other.id + '/snapshot', { status: 201 });
+            const rec = await remove({ scope: 'session', session_id: s.id });
+            assert.equal(rec.erased.run_session_snapshots, 2);
+            assert.equal(await count('run_session_snapshots', s.id), 0);
+            assert.equal(await count('run_session_snapshots', other.id), 1, 'another session keeps its snapshot');
+            const t2 = await open({ task_id: BETA });
+            await request('POST', '/sessions/' + t2.id + '/snapshot', { status: 201 });
+            const byTask = await remove({ scope: 'task', task_id: BETA });
+            assert.equal(byTask.erased.run_session_snapshots, 1);
+            assert.equal(await count('run_session_snapshots', t2.id), 0);
+            await remove({ scope: 'session', session_id: other.id });
+            assert.equal(await count('run_session_snapshots', other.id), 0);
+        });
+
+        await check('a capture that read the session before its deletion finished leaves no snapshot of it behind', async () => {
+            const s = await open({ task_id: ALPHA });
+            await request('POST', '/sessions/' + s.id + '/end');
+            await t.db.exec('UPDATE run_sessions SET task_origins = $2::jsonb WHERE id = $1', [s.id, JSON.stringify(['https://erased.example.test'])]);
+            // Capture has read the ended session; the deletion runs to its end before capture writes its snapshot.
+            const maybe = t.db.maybe;
+            let erased = null;
+            t.db.maybe = async function (sql, args) {
+                if (!erased && /^SELECT MAX\(id\) AS max FROM run_session_actions/.test(sql) && args && args[0] === s.id) {
+                    erased = await remove({ scope: 'session', session_id: s.id });
+                }
+                return maybe.call(this, sql, args);
+            };
+            let captured;
+            try { captured = await t.call('POST', '/api/v1/sessions/' + s.id + '/snapshot', { ...owner, body: {} }); } finally { t.db.maybe = maybe; }
+            assert.ok(erased, 'the deletion ran between the capture\'s read and its insert');
+            assert.equal(erased.erased.run_sessions, 1, 'the session itself was erased');
+            assert.equal(captured.status, 404, captured.text);
+            assert.equal(await count('run_session_snapshots', s.id), 0, 'no snapshot of the erased session was written');
+            assert.equal(Number(await t.db.value('SELECT count(*) FROM run_session_snapshots WHERE task_origins::text LIKE $1', ['%erased.example.test%'])), 0);
+            const part = await require('../server/account-data').create({ db: t.db }).exportPart(subject);
+            const snaps = part.files.find((f) => f.name === 'snapshots.json');
+            assert.ok(!snaps || !snaps.content.some((r) => r.session_id === s.id), 'the account export carries nothing of the erased session');
+            // The parent relationship is the database's own: a snapshot of a session that is not there is refused, and
+            // erasing a session takes its snapshots with it.
+            await assert.rejects(t.db.exec(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, width, height, ttl_s, idle_s, created_at)
+                VALUES ('snap_orphan', $1, $2, 'browser', 'browser', 1280, 720, 900, 60, 1)`, [s.id, `user:${subject}`]), (e) => e.code === '23503');
+            const kept = await open();
+            await request('POST', '/sessions/' + kept.id + '/snapshot', { status: 201 });
+            await request('POST', '/sessions/' + kept.id + '/end');
+            await t.db.exec('DELETE FROM run_sessions WHERE id = $1', [kept.id]);
+            assert.equal(await count('run_session_snapshots', kept.id), 0, 'its snapshot went with the session');
+        });
+
         await check('someone else’s session is not found, and a wrong scope or field is refused', async () => {
             const s = await open();
             await remove({ scope: 'session', session_id: s.id }, { as: guest, status: 404 });
