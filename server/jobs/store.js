@@ -33,6 +33,7 @@ const ERROR_OF_EXIT = {
     exited: 'run.job.exit_nonzero',
     cancelled: null,
 };
+const UNPLACEABLE_DETAIL = 'No computer was free for this job in the time it had. Try again in a while.';
 const END_STATES = ['succeeded', 'failed', 'cancelled', 'expired'];
 const isEndState = (state) => END_STATES.includes(state);
 
@@ -336,11 +337,14 @@ async function settle(db, id, { state, exit = null, code = null, result = null, 
         `UPDATE run_jobs SET state = $2, exit_reason = COALESCE($3, exit_reason), exit_code = $4, result = $5,
                 wall_ms = GREATEST(wall_ms, COALESCE($6, 0)), finished_ms = $7, updated_at = $7,
                 error_code = CASE WHEN $8::boolean THEN COALESCE($9, $10) ELSE NULL END,
-                error_detail = CASE WHEN $8::boolean THEN $11 ELSE NULL END
+                error_detail = CASE WHEN $8::boolean THEN
+                    CASE WHEN $2 = 'expired' AND COALESCE($9, $10) = 'run.job.unplaceable' AND node_id IS NULL
+                         THEN $12 ELSE $11 END
+                    ELSE NULL END
          WHERE id = $1 AND state NOT IN ('succeeded', 'failed', 'cancelled', 'expired')
          RETURNING *`,
         [id, state, exit, code, result === null || result === undefined ? null : JSON.stringify(result), wallMs,
-            at, failed, errorCode, derived, errorDetail]);
+            at, failed, errorCode, derived, errorDetail, UNPLACEABLE_DETAIL]);
     if (row) return { row, changed: true };
     return { row: await get(db, id), changed: false };
 }
@@ -378,7 +382,10 @@ function toJob(row) {
         exit: row.exit_reason ? { reason: row.exit_reason, code: row.exit_code == null ? null : Number(row.exit_code) } : null,
         result: state === 'succeeded' ? (row.result ?? null) : null,
         usage: { seconds: wallMs / 1000, wall_ms: wallMs, cpu_ms: null, mem_peak_bytes: null },
-        error: row.error_code ? { code: row.error_code, detail: row.error_detail ?? null } : null,
+        // Older expired rows used an internal placement diagnostic. Show the same plain
+        // receipt as new rows, without changing their machine-readable code.
+        error: row.error_code ? { code: row.error_code, detail: state === 'expired' && row.error_code === 'run.job.unplaceable' && !row.node_id
+            ? UNPLACEABLE_DETAIL : row.error_detail ?? null } : null,
     };
 }
 
