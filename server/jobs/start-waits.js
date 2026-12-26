@@ -3,10 +3,11 @@
 /**
  * A job that names its earliest start (starts_at) waits for it in a durable time wait, not in a loop that asks the
  * clock (plan 377). The wait is openvibe-sdk/events createPgWaits on Run's own event_waits table
- * (migrations/0044_job_start_waits.sql), so nothing polls a held job and it is released exactly once.
+ * (migrations/0045_job_start_waits.sql), so nothing polls a held job and it is released exactly once.
  *
  *   hold(t, row, at)      in the create's transaction: a wait until row.starts_ms, and the row held by it
  *   endHold(t, row, at)   in the cancel's transaction: the held job's wait ends with it (Stop waiting)
+ *   contractPart(body)    starts_at read by Run before the pinned contract, which does not have it yet
  *   startOf(body, at)     the start a create names; refused while RUN_JOB_START_WAITS is off (the default)
  *   checkInputs(ms, refs) a start later than the input store keeps the job's bytes is refused
  *   createStartSweep()    the deadline sweep: waits due → jobs released, whatever the switch says now
@@ -55,6 +56,29 @@ async function releaseWoken(q, at) {
          UPDATE event_waits SET acked_at = $1, lease_until = NULL
           WHERE id IN (SELECT id FROM freed) AND acked_at IS NULL
          RETURNING id, ref`, [at]);
+}
+
+/**
+ * The one form of starts_at run.job-create-request@1 1.1.0 takes (OpenVibe.Contracts #596): an RFC 3339 date-time with its
+ * offset as openvibe-sdk createPgWaits reads it (upper-case T and Z, at most nine fractional digits, never a :60 second).
+ */
+const STARTS_AT_RE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-5][0-9](\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$/;
+
+/**
+ * The create body the pinned contract is asked about. The released run.job-create-request@1 (1.0.0, every
+ * openvibe-contracts tag to v0.504.0) has no starts_at and forbids extras, so a body naming one would be 400 whatever the
+ * switch says. Run therefore reads starts_at itself, before the contract: refused 422 while RUN_JOB_START_WAITS is off,
+ * else held to 1.1.0's own definition (a string in STARTS_AT_RE, or 400 like any field the contract refuses), and the
+ * rest of the body — and only the rest — goes to the released contract, which still refuses every other unknown field.
+ * Nothing is dropped: the caller's body, starts_at included, is what Run stores and compares a repeat on. Remove this with
+ * the pin that carries 1.1.0. → { rest, errors } (errors: contract-shaped, empty when starts_at is well formed).
+ */
+function contractPart(body, { enabled }) {
+    if (!Object.prototype.hasOwnProperty.call(body, 'starts_at')) return { rest: body, errors: [] };
+    if (!enabled) fail(422, 'run.job.starts_at_off', 'Run does not hold jobs for a start time here yet; send the job without starts_at');
+    const { starts_at: startsAt, ...rest } = body;
+    const ok = typeof startsAt === 'string' && STARTS_AT_RE.test(startsAt);
+    return { rest, errors: ok ? [] : [{ path: '/starts_at', message: 'must be an RFC 3339 date-time with its offset (upper-case T and Z, at most nine fractional digits)' }] };
 }
 
 const waitsOn = (q, now) => createPgWaits(q, { now, maxMs: LONGEST_MS, onEnd: (wait, t) => release(wait, t, now()) });
@@ -128,4 +152,4 @@ function createStartSweep({ config, db, now = () => Date.now(), log = console })
     return { enabled, sweep };
 }
 
-module.exports = { startOf, checkInputs, hold, endHold, createStartSweep, release, releaseWoken, LONGEST_MS };
+module.exports = { contractPart, startOf, checkInputs, hold, endHold, createStartSweep, release, releaseWoken, LONGEST_MS };

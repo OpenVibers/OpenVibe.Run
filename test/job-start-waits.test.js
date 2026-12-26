@@ -6,9 +6,9 @@
  *
  *   node test/job-start-waits.test.js
  *
- * The pinned run.job-create-request@1 is 1.0.0, which has no starts_at (it is 1.1.0 in OpenVibe.Contracts #596). Until
- * the pin moves, the validator below stands in for 1.1.0: it takes starts_at off the body, asks the real contract about
- * the rest and requires starts_at to be a string. Remove it with the pin bump.
+ * The pinned run.job-create-request@1 is 1.0.0, which has no starts_at (it is 1.1.0 in OpenVibe.Contracts #596): Run
+ * reads starts_at itself before the contract (start-waits.js contractPart). Nothing here replaces the contract's
+ * validator: every request below goes through the real pinned one.
  */
 const assert = require('assert');
 const crypto = require('crypto');
@@ -23,17 +23,9 @@ const { testDb } = require('./helpers/db');
 const DEVICE = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2X';
 const HOUR = 3600_000;
 
-const realValidate = contracts.validate;
-contracts.validate = (id, value) => {
-    if (id !== 'run.job-create-request@1' || !value || typeof value !== 'object' || !('starts_at' in value)) return realValidate.call(contracts, id, value);
-    const { starts_at: startsAt, ...rest } = value;
-    if (typeof startsAt !== 'string') return { valid: false, errors: [{ path: '/starts_at', message: 'must be a date-time string' }] };
-    return realValidate.call(contracts, id, rest);
-};
-
 async function main() {
     await check('the migration creates event_waits exactly as openvibe-sdk waitsSchema() writes it', async () => {
-        const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0044_job_start_waits.sql'), 'utf8');
+        const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0045_job_start_waits.sql'), 'utf8');
         assert.ok(sql.includes(waitsSchema()), 'the migration carries waitsSchema() verbatim');
     });
 
@@ -139,13 +131,35 @@ async function main() {
             assert.strictEqual(dropped.status, 409, dropped.text);
         });
 
-        await check('a start more than 7 days ahead, or unreadable, is 422 and stores nothing', async () => {
+        await check('a start more than 7 days ahead is 422; one not in 1.1.0\'s form is 400; neither stores anything', async () => {
             const far = await submit({ starts_at: at(8 * 24 * HOUR) }, 'far:1');
             assert.strictEqual(far.status, 422, far.text);
             assert.strictEqual(far.json.code, 'run.job.starts_too_late');
-            const bad = await submit({ starts_at: 'tomorrow' }, 'bad:1');
-            assert.strictEqual(bad.status, 422, bad.text);
-            assert.strictEqual(await t.db.value("SELECT count(*)::int FROM run_jobs WHERE idempotency_key IN ('far:1', 'bad:1')"), 0);
+            const soon = new Date(now() + HOUR).toISOString();
+            const malformed = ['tomorrow', soon.replace('T', ' '), soon.replace('Z', 'z'), soon.slice(0, 19), soon.replace(/:\d\d\./, ':60.'), 12345, null];
+            for (const [i, startsAt] of malformed.entries()) {
+                const bad = await submit({ starts_at: startsAt }, `bad:${i}`);
+                assert.strictEqual(bad.status, 400, `${JSON.stringify(startsAt)}: ${bad.text}`);
+                assert.strictEqual(bad.json.code, 'run.invalid_request');
+                assert.ok(bad.text.includes('/starts_at'), bad.text);
+            }
+            assert.strictEqual(await t.db.value("SELECT count(*)::int FROM run_jobs WHERE idempotency_key = 'far:1' OR idempotency_key LIKE 'bad:%'"), 0);
+        });
+
+        await check('starts_at opens nothing else: another unknown field is still 400 from the released contract', async () => {
+            const extra = await submit({ starts_at: at(HOUR), start_after: at(HOUR) }, 'extra:1');
+            assert.strictEqual(extra.status, 400, extra.text);
+            assert.strictEqual(extra.json.code, 'run.invalid_request');
+            assert.strictEqual(await t.db.value("SELECT count(*)::int FROM run_jobs WHERE idempotency_key = 'extra:1'"), 0);
+        });
+
+        await check('the start is checked against the real pinned contract: offsets other than Z are held too', async () => {
+            assert.strictEqual(contracts.validate('run.job-create-request@1', t.request({})).valid, true, 'the helper body is valid without starts_at');
+            const local = new Date(now() + HOUR + 2 * HOUR).toISOString().slice(0, 19) + '+02:00';
+            const r = await submit({ starts_at: local }, 'offset:1');
+            assert.strictEqual(r.status, 201, r.text);
+            assert.strictEqual(Number((await row(r.json.job.id)).starts_ms), Date.parse(local));
+            assert.match((await row(r.json.job.id)).held_by_wait || '', /^wai_/);
         });
 
         await check('cancelling a held job ends its wait; its start then releases and sends nothing', async () => {
