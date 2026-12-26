@@ -433,6 +433,44 @@ async function checks(t) {
         assert.deepStrictEqual([settled.changed, settled.row.state], [true, 'succeeded']);
     });
 
+    await check('queued-result-contract: a terminal or unbacked Bot observation leaves a queued read result bare (run.job-read-result@1)', async () => {
+        const made = await t.call('POST', '/api/v1/jobs', { body: t.request(), ...cap(['run.job.submit'], projectA, 'svc:builder') });
+        const id = made.json.job.id;
+        const store = require('../server/jobs/store');
+        const node = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2X';
+        const at = Date.now();
+        const read = async () => {
+            const r = await t.call('GET', `/api/v1/jobs/${id}`, cap(['run.job.read'], projectA, 'svc:builder'));
+            assert.strictEqual(r.status, 200, r.text);
+            const v = contracts.validate('run.job-read-result@1', r.json);
+            assert.ok(v.valid, `${r.text} ${JSON.stringify(v.errors || [])}`);
+            return r.json;
+        };
+        // A terminal observation: Bot's succeeded row with its start, end, exit, result and meter, onto a queued row.
+        await store.mirror(t.db, id, { state: 'succeeded', node_id: node, provider: null, region: 'eu-west', started_ms: at, finished_at: at + 10, exit_reason: 'exited', exit_code: 0, result: { ok: true }, wall_ms: 10, usage_read: 1, placement_line: 'bot', placement_option_key: 'k', placement_step_kind: 'code', placement_explain: { line: 'bot' } }, at);
+        // An unbacked running observation (no start anywhere): the row stays queued and must not take a placement or placed_at.
+        await store.mirror(t.db, id, { state: 'running', node_id: node, region: 'eu-west', wall_ms: 5, usage_read: 1 }, at);
+        // A failed observation and a state-less one (the meter path) carry the same fields.
+        await store.mirror(t.db, id, { state: 'failed', node_id: node, started_ms: at, finished_at: at + 10, exit_reason: 'failed', exit_code: 1, wall_ms: 10 }, at);
+        await store.mirror(t.db, id, { state: null, node_id: node, started_ms: at, wall_ms: 10, usage_read: 1 }, at);
+        const queued = await read();
+        assert.strictEqual(queued.state, 'queued');
+        assert.deepStrictEqual([queued.placement, queued.exit, queued.result, queued.error], [null, null, null, null]);
+        assert.deepStrictEqual([queued.timings.placed_at, queued.timings.started_at, queued.timings.finished_at], [null, null, null]);
+        assert.deepStrictEqual(queued.usage, { seconds: 0, wall_ms: 0, cpu_ms: null, mem_peak_bytes: null }, 'no meter on a job that never started');
+        const row = await store.get(t.db, id);
+        assert.deepStrictEqual([row.node_id, row.region, row.started_ms, row.finished_ms, row.exit_reason, row.exit_code, row.result, Number(row.usage_read), row.placement_line, row.placement_explain],
+            [null, null, null, null, null, null, null, 0, null, null], 'nothing of the observation is stored on the queued row');
+        // Once placed, an observation's end fields still wait for settle(): placed requires exit and finished_at null.
+        await store.mirror(t.db, id, { state: 'placed', node_id: node, region: 'eu-west' }, at);
+        await store.mirror(t.db, id, { state: null, node_id: node, finished_at: at + 10, exit_reason: 'exited', exit_code: 0, result: { ok: true } }, at);
+        const placed = await read();
+        assert.strictEqual(placed.state, 'placed');
+        assert.deepStrictEqual(placed.placement, { node, provider: null, region: 'eu-west' });
+        assert.ok(placed.timings.placed_at);
+        assert.deepStrictEqual([placed.exit, placed.timings.finished_at, placed.result], [null, null, null]);
+    });
+
     await check('a running job (mirrored from Bot) is settled with its event and its error code', async () => {
         const made = await t.call('POST', '/api/v1/jobs', { body: t.request(), ...cap(['run.job.submit'], projectA, 'svc:builder') });
         const id = made.json.job.id;

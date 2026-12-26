@@ -252,9 +252,9 @@ async function cancel(db, id, projectId, at) {
 }
 
 /**
- * Copy what Bot answers for a job (plan T14 step 6, R1c): state, placement, timings, exit, result and the
- * metered wall clock. Run keeps its own job record otherwise untouched; the first placement stamps
- * placed_at, which run.job-read-result@1 requires from `placed` on. → the row, or null.
+ * Put a placed job back in the queue after its worker refused it before it started (not_ready, shutting_down):
+ * placement, timings, meter and placed_at are cleared, so the row reads as queued again. Only a row that never
+ * started, read no usage and has no cancel pending moves. → the row, or null.
  */
 async function requeue(db, id, at) {
     return db.maybe(
@@ -268,45 +268,51 @@ async function requeue(db, id, at) {
         [id, at]);
 }
 
-async function mirror(db, id, bot = {}, at) {
-    // placed_at only belongs to a real placement state; a queued Bot row must never carry one (run.job-read-result@1).
-    const placed = bot.node_id && ['placed', 'running'].includes(bot.state) ? at : null;
-    // Bot's answer moves the row only into a state the row can back: an end state never changes (the answer
-    // of a job the API cancelled or the ttl swept while the poll was in flight cannot revive it), Run's
-    // requirements (run.job-read-result@1: a placement for placed/running/succeeded, started_at for running)
-    // decide the rest, and an answer missing them leaves the state as it is. Only placed and running are moved
-    // into here; an end state (succeeded included) is settle()'s, so its event and settlement are never skipped.
-    return db.maybe(
-        `UPDATE run_jobs SET
-             state = CASE
+// The state a mirror leaves the row in, written once and used by every column, so each column is judged by the
+// same old row the state is (a column may only take a value run.job-read-result@1 allows in the state it lands in).
+// Bot's answer moves the row only into a state the row can back: an end state never changes (the answer of a job the
+// API cancelled or the ttl swept while the poll was in flight cannot revive it), only placed and running are moved
+// into here (an end state is settle()'s, so its event and settlement are never skipped), placed/running need a
+// placement and running a start; an answer missing them leaves the state as it is.
+const MIRROR_NEXT = `(CASE
                  WHEN state IN ('succeeded', 'failed', 'cancelled', 'expired') THEN state
                  WHEN $2::text IS NULL THEN state
-                 -- An end state is reached only through settle(), with its run.job.* event: never here.
                  WHEN $2::text NOT IN ('placed', 'running') THEN state
                  WHEN COALESCE($3, node_id) IS NULL THEN state
                  WHEN $2::text = 'running' AND COALESCE($6, started_ms) IS NULL THEN state
-                 ELSE $2::text END,
-             node_id = COALESCE($3, node_id),
-             provider = COALESCE($4, provider),
-             region = COALESCE($5, region),
-             started_ms = COALESCE($6, started_ms),
-             finished_ms = COALESCE($7, finished_ms),
-             exit_reason = COALESCE($8, exit_reason),
-             exit_code = COALESCE($9, exit_code),
-             result = COALESCE($10, result),
-             wall_ms = GREATEST(wall_ms, COALESCE($11, 0)),
-             usage_read = GREATEST(usage_read, COALESCE($12, 0)),
-             job = CASE WHEN $13::bigint IS NULL OR job ? 'placed_at' THEN job
-                        ELSE jsonb_set(job, '{placed_at}', to_jsonb($13::bigint)) END,
-             placement_line = COALESCE($15, placement_line),
-             placement_option_key = COALESCE($16, placement_option_key),
-             placement_step_kind = COALESCE($17, placement_step_kind),
-             placement_explain = COALESCE($18::jsonb, placement_explain),
-             updated_at = $14
+                 ELSE $2::text END)`;
+// A row the mirror leaves queued stays bare: run.job-read-result@1 pins placement, exit, placed_at, started_at and
+// finished_at to null while queued, so no placement, start or meter is written onto it.
+const MIRROR_BARE = `${MIRROR_NEXT} = 'queued'`;
+
+/**
+ * Copy what Bot answers for a job (plan T14 step 6, R1c): state, placement, start and the metered wall clock.
+ * Run keeps its own job record otherwise untouched; the first placement stamps placed_at, which
+ * run.job-read-result@1 requires from `placed` on. → the row, or null.
+ */
+async function mirror(db, id, bot = {}, at) {
+    // placed_at only belongs to a real placement state; a queued Bot row must never carry one (run.job-read-result@1).
+    const placed = bot.node_id && ['placed', 'running'].includes(bot.state) ? at : null;
+    // The end fields (finished_at, exit, result) are never mirrored: they are settle()'s, written with the end state
+    // and its event. placed and running require exit and finished_at null, and queued requires them null too.
+    return db.maybe(
+        `UPDATE run_jobs SET
+             state = ${MIRROR_NEXT},
+             node_id = CASE WHEN ${MIRROR_BARE} THEN node_id ELSE COALESCE($3, node_id) END,
+             provider = CASE WHEN ${MIRROR_BARE} THEN provider ELSE COALESCE($4, provider) END,
+             region = CASE WHEN ${MIRROR_BARE} THEN region ELSE COALESCE($5, region) END,
+             started_ms = CASE WHEN ${MIRROR_BARE} THEN started_ms ELSE COALESCE($6, started_ms) END,
+             wall_ms = CASE WHEN ${MIRROR_BARE} THEN wall_ms ELSE GREATEST(wall_ms, COALESCE($7, 0)) END,
+             usage_read = CASE WHEN ${MIRROR_BARE} THEN usage_read ELSE GREATEST(usage_read, COALESCE($8, 0)) END,
+             job = CASE WHEN $9::bigint IS NULL OR job ? 'placed_at' OR ${MIRROR_NEXT} NOT IN ('placed', 'running') THEN job
+                        ELSE jsonb_set(job, '{placed_at}', to_jsonb($9::bigint)) END,
+             placement_line = CASE WHEN ${MIRROR_BARE} THEN placement_line ELSE COALESCE($11, placement_line) END,
+             placement_option_key = CASE WHEN ${MIRROR_BARE} THEN placement_option_key ELSE COALESCE($12, placement_option_key) END,
+             placement_step_kind = CASE WHEN ${MIRROR_BARE} THEN placement_step_kind ELSE COALESCE($13, placement_step_kind) END,
+             placement_explain = CASE WHEN ${MIRROR_BARE} THEN placement_explain ELSE COALESCE($14::jsonb, placement_explain) END,
+             updated_at = $10
          WHERE id = $1 RETURNING *`,
         [id, bot.state ?? null, bot.node_id ?? null, bot.provider ?? null, bot.region ?? null, bot.started_ms ?? null,
-            bot.finished_at ?? null, bot.exit_reason ?? null, bot.exit_code ?? null,
-            bot.result === undefined || bot.result === null ? null : JSON.stringify(bot.result),
             bot.wall_ms ?? null, bot.usage_read ?? null, placed, at,
             bot.placement_line ?? null, bot.placement_option_key ?? null, bot.placement_step_kind ?? null,
             bot.placement_explain === undefined || bot.placement_explain === null ? null : JSON.stringify(bot.placement_explain)]);
