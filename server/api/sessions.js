@@ -12,7 +12,9 @@
  *   POST /api/v1/sessions/:id/commands       run.session.control  run.session-control-request@1 → run.session-control-result@1
  *   POST /api/v1/sessions/:id/end            run.session.control  → run.session@1, ended
  *   GET  /api/v1/sessions/:id/still          run.session.read     the newest frame (JPEG, at most 640 px, at most 1/s);
- *                                                                 the curtain picture while "Curtain now" is up
+ *                                                                 the curtain picture while "Curtain now" is up; when the
+ *                                                                 desk says what its picture is (plan item 170), also
+ *                                                                 X-OV-Frame-Seq, X-OV-Frame-Changed, X-OV-Frame-Blank
  *   POST /api/v1/sessions/:id/curtain        run.session.control  { up } → run.session@1
  *   POST /api/v1/sessions/:id/control/grant  run.session.control  { holder } → { lease }; with RUN_SESSION_GRANT_OWNER_ONLY=1
  *                                                                 the person's own sign-in only (a svc: caller is 403)
@@ -237,6 +239,14 @@ function sessionsRouter({ sessions, deletion = null, verifyFillToken = async () 
         res.set('X-Content-Type-Options', 'nosniff');
         res.set('Content-Type', shot.type);
         res.set('Content-Length', String(shot.bytes.length));
+        // Plan item 170: a viewer skips a picture whose seq it already has, and says "nothing has loaded" when blank.
+        // Each header is sent only when the desk said it; the curtain says none.
+        const f = shot.frame;
+        if (f) {
+            res.set('X-OV-Frame-Seq', String(f.seq));
+            if (typeof f.changed === 'boolean') res.set('X-OV-Frame-Changed', String(f.changed));
+            if (typeof f.blank === 'boolean') res.set('X-OV-Frame-Blank', String(f.blank));
+        }
         res.status(200).end(shot.bytes);
     }));
     // Curtain now: the privacy screen, so the next still is the curtain picture and never the desk.

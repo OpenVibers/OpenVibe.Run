@@ -442,6 +442,127 @@ function fakeDesks() {
         assert.strictEqual((await t.call('GET', `/api/v1/sessions/${s.id}/still`, as(bea))).status, 404);
     });
 
+    await check('the still says what the desk\'s picture is (plan item 170): seq, changed and blank, only as the desk said them', async () => {
+        const cy = ids.newId('user');
+        const r = await t.call('POST', '/api/v1/sessions', { ...as(cy), body: { kind: 'browser', ttl_s: 600 } });
+        assert.strictEqual(r.status, 201, r.text);
+        await sessions.tick();
+        const id = r.json.id;
+        const realAct = desks.act;
+        let frame;
+        desks.act = async (m, dk, sub, cmd) => (cmd.kind === 'screen'
+            ? { machine_id: m, desk: dk, id: cmd.id, result: 'ack', data: { format: 'jpeg', width: 640, height: 400, content_b64: '/9j/', ...(frame === undefined ? {} : { frame }) } }
+            : realAct.call(desks, m, dk, sub, cmd));
+        const still = async () => {
+            t.clock.offset += 1_000;
+            const res = await t.call('GET', `/api/v1/sessions/${id}/still`, as(cy));
+            assert.strictEqual(res.status, 200, res.text);
+            return ['x-ov-frame-seq', 'x-ov-frame-changed', 'x-ov-frame-blank'].map((h) => res.headers.get(h));
+        };
+        try {
+            frame = { seq: 1, changed: true, blank: true };
+            assert.deepStrictEqual(await still(), ['1', 'true', 'true'], 'a white first picture: seq 1, blank');
+            frame = { seq: 1, changed: false, blank: true };
+            assert.deepStrictEqual(await still(), ['1', 'false', 'true'], 'the same picture again keeps its seq');
+            const reused = await t.call('GET', `/api/v1/sessions/${id}/still`, as(cy));
+            assert.strictEqual(reused.headers.get('x-ov-frame-seq'), '1', 'the frame reused inside the second says the same');
+            frame = { seq: 2, changed: true, blank: false };
+            assert.deepStrictEqual(await still(), ['2', 'true', 'false'], 'real content: a new seq, not blank');
+            frame = { seq: 3, changed: true };
+            assert.deepStrictEqual(await still(), ['3', 'true', null], 'a desk without Pillow says nothing about blank');
+            frame = { seq: 'x', changed: true, blank: true };
+            assert.deepStrictEqual(await still(), [null, null, null], 'a malformed seq: no frame at all');
+            frame = { seq: 4, changed: 'yes', blank: 1 };
+            assert.deepStrictEqual(await still(), ['4', null, null], 'malformed fields are dropped, never guessed');
+            frame = undefined;
+            assert.deepStrictEqual(await still(), [null, null, null], 'a desk that sends no frame: no headers');
+            frame = { seq: 5, changed: true, blank: false };
+            assert.strictEqual((await t.call('POST', `/api/v1/sessions/${id}/curtain`, { ...as(cy), body: { up: true } })).status, 200);
+            assert.deepStrictEqual(await still(), [null, null, null], 'the curtain picture says nothing about the desk');
+        } finally {
+            desks.act = realAct;
+        }
+        await t.call('POST', `/api/v1/sessions/${id}/end`, as(cy));
+    });
+
+    await check('a still captured while the curtain went up, a sign-in fill began or Stop came is never shown (plan item 170)', async () => {
+        const dee = ids.newId('user');
+        const r = await t.call('POST', '/api/v1/sessions', { ...as(dee), body: { kind: 'browser', ttl_s: 600 } });
+        assert.strictEqual(r.status, 201, r.text);
+        await sessions.tick();
+        const id = r.json.id;
+        const realAct = desks.act;
+        // A slow desk: the screen answer waits until the test lets it go, and says when it was asked.
+        let asked, release, shots = 0;
+        const slow = () => {
+            const reached = new Promise((ok) => { asked = ok; });
+            const gate = new Promise((ok) => { release = ok; });
+            desks.act = async (m, dk, sub, cmd) => {
+                if (cmd.kind !== 'screen') return realAct.call(desks, m, dk, sub, cmd);
+                shots += 1;
+                asked();
+                await gate;
+                return { machine_id: m, desk: dk, id: cmd.id, result: 'ack', data: { format: 'jpeg', width: 640, height: 400, content_b64: 'U0VDUkVU', frame: { seq: 9, changed: true, blank: false } } };
+            };
+            return reached;
+        };
+        const get = () => t.call('GET', `/api/v1/sessions/${id}/still`, as(dee));
+        const isDesk = (res) => res.status === 200 && Number(res.headers.get('content-length')) === 6;
+        try {
+            // The curtain goes up while the desk is still taking its picture.
+            t.clock.offset += 1_000;
+            let reached = slow();
+            let late = get();
+            await reached;
+            assert.strictEqual((await t.call('POST', `/api/v1/sessions/${id}/curtain`, { ...as(dee), body: { up: true } })).status, 200);
+            release();
+            late = await late;
+            assert.ok(!isDesk(late), 'the desk\'s picture never answers after the curtain went up');
+            assert.deepStrictEqual([late.status, Number(late.headers.get('content-length')), late.headers.get('x-ov-frame-seq')], [200, 1666, null], 'the curtain picture, and nothing about the desk');
+
+            // Up and down again while the desk is taking its picture: the picture may be from behind the curtain.
+            assert.strictEqual((await t.call('POST', `/api/v1/sessions/${id}/curtain`, { ...as(dee), body: { up: false } })).status, 200);
+            t.clock.offset += 1_000;
+            reached = slow();
+            late = get();
+            await reached;
+            await t.call('POST', `/api/v1/sessions/${id}/curtain`, { ...as(dee), body: { up: true } });
+            await t.call('POST', `/api/v1/sessions/${id}/curtain`, { ...as(dee), body: { up: false } });
+            release();
+            late = await late;
+            assert.ok(!isDesk(late), `a picture taken across a curtain is not shown (${late.status})`);
+            assert.strictEqual(late.headers.get('x-ov-frame-seq'), null);
+            const taken = shots;
+            const again = await get();
+            assert.deepStrictEqual([again.status, shots], [200, taken + 1], 'and it was not kept: the next still asks the desk anew');
+
+            // A sign-in fill begins (here recorded by another Run process) while the desk is taking its picture.
+            t.clock.offset += 1_000;
+            reached = slow();
+            late = get();
+            await reached;
+            await t.db.exec("INSERT INTO run_session_fill_requests (id, session_id, machine_node_id, agent_subject, origin, state, created_at, expires_at) VALUES ($1,$2,$3,$4,$5,'pending',$6,$7)",
+                [`fr_${ids.ulid()}`, id, (await sessions.get(id)).machine, 'svc:actor', 'https://example.org', t.clock.offset + Date.now(), t.clock.offset + Date.now() + 120_000]);
+            release();
+            late = await late;
+            assert.strictEqual(late.status, 423, 'the capture is withheld once a fill is active');
+            assert.strictEqual(late.headers.get('x-ov-frame-seq'), null);
+            await t.db.exec('DELETE FROM run_session_fill_requests WHERE session_id = $1', [id]);
+
+            // Stop comes while the desk is taking its picture.
+            t.clock.offset += 1_000;
+            reached = slow();
+            late = get();
+            await reached;
+            assert.strictEqual((await t.call('POST', `/api/v1/sessions/${id}/end`, as(dee))).status, 200);
+            release();
+            late = await late;
+            assert.strictEqual(late.status, 404, 'an ended session has no picture, even one that arrives late');
+        } finally {
+            desks.act = realAct;
+        }
+    });
+
     await check('a whole desktop (contracts 0.433.0): only a host that lends desktops, screen and input only, its own metering', async () => {
         const nobody = await t.call('POST', '/api/v1/sessions', { ...as(bea), body: { kind: 'desktop' } });
         assert.strictEqual(nobody.status, 201, nobody.text);
