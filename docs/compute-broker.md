@@ -89,6 +89,11 @@ Every provision, release, drain and strategy change is journalled. Deletion must
 provider health before releasing the reservation; a refused deletion continues to accrue cost and
 can exceed a reservation. The journal flags this. No software can guarantee an upstream provider
 will honor deletion while unavailable; the operator must handle failed releases promptly.
+Run asks for a deletion at most 20 times (one try a reconcile pass). After the last unconfirmed
+try the rental is `release_failed`: it is never asked again, keeps its reservation, its machine
+takes no work, its provider sells no new rental, and `GET /api/v1/compute` lists it under
+`failed_releases` with an alert. Each pass only probes its health, and the first probe that says
+deleted settles it. A failed or unclear probe keeps it failed.
 
 ## Operator view and lifecycle
 
