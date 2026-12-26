@@ -51,6 +51,30 @@ const SOURCE = 'openvibe-run.session';
 const STILL_MIN_MS = 1000;
 const STILL_WIDTH = 640;
 
+// Plan 282: a machine is picked by its id, but a person tells their machines apart by name. When the asked machine's
+// name (case and extra spaces ignored) is also another of the person's machines' name, Run refuses instead of
+// guessing, the same as OpenVibe.Computer's start card, so a caller of the API gets the same protection.
+// Names that look the same are the same name, folded as OpenVibe.Computer's start card folds them: Unicode-equivalent
+// spellings and full-width letters (NFKC), marks that draw nothing (format and control characters, default-ignorable
+// code points), case and runs of spaces. A name of only such marks is no name: that machine is asked by its id alone.
+// A blank that still takes room (the braille blank, the Hangul fillers) reads as a space there, never as nothing.
+const UNSEEN = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+const BLANK = /[\u115F\u1160\u2800\u3164\uFFA0]/gu;
+const nameKey = (n) => (typeof n === 'string' ? n.normalize('NFKC').replace(BLANK, ' ').replace(UNSEEN, '').replace(/\s+/g, ' ').trim().toLowerCase().normalize('NFKC') : '');
+const shownName = (n) => Array.from(n.replace(BLANK, ' ').replace(UNSEEN, '').replace(/\s+/g, ' ').trim()).slice(0, 80).join('');
+function sharedName(hosts, machine) {
+    const own = (hosts || []).filter((h) => h && h.trust === 'user-owned' && !h.shared && typeof h.machine_id === 'string');
+    const asked = own.find((h) => h.machine_id === machine);
+    const key = asked && nameKey(asked.name);
+    if (!key) return null;
+    return own.some((h) => h.machine_id !== machine && nameKey(h.name) === key) ? shownName(asked.name) : null;
+}
+// Bot lists for each kind only the machines that run it, so a twin that runs only the other kind is in the other list.
+const otherKind = (kind) => (kind === 'desktop' ? 'browser' : 'desktop');
+// The request waits this long at most for Bot's lists; past it, placement makes the same check before any lease.
+const MACHINE_CHECK_MS = 3000;
+const AMBIGUOUS = (name) => `Two of your machines are named "${name}". Rename one in OpenVibe.Link, then ask again.`;
+
 /**
  * What the desk said about its picture (plan item 170, Link's `frame`): `seq` counts the different pictures this run of
  * the desk has shown, `changed` says whether this one differs from the last, `blank` whether it is one flat colour.
@@ -173,6 +197,13 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (template === 'kept-browser' && !profiles.enabled) throw new SessionError(503, 'run.profile.unavailable', 'Saved sign-ins need an Actor and Run’s durable signing key.');
         if (pool) { if (!broker) throw new SessionError(503, 'run.compute.off'); await broker.poolConfig(pool); }
         if (!internalOrigins && Object.hasOwn(body, 'origins') && !cfg.originsEnabled) throw new SessionError(403, 'run.session.origins_disabled', 'Task origin boundaries are not enabled here yet.');
+        if (body.machine && desks.enabled) {
+            // Bot not answering, or not in time, is no refusal here: placement asks again and checks the same thing
+            // before any lease.
+            const hosts = await ownLists(bare(owner), kind);
+            const name = hosts && sharedName(hosts, body.machine);
+            if (name) throw new SessionError(409, 'run.session.machine_ambiguous', AMBIGUOUS(name));
+        }
         if ((await store.openCount(db, owner)) >= maxOpen) throw new SessionError(429, 'run.session.limit', `at most ${maxOpen} sessions at once: end one first`);
         const at = now();
         const id = store.newSessionId();
@@ -751,6 +782,15 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (hostCache.size > 500) hostCache.clear();
         return hosts;
     }
+    /** Both of Bot's lists for the person, within MACHINE_CHECK_MS. → hosts, or null when Bot did not answer in time */
+    async function ownLists(subject, kind) {
+        let timer;
+        const late = new Promise((resolve) => { timer = setTimeout(resolve, cfg.machineCheckMs || MACHINE_CHECK_MS, null); });
+        if (timer.unref) timer.unref();
+        const lists = Promise.all([hostsFor(subject, kind), hostsFor(subject, otherKind(kind))]).then((both) => [].concat(...both.map((l) => l || [])));
+        try { return await Promise.race([lists.catch(() => null), late]); }
+        finally { clearTimeout(timer); }
+    }
     const forgetHosts = (subject) => { hostCache.delete(`browser:${subject}`); hostCache.delete(`desktop:${subject}`); };
     function candidates(row, hosts, community = false) {
         const live = hosts.filter((h) => h && h.online && Number(h.free) > 0 && typeof h.machine_id === 'string');
@@ -826,6 +866,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (now() - row.created_at >= row.ttl_s * 1000) return finish(row, 'unplaceable', 'no machine had room before the session\'s time ran out', { release: false });
         let hosts;
         try { hosts = await hostsFor(bare(row.owner), row.kind); } catch (e) { if (!e.retryable) log.warn(`[Run] session ${row.id}: desk hosts: ${e.code}`); return row; }
+        if (row.machine_asked) {
+            let others;
+            try { others = await hostsFor(bare(row.owner), otherKind(row.kind)); } catch (e) { if (!e.retryable) log.warn(`[Run] session ${row.id}: desk hosts: ${e.code}`); return row; }
+            const ambiguous = sharedName([].concat(hosts || [], others || []), row.machine_asked);
+            if (ambiguous) return finish(row, 'unplaceable', AMBIGUOUS(ambiguous), { release: false });
+        }
         hosts = hosts.filter((h) => isolated(row, h));
         if (broker) hosts = await broker.available(hosts);
         const community = await placementChoices.allowsCommunity(bare(row.owner));

@@ -154,7 +154,11 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
 - **Placement.** The request's own `machine`, or nowhere. Otherwise the hosts Bot lists for the person: online with
   room, in the trust classes the requirements allow (first-party, then community, by default; user-owned only when
   the requirements name it), most free desks first. A full host is skipped; with none, the session waits `placing`
-  until its `ttl_s`, then ends `unplaceable`.
+  until its `ttl_s`, then ends `unplaceable`. A `machine` whose name another of the person's own desk hosts also has
+  (in Bot's browser or desktop list; names folded as OpenVibe.Computer folds them: Unicode-equivalent spellings,
+  marks that draw nothing, blanks that take room read as a space, case and extra spaces) is refused `409 run.session.machine_ambiguous` rather than guessed;
+  a placing session that meets such a clash ends `unplaceable` before any desk is leased (plan 282). The request
+  waits at most 3 s for Bot's lists; placement checks again. Bot lists no machine that is offline or runs no desks.
 - **Its life.** `ttl_s` (default 3600) bounds it. `idle_s` (default 900) without a command ends it. Every
   `RUN_SESSION_LEASE_CHECK_MS` (30 s) Run asks Bot whether the desk is still leased: a host that dropped it ends the
   session `host_lost`. A person holds `RUN_SESSIONS_PER_PERSON` (3) at once.
@@ -350,7 +354,7 @@ run that kind now (our own and shared nodes first, then the pools' providers' li
 Vast, RunPod, GPU.ai), cheapest first, with the pick and why any route cannot run.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.501.0
-- openvibe-sdk: v0.247.0
+- openvibe-contracts: v0.503.0
+- openvibe-sdk: v0.249.0
 - openvibe-shared: v4.524.0
 <!-- versions:end -->

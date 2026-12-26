@@ -15,9 +15,10 @@ const { boot, check, done } = require('./helpers/app');
     const desktops = new Map();
     const imports = new Set();
     let beforeLeaseReply = null;
+    const hostsFor = new Map(); // a person's own machines, by bare subject; anyone else sees the shared first-party host
     const desks = {
         enabled: true,
-        async hosts() { return [{ machine_id: machine, trust: 'first-party', shared: true, online: true, free: 4 }]; },
+        async hosts(who, kind) { return (hostsFor.get(who) || (() => [{ machine_id: machine, trust: 'first-party', shared: true, online: true, free: 4 }]))(kind); },
         async lease(_host, subject, body) {
             desktops.set(body.desk, { subject, session: body.session, profile: { cookies: [], origins: [] } });
             const hook = beforeLeaseReply;
@@ -330,6 +331,27 @@ const { boot, check, done } = require('./helpers/app');
                 await d.close();
                 fs.rmSync(path.dirname(flag), { recursive: true, force: true });
             }
+        });
+
+        await check('a restore names its captured machine, so a same-named twin of it is 409 run.session.machine_ambiguous', async () => {
+            // main #535: a session that names a machine is refused when another of the person's machines has the same
+            // name. A restore asks for the machine the snapshot captured, so it is held to the same rule and writes nothing.
+            const twinOwner = ids.newId('user');
+            const asked = ids.newId('device'), twin = ids.newId('device');
+            const own = (id, name) => ({ machine_id: id, name, trust: 'user-owned', shared: false, online: true, free: 2 });
+            hostsFor.set(twinOwner, (kind) => (kind === 'browser' ? [own(asked, 'Studio'), own(twin, ' studio ')] : []));
+            const sesId = `ses_${ids.ulid()}`;
+            await t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, machine_asked, created_at, updated_at)
+                VALUES ($1, $2, 'browser', 'ended', 1024, 700, 900, 300, 'd', $3, 1, 1)`, [sesId, `user:${twinOwner}`, asked]);
+            const snap = await sessions.takeSnapshot(await sessions.get(sesId));
+            assert.equal(snap.machine_asked, asked, 'the snapshot keeps the machine the session asked for');
+            const count = async () => Number(await t.db.value('SELECT COUNT(*) FROM run_sessions WHERE owner = $1', [`user:${twinOwner}`]));
+            const before = await count();
+            const r = await call('POST', `/sessions/${sesId}/snapshot/restore`, { ...as(twinOwner), body: { snapshot_id: snap.id } });
+            assert.equal(r.status, 409, r.text);
+            assert.equal(r.json.code, 'run.session.machine_ambiguous');
+            assert.match(r.json.detail, /^Two of your machines are named "Studio"/);
+            assert.equal(await count(), before, 'a refused restore writes no session');
         });
 
         await check('without the durable key an Actor snapshot stays unavailable; metadata needs no key', async () => {
