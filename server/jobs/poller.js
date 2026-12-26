@@ -375,15 +375,59 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
             log.warn(`[Run] job ${row.id}: Bot holds it queued on ${nodeId}; leaving it queued without a placement`);
             return note(row.id, 'queued', { node_id: nodeId, bot_queued: true });
         }
-        const adopted = b.state === 'running' || b.state === 'succeeded' ? b.state : 'placed';
-        const updated = await db.tx((t) => store.mirror(t, row.id, {
-            // Bot cannot hand a job an external provider's name: that would route its later calls away from Bot.
-            state: adopted, node_id: nodeId, provider: EXTERNAL_PROVIDERS.has(b.provider) ? null : (b.provider ?? null), region: b.region ?? null,
-            started_ms: b.started_ms ?? null, finished_at: b.finished_at ?? null, exit_reason: b.exit_reason ?? null, exit_code: b.exit_code ?? null,
-            result: b.result ?? null, wall_ms: b.wall_ms ?? null, usage_read: b.usage_read ?? null,
-        }, at));
+        // Only Bot's placement is adopted here: the row moves to placed (running when Bot has its start). A job Bot
+        // already finished is then settled through the same terminal path as any mirrored end (store.settle,
+        // run.job.succeeded once, the stream's end, the placement outcome) — never written as an end state directly.
+        const adopted = b.state === 'running' && b.started_ms != null ? 'running' : 'placed';
+        const updated = await db.tx(async (t) => {
+            const r = await store.mirror(t, row.id, {
+                // Bot cannot hand a job an external provider's name: that would route its later calls away from Bot.
+                state: adopted, node_id: nodeId, provider: EXTERNAL_PROVIDERS.has(b.provider) ? null : (b.provider ?? null), region: b.region ?? null,
+                started_ms: b.started_ms ?? null, wall_ms: b.wall_ms ?? null, usage_read: b.usage_read ?? null,
+            }, at);
+            if (r && r.state === 'running' && row.state !== 'running') await events.started(t, r);
+            return r;
+        });
         log.warn(`[Run] job ${row.id}: Bot already held it on ${nodeId} (${err.detail}); Run adopted Bot's placement instead of failing the job`);
+        if (!updated || (updated.state !== 'placed' && updated.state !== 'running')) return note(row.id, updated ? updated.state : row.state, { node_id: nodeId, adopted: false });
+        if (updated.state !== row.state) stream.state(row.id, updated.state, at);
+        if (b.state === 'succeeded') {
+            const settled = await settleFromBot(updated, b, answer.stdout, 'succeeded', at);
+            return note(row.id, 'succeeded', { node_id: nodeId, adopted: true, changed: settled.changed, exit: b.exit_reason ?? null });
+        }
         return note(row.id, updated.state, { node_id: nodeId, adopted: true });
+    }
+
+    /**
+     * A Bot end state reaches Run's row: the last output is streamed, then placement, timings and the meter are
+     * mirrored and the end state is settled with its run.job.* event, in one transaction (the error code is derived
+     * from the job_exit reason: store.settle). → { row, changed }
+     */
+    async function settleFromBot(row, b, stdout, moved, at) {
+        // The last output is streamed before the job's end: `end` closes the ring, so anything after it
+        // would never reach a subscriber.
+        stdoutOf(row, stdout, at);
+        const settled = await db.tx(async (t) => {
+            await store.mirror(t, row.id, {
+                state: null, node_id: row.node_id, provider: null, region: null,
+                started_ms: b.started_ms ?? null, wall_ms: b.wall_ms ?? null, usage_read: b.usage_read ?? null,
+            }, at);
+            const s = await store.settle(t, row.id, {
+                state: moved, exit: b.exit_reason ?? null, code: b.exit_code ?? null,
+                result: b.result ?? null, wallMs: b.wall_ms ?? null,
+                errorDetail: detailOf(b), at,
+            });
+            if (s.changed) await events.ofState(t, s.row);
+            return s;
+        });
+        if (settled.changed) {
+            stat.mirrored++;
+            if (moved === 'failed') stat.failed++;
+            forget(row.id);
+            stream.state(row.id, moved, at);
+            await recordOutcome(settled.row);
+        }
+        return settled;
     }
 
     /** Bot has no such job (404). Run sent it, so it is counted and the job fails after a bounded number. */
@@ -424,31 +468,7 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         }
 
         if (moved && END_STATES.has(moved)) {
-            // The last output is streamed before the job's end: `end` closes the ring, so anything after it
-            // would never reach a subscriber.
-            stdoutOf(row, answer.stdout, at);
-            const settled = await db.tx(async (t) => {
-                // Placement, timings and the meter first, then the end state with its event; the error code is
-                // derived from the job_exit reason (store.settle: limit, stopped, ttl, exit_nonzero, …).
-                await store.mirror(t, row.id, {
-                    state: null, node_id: row.node_id, provider: null, region: null,
-                    started_ms: b.started_ms ?? null, wall_ms: b.wall_ms ?? null, usage_read: b.usage_read ?? null,
-                }, at);
-                const s = await store.settle(t, row.id, {
-                    state: moved, exit: b.exit_reason ?? null, code: b.exit_code ?? null,
-                    result: b.result ?? null, wallMs: b.wall_ms ?? null,
-                    errorDetail: detailOf(b), at,
-                });
-                if (s.changed) await events.ofState(t, s.row);
-                return s;
-            });
-            if (settled.changed) {
-                stat.mirrored++;
-                if (moved === 'failed') stat.failed++;
-                forget(row.id);
-                stream.state(row.id, moved, at);
-                await recordOutcome(settled.row);
-            }
+            const settled = await settleFromBot(row, b, answer.stdout, moved, at);
             return note(row.id, moved, { changed: settled.changed, exit: b.exit_reason ?? null });
         }
 

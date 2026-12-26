@@ -418,6 +418,21 @@ async function checks(t) {
         assert.strictEqual(typeof ok.json.sent, 'boolean', 'dispatch off in this test: not sent, and said so');
     });
 
+    await check('store.mirror never writes an end state: succeeded is reached only through settle()', async () => {
+        const made = await t.call('POST', '/api/v1/jobs', { body: t.request(), ...cap(['run.job.submit'], projectA, 'svc:builder') });
+        const id = made.json.job.id;
+        const store = require('../server/jobs/store');
+        const at = Date.now();
+        const mirrored = await store.mirror(t.db, id, { state: 'succeeded', node_id: 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2X', provider: null, region: 'eu-west', started_ms: at, exit_reason: 'exited', exit_code: 0, result: { ok: true }, wall_ms: 10, usage_read: 1 }, at);
+        assert.strictEqual(mirrored.state, 'queued', 'an end state is settle()\'s');
+        assert.strictEqual(mirrored.finished_ms, null, 'no end timing without settle()');
+        assert.strictEqual(mirrored.job.placed_at, undefined, 'no placement stamp without a placement state');
+        const placed = await store.mirror(t.db, id, { state: 'placed', node_id: 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2X' }, at);
+        assert.strictEqual(placed.state, 'placed');
+        const settled = await t.db.tx((tx) => store.settle(tx, id, { state: 'succeeded', exit: 'exited', code: 0, result: { ok: true }, wallMs: 10, at: at + 10 }));
+        assert.deepStrictEqual([settled.changed, settled.row.state], [true, 'succeeded']);
+    });
+
     await check('a running job (mirrored from Bot) is settled with its event and its error code', async () => {
         const made = await t.call('POST', '/api/v1/jobs', { body: t.request(), ...cap(['run.job.submit'], projectA, 'svc:builder') });
         const id = made.json.job.id;

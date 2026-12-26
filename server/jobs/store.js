@@ -270,17 +270,20 @@ async function requeue(db, id, at) {
 
 async function mirror(db, id, bot = {}, at) {
     // placed_at only belongs to a real placement state; a queued Bot row must never carry one (run.job-read-result@1).
-    const placed = bot.node_id && ['placed', 'running', 'succeeded'].includes(bot.state) ? at : null;
+    const placed = bot.node_id && ['placed', 'running'].includes(bot.state) ? at : null;
     // Bot's answer moves the row only into a state the row can back: an end state never changes (the answer
     // of a job the API cancelled or the ttl swept while the poll was in flight cannot revive it), Run's
     // requirements (run.job-read-result@1: a placement for placed/running/succeeded, started_at for running)
-    // decide the rest, and an answer missing them leaves the state as it is.
+    // decide the rest, and an answer missing them leaves the state as it is. Only placed and running are moved
+    // into here; an end state (succeeded included) is settle()'s, so its event and settlement are never skipped.
     return db.maybe(
         `UPDATE run_jobs SET
              state = CASE
                  WHEN state IN ('succeeded', 'failed', 'cancelled', 'expired') THEN state
                  WHEN $2::text IS NULL THEN state
-                 WHEN $2::text IN ('placed', 'running', 'succeeded') AND COALESCE($3, node_id) IS NULL THEN state
+                 -- An end state is reached only through settle(), with its run.job.* event: never here.
+                 WHEN $2::text NOT IN ('placed', 'running') THEN state
+                 WHEN COALESCE($3, node_id) IS NULL THEN state
                  WHEN $2::text = 'running' AND COALESCE($6, started_ms) IS NULL THEN state
                  ELSE $2::text END,
              node_id = COALESCE($3, node_id),

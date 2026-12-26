@@ -407,6 +407,38 @@ async function main() {
             } finally { bot.devices.delete(oldNode); }
         });
 
+        await check('adopt-succeeded-emits-terminal-receipt: a collision with a job Bot already finished settles it once, with its event', async () => {
+            const project = PROJECT();
+            const job = await submit({}, { project });
+            const oldNode = OTHER_DEVICE;
+            bot.devices.set(oldNode, { classes: ['function'] });
+            t.setOffers([offer({ offer_id: 'off_dev', node_id: DEVICE })]);
+            const now = Date.now();
+            const result = { ok: true, thumbnail: 'ji_done' };
+            bot.jobs.set(job.id, { id: job.id, node_id: oldNode, class: 'function', state: 'succeeded', fault_code: null,
+                project_id: project, subject: 'service:builder', cancel_requested: false, nacked_by: [], created_at: now - 5000,
+                updated_at: now, sent_at: now - 5000, started_ms: now - 4000, finished_at: now, exit_reason: 'exited', exit_code: 0,
+                wall_ms: 4000, usage_read: 1, result, chunks: [{ seq: 1, chunk: 'done\n' }] });
+            try {
+                const answer = (await t.dispatch.poll()).find((a) => a.job_id === job.id);
+                assert.strictEqual(answer.state, 'succeeded', JSON.stringify(answer));
+                const got = await read(job.id, project);
+                assert.strictEqual(got.status, 200, got.text);
+                assert.strictEqual(got.json.state, 'succeeded');
+                assert.deepStrictEqual(got.json.placement && got.json.placement.node, oldNode, 'Bot\'s placement adopted');
+                assert.deepStrictEqual(got.json.exit, { reason: 'exited', code: 0 });
+                assert.deepStrictEqual(got.json.result, result);
+                assert.strictEqual(got.json.usage.wall_ms, 4000);
+                assert.ok(got.json.timings.placed_at && got.json.timings.finished_at, got.text);
+                assert.ok(contracts.validate('run.job-read-result@1', got.json).valid, got.text);
+                const receipts = await t.outboxRows('run.job.succeeded', job.id);
+                assert.strictEqual(receipts.length, 1, 'the terminal event is emitted through settlement');
+                assert.ok(contracts.validate('run.job.succeeded@1', receipts[0].payload).valid, JSON.stringify(receipts[0].payload));
+                await t.dispatch.poll();
+                assert.strictEqual((await t.outboxRows('run.job.succeeded', job.id)).length, 1, 'once');
+            } finally { bot.devices.delete(oldNode); }
+        });
+
         await check('the job\'s stdout reaches the SSE stream in order, with monotonic seq', async () => {
             const project = PROJECT();
             const job = await submit({}, { project });
