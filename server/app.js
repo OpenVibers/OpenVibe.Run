@@ -196,7 +196,11 @@ function createApp(opts = {}) {
         apiAuth.middleware,
         require('./compute/routes').computeRouter({ broker, config }),
         require('./api/placement').placementRouter({ choices: placementChoices }),
-        sessionsRouter({ sessions, grantOwnerOnly: Boolean(config.sessions && config.sessions.grantOwnerOnly) }),
+        sessionsRouter({
+            sessions,
+            grantOwnerOnly: Boolean(config.sessions && config.sessions.grantOwnerOnly),
+            deletion: config.sessions.deletionEnabled ? require('./sessions/deletion').createDeletion({ db, sessions, now }) : null,
+        }),
         require('./api/races').racesRouter({ races, apiAuth }),
         require('./api/workflow-submissions').workflowSubmissionsRouter({ submissions, apiAuth }),
         v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inputs, now, log, drain }));

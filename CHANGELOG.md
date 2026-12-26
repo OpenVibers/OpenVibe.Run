@@ -13,7 +13,7 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   `run.workflow_not_yours`), Run's own ids are taken (409), and a play version never changes (the same again is 200,
   other documents 409). `GET /api/v1/workflows/submissions` lists the person's own that pass review today, through the
   same project and service only; nothing is public. Off unless `RUN_WORKFLOW_SUBMISSIONS=on`; exported and erased with
-  the account (migration 0044).
+  the account (migration 0045).
 - Contributor terms offer only your own machines (follow-up of plan new 339): `PUT /api/v1/me/contributor` with
   `enabled: true` checks each listed machine against Network's internal list of user-owned machines, the list job
   placement reads, read afresh. A machine that is not yours is 422 `run.contributor.not_your_machine`, naming the
@@ -56,6 +56,13 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   matchmaker can pair and otherwise naming the entrants; and the very `agents.play@1` document `GET /api/v1/plays`
   answers. In the navbar, the sitemap, `llms.txt`, the IndexNow batch and as a Markdown twin. The dispatcher answers
   `places(class)`: whether a job of that class can leave the queue here at all.
+- A session's still says what its picture is (plan item 170): when the desk's `screen` answer carries Link's `frame`,
+  `GET /api/v1/sessions/{id}/still` also answers `X-OV-Frame-Seq` (how many different pictures this run of the desk
+  has shown), `X-OV-Frame-Changed` and `X-OV-Frame-Blank` (one flat colour, such as an empty white page), each only
+  when the desk said it and well formed. A viewer can skip a picture it already has and say "nothing has loaded yet"
+  instead of showing a white box. A desk without `frame` and the curtain picture answer no such header. A desk that
+  answers late is checked again first: a picture whose capture began before the curtain went up (or up and down), a
+  sign-in fill began or the session ended is never shown or kept, even when another Run process made the change.
 - The Arena's race on the one engine (compare-arena-ecosystem.md §3, contracts 0.422.0): the `race` play as
   `agents.play@1` (one role per side, one parallel phase, an even budget split, `blind: true`, stop on person), listed
   by `GET /api/v1/plays`; `POST /api/v1/races` starts one child `linux` job per side (2–4) under one parent race with
