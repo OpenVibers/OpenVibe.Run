@@ -31,6 +31,15 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   30 s (migrations 0035, 0036). The submit's check and insert and the sweep's last look for a live job naming the
   bytes and their removal hold one lock per ref, so a job is never accepted on bytes another job's end is removing.
   Without one, refs pass through unchecked.
+- A start route for creation workflows (plan new 337), off unless `RUN_WORKFLOW_STARTS=on`:
+  `POST /api/v1/workflows/:id/runs` takes a person's filled-in form (`{ inputs, model? }`, through a service acting
+  for them) and starts one run of the Writer role as a `linux` job. openvibe-sdk/agents/blueprint `compile()` fills the
+  form with no install, so every tool asks first and the money budget is the SDK's one-time cap, of which the Writer
+  gets its share. A field sent as null, an object or a list is 422, never a run on the words "null". The
+  Idempotency-Key is permanent, as on `POST /jobs`, and is at most 109 characters here (it is kept as
+  `workflow:<id>:<key>`), checked before anything is stored. While Run drains for an update (`RUN_DRAIN_FILE`) a
+  new start is 503 `run.draining` and writes nothing, as on the other producers; a repeat still answers its run. When
+  starts are on and a machine can take the job, the `/workflows` card shows the start call.
 - A creation workflow next to the race (plan new 337): `blog-post`, an `agents.play@1` whose writer role runs the
   `agents.blueprint@1` `bp_run-blog-post@1` (its form: blog, topic, length; a medium-size model; the Blog MCP tools
   `blog_feed` and `blog_draft`, each asking first), a reviewer on another model family that checks the notes against a

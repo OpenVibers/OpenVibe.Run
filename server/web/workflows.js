@@ -23,6 +23,7 @@ const home = require('./home');
 const plays = require('../plays/race');
 const listedPlays = require('../plays').plays;
 const create = require('../plays/create');
+const starts = require('../plays/start');
 const blueprints = require('openvibe-sdk/agents/blueprint');
 const races = require('../races/service');
 const matchmaker = require('../races/matchmaker');
@@ -100,8 +101,31 @@ const RUNS = {
 const RUNGS = { machine: 'your own machine', plan: 'your plan', key: 'your own key', allowance: 'the free allowance', credits: 'credits' };
 const INPUT_WORDS = { text: 'words', number: 'a number', boolean: 'yes or no', url: 'an https link' };
 
-/** A creation workflow's card: its form, model, tools and destination, read from its blueprint; no start call yet. */
-function creationRun({ blueprint, destination }) {
+/** A creation workflow's start call: its form as jq arguments (a choice at its default), sent as the route accepts it. */
+function creationSample(base, { play, blueprint }) {
+    const vars = blueprint.inputs.filter((i) => i.type !== 'choice').map((i) => `--arg ${i.id} "$${i.id.toUpperCase()}"`).join(' ');
+    const fields = blueprint.inputs.map((i) => `${i.id}: ${i.type === 'choice' ? JSON.stringify(i.default || i.choices[0]) : `$${i.id}`}`);
+    return {
+        route: `POST /api/v1/workflows/${play.id}/runs`,
+        code: [
+            `jq -n ${vars} \\`,
+            `  '{inputs: {${fields.join(', ')}}}' |`,
+            `curl -X POST ${base}/api/v1/workflows/${play.id}/runs \\`,
+            '  -H "Authorization: Bearer $SERVICE_TOKEN" \\',
+            '  -H "X-OV-Subject: $PERSON_ID" -H "X-OV-Project: $PROJECT_ID" \\',
+            '  -H "Idempotency-Key: $ONE_KEY_PER_START" -H "Content-Type: application/json" \\',
+            '  --data-binary @-',
+        ].join('\n'),
+    };
+}
+
+/**
+ * A creation workflow's card: its form, model, tools and destination, read from its blueprint. The start call shows
+ * only when this deployment starts workflows (RUN_WORKFLOW_STARTS) and can send the Writer's linux job to a machine.
+ */
+function creationRun(workflow, base, state, config) {
+    const { blueprint, destination } = workflow;
+    const { role } = starts.writerOf(workflow);
     const b = blueprint.brain;
     const notes = new Map(blueprint.hands.tools.map((t) => [t.tool, t.note]));
     const tools = blueprints.asks(blueprint, { describe: (tool) => notes.get(tool) })
@@ -109,9 +133,13 @@ function creationRun({ blueprint, destination }) {
     const said = (t) => `${t[0].toLowerCase()}${t.slice(1)}`.replace(/\.$/, '');
     const fields = blueprint.inputs.map((i) => `${i.label}${i.required ? '' : ' (optional)'}: `
         + `${i.type === 'choice' ? `one of ${i.choices.join(', ')}${i.default ? `; ${i.default} if you leave it` : ''}` : i.help ? said(i.help) : INPUT_WORDS[i.type] || i.type}.`);
+    const on = starts.open(config);
+    const status = !on ? 'Not open to start yet: starting workflows is off on this deployment.'
+        : state.runs ? `Can start on this deployment now: your form starts the ${role.name.toLowerCase()}'s run on a ${plays.MACHINE_CLASS} machine.`
+            : `Not available on this deployment now: ${state.reasons.join('; ')}. A run started here would wait queued and expire without running.`;
     return {
-        status: 'Not open to start yet: Run checks and lists this workflow, but has no call that starts it on this deployment.',
-        needs: [destination.needs],
+        status,
+        needs: [`An OpenVibe service acting for one person: a service token with run.job.submit, naming the person and their project. ${destination.needs}`],
         extra: [
             { title: 'What you fill in', text: fields.join(' ') },
             { title: 'Model', text: `${b.pick === 'exact' ? b.model : `The cheapest ${b.size ? `${b.size}-size ` : ''}model that can do it`}; a model you pick yourself always wins.` },
@@ -123,7 +151,7 @@ function creationRun({ blueprint, destination }) {
         price: `Each step is billed for the model it uses, on the first of these it may use: ${(b.rungs || []).map((r) => RUNGS[r]).join(', ')}. `
             + 'Run does not set those rates, so no amount is given here. Its blueprint sets the most one run may spend '
             + '(rules.budget in the document below).',
-        start: null,
+        start: on && state.runs ? creationSample(base, workflow) : null,
         blueprint,
     };
 }
@@ -133,7 +161,7 @@ function catalogue(base, deps = {}) {
     const state = availability(deps);
     const made = new Map(create.listed().map((w) => [w.play.id, w]));
     return listedPlays().filter((p) => RUNS[p.id] || made.has(p.id))
-        .map((play) => ({ play, ...(RUNS[play.id] ? RUNS[play.id](base, state) : creationRun(made.get(play.id))) }));
+        .map((play) => ({ play, ...(RUNS[play.id] ? RUNS[play.id](base, state) : creationRun(made.get(play.id), base, state, deps.config)) }));
 }
 
 function roleText(play) {

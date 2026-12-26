@@ -289,6 +289,29 @@ are validated in `server/races/service.js`; the `bench.match@1` the judgement re
   of different model families at random from `RUN_RACE_ENTRANTS`; unset, it answers `422
   run.race_matchmaker_unavailable` and names the setting.
 
+## Creation workflows
+
+A creation workflow (`server/plays/create.js`, e.g. `blog-post`) is listed only once it passes `review()`. A person
+starts one by filling in its blueprint's form. That starts one run of the role that runs the blueprint (the Writer),
+in that role's first step, as a `linux` job (`server/plays/start.js`). **Off unless `RUN_WORKFLOW_STARTS=on`**; until
+then the route answers `404 run.workflow_not_open` and the `/workflows` card shows no start call.
+
+| Method and path                      | Capability       | Request → answer |
+|--------------------------------------|------------------|------------------|
+| `POST /api/v1/workflows/:id/runs`    | `run.job.submit` | `{ inputs: { …the form }, model?: agents.run-start@1 model }` → 201 `{ created, job, workflow: { play, version, role, phase, blueprint } }` (200 for a repeat) |
+
+- **Who.** A person, through a first-party service (`X-OV-Subject` + `X-OV-Project`); a service for itself is `403
+  run.workflow_person_required`. An id that is not a listed creation workflow is `404 run.workflow_not_found`.
+- **The form and the run.** openvibe-sdk/agents/blueprint `compile()` fills the form (a missing, unknown or wrong
+  field, or one sent as null, an object or a list, is `422 run.invalid_input` with each field's `at` and `why`). It compiles the blueprint with no install, so
+  every tool asks first and the money budget is the SDK's cap for a one-time run. The Writer gets its `budget.split`
+  share of that cap, and the job's wall time is that share's seconds. The args carry the `agents.run-start@1` start,
+  the loop, the dispatch need and the destination tool. A model the person picks wins over the blueprint's pick.
+- **Twice.** The `Idempotency-Key` header is permanent, as on `POST /jobs`: a repeat (even two at once) answers the
+  first run, and other inputs under the same key are `409 run.idempotency.conflict`. Run keeps it as
+  `workflow:<id>:<key>`, so a key is at most 128 characters less that prefix (109 for `blog-post`); a longer one is
+  `422 run.invalid_input` before anything is stored.
+
 ## Tests
 
 ```
@@ -334,8 +357,8 @@ until Run has a product surface; the vhost below is installed then.
 - `/api/health` and `/api/ready` are for the loopback caller; `/metrics` refuses anything that arrived through a
   proxy.
 - **Drain before an update** (off unless `RUN_DRAIN_FILE` is set, e.g. `/var/lib/openvibe/run/drain`): while that
-  file exists, `POST /api/v1/sessions`, `/jobs` and `/races` answer 503 `run.draining` with `Retry-After: 60` and the
-  checks tick queues no Run job (its check jobs wait and are queued after the drain). A repeat of a job or session
+  file exists, `POST /api/v1/sessions`, `/jobs`, `/races` and `/workflows/:id/runs` answer 503 `run.draining` with
+  `Retry-After: 60` and the checks tick queues no Run job (its check jobs wait and are queued after the drain). A repeat of a job or session
   already admitted, with the same idempotency key and body, still answers it (200), so a client that lost the first
   answer finds its work. Open sessions and placed jobs carry on (commands, saving sign-ins, end, cancel), so a
   person's desk and saved state are untouched. `/api/health` says `draining: true` at once and `drained: true` only

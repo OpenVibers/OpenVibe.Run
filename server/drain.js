@@ -5,10 +5,10 @@
  * supported active work, then update the pinned binaries/images).
  *
  * Off unless RUN_DRAIN_FILE names a path. While a file exists at that path, Run admits no new work, from any
- * producer: POST /sessions, POST /jobs and POST /races answer 503 `run.draining` with Retry-After, and the checks
- * tick leaves its waiting check jobs waiting (they are queued once the file is gone). Everything already admitted
- * carries on — reading, control commands, saving sign-ins, ending a session, cancelling a job, placing what is
- * queued — and a repeat of an admitted create with its idempotency key still answers the job or session it made,
+ * producer: POST /sessions, POST /jobs, POST /races and POST /workflows/:id/runs answer 503 `run.draining` with
+ * Retry-After, and the checks tick leaves its waiting check jobs waiting (they are queued once the file is gone).
+ * Everything already admitted carries on — reading, control commands, saving sign-ins, ending a session, cancelling
+ * a job, placing what is queued — and a repeat of an admitted create with its idempotency key still answers the job or session it made,
  * so a client that lost the first answer can find its work again.
  *
  * Every producer creates inside admit(): the gate is read in the same transaction that writes the new row, as late
