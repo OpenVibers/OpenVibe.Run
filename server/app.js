@@ -96,6 +96,9 @@ function createApp(opts = {}) {
     const races = opts.races || require('./races/service').createRaces({
         config, db, jobs: require('./jobs/store'), events, stream, bench, now, log, drain,
     });
+    // A person's own creation workflows (plan new 337): reviewed like OpenVibe's, kept for them when they pass. Off
+    // unless RUN_WORKFLOW_SUBMISSIONS is on.
+    const submissions = require('./plays/submissions').createWorkflowSubmissions({ config, db, now });
     // The checks scheduler (server/checks/): the GitHub App's owner page, the webhook and the agreement
     // query. It owns no module-level state and starts nothing here; server/index.js starts its tick with
     // the other background jobs. Without RUN_SECRETS_KEY the page says so and the webhook answers 503.
@@ -199,6 +202,7 @@ function createApp(opts = {}) {
             deletion: config.sessions.deletionEnabled ? require('./sessions/deletion').createDeletion({ db, sessions, now }) : null,
         }),
         require('./api/races').racesRouter({ races, apiAuth }),
+        require('./api/workflow-submissions').workflowSubmissionsRouter({ submissions, apiAuth }),
         v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inputs, now, log, drain }));
 
     // ── The public site (openvibe.run): the front page, the legal pages and the Frame's shared assets. ──

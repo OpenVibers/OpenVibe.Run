@@ -256,6 +256,22 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   leaves that many of a machine's free worker slots to interactive, realtime and critical jobs and waits queued
   instead; a machine Run knows only one slot of is never held back from anyone.
 
+## A person's own creation workflows
+
+Off unless `RUN_WORKFLOW_SUBMISSIONS=on` (else 404 `run.workflow_submissions_closed`). A person, through a first-party
+service (`X-OV-Subject` + `X-OV-Project`), sends their own play, blueprint and destination and gets back the same
+`review()` (server/plays/create.js) that lists OpenVibe's own; Run keeps the ones that pass, for that person, project
+and service only (server/plays/submissions.js, `run_workflow_submissions`).
+
+| Method and path                      | Capability       | Request → answer |
+|--------------------------------------|------------------|------------------|
+| `POST /api/v1/workflows/submissions` | `run.job.submit` | `{ play, blueprint, destination }` → 201 `{ created, review, workflow }`, 200 the same again; 422 `run.workflow_review_failed` with `review` |
+| `GET /api/v1/workflows/submissions`  | `run.job.read`   | → `{ workflows }`: the person's own, each reviewed again, only those that pass today |
+
+Both documents name the person as author (422 `run.workflow_not_yours`); the ids of Run's own plays and blueprints are
+taken (409 `run.workflow_id_taken`); a play version never changes (other documents under it: 409
+`run.workflow_version_taken`); a workflow is at most 64 KiB (413). They are not on `/workflows` or `GET /api/v1/plays`.
+
 ## Races (the Arena on the one engine)
 
 A race is the Arena's round (compare-arena-ecosystem.md §3): the same prompt, two to four entrants, one child job per

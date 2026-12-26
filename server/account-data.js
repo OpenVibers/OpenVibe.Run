@@ -15,6 +15,8 @@
  * - the races they started (run_races.requester, server/races/): the race holds their prompt, so the export carries
  *   it and deletion removes the race; its child jobs are their jobs above.
  *
+ * - the creation workflows they sent that passed review (run_workflow_submissions): exported, and removed on deletion.
+ *
  * Telemetry samples that name a person are covered by the SDK itself (telemetry.json, then subject NULL).
  */
 const { createAccountData, TOPICS } = require('openvibe-sdk/account-data');
@@ -30,6 +32,9 @@ const TABLES = [
     // Whose machines run their work (12-13): official only, or community machines too. Exported, and erased with the account.
     { table: 'run_placement_choices', subject: 'subject', file: 'machine-choice.json', columns: ['community', 'updated_at'], erase: 'delete' },
     // Contributor terms (plan new 339): the person's explicit machine scope, hours, price, audience and verification flags.
+    // A person's own creation workflows that passed review (plan new 337): their play, blueprint and destination.
+    // Exported, and erased with the account.
+    { table: 'run_workflow_submissions', subject: 'subject', file: 'workflows.json', order: 'created_at', columns: ['project_id', 'play_id', 'play_version', 'documents', 'created_at'], erase: 'delete' },
     { table: 'run_contributor_choices', subject: 'subject', file: 'contributor-terms.json', order: 'updated_at', columns: ['enabled', 'terms', 'updated_at'], erase: 'delete' },
     // Placement A1's learned counts: plain weights per option key and step kind, never text. Exported and erased with
     // the person.

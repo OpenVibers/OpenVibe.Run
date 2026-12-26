@@ -6,6 +6,14 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Added
 
+- A person's own creation workflows (plan new 337): `POST /api/v1/workflows/submissions` takes `{ play, blueprint,
+  destination }` from a person (a first-party service acting for them), runs the same `review()` OpenVibe's Blog post
+  workflow passes, and answers its result: 201 with `review` when it passes, 422 `run.workflow_review_failed` with
+  `review.errors` when it does not (nothing kept). Both documents must name the person as author (422
+  `run.workflow_not_yours`), Run's own ids are taken (409), and a play version never changes (the same again is 200,
+  other documents 409). `GET /api/v1/workflows/submissions` lists the person's own that pass review today, through the
+  same project and service only; nothing is public. Off unless `RUN_WORKFLOW_SUBMISSIONS=on`; exported and erased with
+  the account (migration 0045).
 - Contributor terms offer only your own machines (follow-up of plan new 339): `PUT /api/v1/me/contributor` with
   `enabled: true` checks each listed machine against Network's internal list of user-owned machines, the list job
   placement reads, read afresh. A machine that is not yours is 422 `run.contributor.not_your_machine`, naming the
