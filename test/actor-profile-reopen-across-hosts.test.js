@@ -21,7 +21,10 @@ const { boot, check, done } = require('./helpers/app');
         enabled: true,
         async hosts(caller, kind) {
             assert.equal(caller, subject);
-            assert.equal(kind, 'browser');
+            // A session that names its machine also reads the desktop list, where a machine of the same name would be
+            // (plan 282). A and B lend browsers only, so Bot lists neither for desktops.
+            assert.ok(kind === 'browser' || kind === 'desktop', `unexpected host list kind ${kind}`);
+            if (kind === 'desktop') return [];
             return [a, b].map(machine_id => ({ machine_id, trust: 'user-owned', shared: false, online: true, free: 2, max_browser_desks: 2 }));
         },
         async lease(machine, caller, body) {
