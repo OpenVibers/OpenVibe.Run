@@ -60,7 +60,7 @@ const RUN_STATE_OF = { queued: 'placed', running: 'running', succeeded: 'succeed
  * is ever routed to it); `usageRelay` is kicked after readings commit. Every dependency is injected; nothing here
  * starts at module load.
  */
-function createPoller({ config, db, store, events, stream, bot, provider = null, usageRelay = null, placement, outcomes = null, inputs = null, now = () => Date.now(), log = console } = {}) {
+function createPoller({ config, db, store, events, stream, bot, provider = null, usageRelay = null, placement, outcomes = null, inputs = null, startWaits = null, now = () => Date.now(), log = console } = {}) {
     const cancelSent = new Set();   // job ids whose job_cancel reached Bot in this process
     const unknown = new Map();      // job id → consecutive polls Bot answered 404 for
     const cursors = new Map();      // job id → how much of Bot's stdout ring Run has streamed
@@ -637,6 +637,9 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         try {
             stat.ticks++;
             answers.push(...await sweep());
+            // Jobs held for their start (server/jobs/start-waits.js, off by default): the waits due release their jobs,
+            // each in its own transaction, so this same tick places them.
+            if (startWaits) await startWaits.sweep();
             const at = now();
             const waitingRows = await store.waiting(db, config.dispatch.maxPerTick);
             for (const row of waitingRows) answers.push(await one(row, () => placeOne(row, at)));
