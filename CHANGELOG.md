@@ -13,7 +13,7 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   `run.workflow_not_yours`), Run's own ids are taken (409), and a play version never changes (the same again is 200,
   other documents 409). `GET /api/v1/workflows/submissions` lists the person's own that pass review today, through the
   same project and service only; nothing is public. Off unless `RUN_WORKFLOW_SUBMISSIONS=on`; exported and erased with
-  the account (migration 0045).
+  the account (migration 0050).
 - Contributor terms offer only your own machines (follow-up of plan new 339): `PUT /api/v1/me/contributor` with
   `enabled: true` checks each listed machine against Network's internal list of user-owned machines, the list job
   placement reads, read afresh. A machine that is not yours is 422 `run.contributor.not_your_machine`, naming the

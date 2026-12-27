@@ -23,6 +23,7 @@
  * run_usage_outbox (Run's usage relay posts it to Billing, server/jobs/usage.js). EVENTS: run.session.started when
  * the desk answered, run.session.ended when it ended, in run_events_outbox, in the same transaction.
  */
+const crypto = require('crypto');
 const contracts = require('openvibe-contracts');
 const store = require('./store');
 const { createDrain } = require('../drain');
@@ -171,8 +172,9 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (actorId && template !== 'kept-browser') throw new SessionError(422, 'run.profile.invalid', 'An Actor uses a kept browser.');
         if (strategy && !require('openvibe-sdk/compute').STRATEGIES.includes(strategy)) throw new SessionError(422, 'run.compute.strategy', 'unknown compute strategy');
         if (strategy && !pool) throw new SessionError(422, 'run.compute.pool', 'a strategy requires a compute pool');
+        const internalOrigins = Object.hasOwn(compute, 'origins');
         let taskOrigins;
-        try { taskOrigins = parseOrigins(body.origins); }
+        try { taskOrigins = parseOrigins(internalOrigins ? compute.origins : body.origins); }
         catch (e) { throw new SessionError(422, 'run.session.invalid', e.message); }
         const { origins: _boundary, ...contractBody } = body;
         const v = contracts.validate('run.session-create-request@1', contractBody);
@@ -199,7 +201,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         }
         if (template === 'kept-browser' && !profiles.enabled) throw new SessionError(503, 'run.profile.unavailable', 'Saved sign-ins need an Actor and Run’s durable signing key.');
         if (pool) { if (!broker) throw new SessionError(503, 'run.compute.off'); await broker.poolConfig(pool); }
-        if (Object.hasOwn(body, 'origins') && !cfg.originsEnabled) throw new SessionError(403, 'run.session.origins_disabled', 'Task origin boundaries are not enabled here yet.');
+        if (!internalOrigins && Object.hasOwn(body, 'origins') && !cfg.originsEnabled) throw new SessionError(403, 'run.session.origins_disabled', 'Task origin boundaries are not enabled here yet.');
         if (body.machine && desks.enabled) {
             // Bot not answering, or not in time, is no refusal here: placement asks again and checks the same thing
             // before any lease.
@@ -215,6 +217,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             width: body.width || 1280, height: body.height || 800, ttl_s: body.ttl_s || 3600, idle_s: body.idle_s || 900,
             compute_pool: pool, compute_strategy: strategy, compute_decision: null, template, actor_id: actorId, machine_asked: body.machine || null, requirements: body.requirements || null, idempotency_key: body.idempotency_key || null,
             request_digest: digest, reasons: [], task_id: body.task_id || null, curtain: false, task_origins: taskOrigins, billing_max_hour_nano: approvedHour,
+            ...(compute.restoreProfileDigest ? { restore_profile_digest: compute.restoreProfileDigest } : {}),
             control_lease: { thing: `run.session:${id}`, holder: { kind: 'person', subject: bare(owner) }, since_ms: at, expires_ms: at + 60_000, watchers: [], seq: 1 },
             created_at: at, updated_at: at,
         };
@@ -286,7 +289,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             // A running desk Bot did not confirm closed is kept the same way, so the failed close is retried.
             const cleanupAt = release && fresh.state === 'starting' && fresh.machine && fresh.desk ? ended.ended_at + STARTING_STALE_MS
                 : (closeFailed || keepDesk) && samePlacement(fresh, row) && fresh.machine && fresh.desk ? ended.ended_at + (retryRelease ? 0 : DESK_CLEANUP_RETRY_MS) : null;
-            const saved = await store.update(t, row.id, { state: 'ended', ended_at: ended.ended_at, end_reason: reason, end_detail: ended.end_detail, metered_minutes: metered, desk_cleanup_after: cleanupAt, updated_at: now() });
+            const saved = await store.update(t, row.id, { state: 'ended', ended_at: ended.ended_at, end_reason: reason, end_detail: ended.end_detail, metered_minutes: metered, desk_cleanup_after: cleanupAt, updated_at: now(),
+                ...(fresh.restore_profile_digest != null ? { restore_profile_digest: null } : {}) });
             turnStill(row.id);
             await emit(t, saved, 'run.session.ended');
             return saved;
@@ -631,7 +635,101 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!row || !subject || String(subject) === bare(row.owner)) return false;
         return Boolean(await db.maybe('SELECT 1 FROM run_session_control_guests WHERE session_id = $1 AND subject = $2', [row.id, String(subject)]));
     }
-    function snapshot() { return { available: false, message: 'Snapshots are not available on this machine.' }; }
+    // ── Snapshots (E2): durable restorable records of a session ──
+    // A snapshot is Run's own record (run_session_snapshots): the desk's kind/size/lifetime and, for a kept
+    // browser, the moment its sealed sign-ins were last saved. The desk runs on Bot's machine and is never
+    // copied; restoring opens a fresh session of the same kind whose start imports that saved profile, as a
+    // kept desk already does. Without the durable signing key an Actor's sign-ins cannot be sealed, so an
+    // Actor session's snapshot stays honestly unavailable; a plain session's metadata snapshot needs no key.
+    const SNAPSHOT_UNAVAILABLE = 'Snapshots are not available on this machine.';
+    const presentSnapshot = (r) => r ? {
+        id: r.id, session_id: r.session_id, kind: r.kind, template: r.template, actor_id: r.actor_id || null,
+        size: { width: Number(r.width), height: Number(r.height) }, ttl_s: Number(r.ttl_s), idle_s: Number(r.idle_s),
+        requirements: r.requirements ? (typeof r.requirements === 'string' ? JSON.parse(r.requirements) : r.requirements) : null,
+        machine_asked: r.machine_asked || null, compute_pool: r.compute_pool || null,
+        captured: { machine: r.machine_id || null, desk: r.desk || null, profile_updated_at: r.profile_updated_at == null ? null : new Date(Number(r.profile_updated_at)).toISOString(), timeline_last_id: r.timeline_last_id == null ? null : Number(r.timeline_last_id) },
+        created_at: new Date(Number(r.created_at)).toISOString(),
+    } : null;
+    async function snapshot(row) {
+        if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        if (row.actor_id && !profiles.enabled) return { available: false, message: SNAPSHOT_UNAVAILABLE };
+        const rows = await db.many('SELECT * FROM run_session_snapshots WHERE session_id = $1 ORDER BY created_at DESC, id DESC LIMIT 10', [row.id]);
+        return { available: true, snapshot: presentSnapshot(rows[0]), snapshots: rows.map(presentSnapshot) };
+    }
+    const digestProfile = (value) => value == null ? null : crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+    const profileDigestOf = async (owner, actorId) => {
+        if (!actorId || !profiles.enabled) return null;
+        try { return digestProfile(await profiles.read(owner, actorId)); }
+        catch { return null; }
+    };
+
+    async function takeSnapshot(row) {
+        if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        if (row.actor_id && !profiles.enabled) throw new SessionError(503, 'run.snapshot.unavailable', SNAPSHOT_UNAVAILABLE);
+        const fresh = await store.get(db, row.id);
+        if (!fresh) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        if (fresh.actor_id && fresh.state === 'running') await saveProfile(fresh);
+        const prof = fresh.actor_id ? await db.maybe('SELECT updated_at FROM run_actor_profiles WHERE owner = $1 AND actor_id = $2', [fresh.owner, fresh.actor_id]) : null;
+        // A snapshot whose sign-ins could not be read can never be verified at restore (every restore would be
+        // a 409), so a failed read fails the capture before anything is stored.
+        let profileDigest = null;
+        if (fresh.actor_id) {
+            try { profileDigest = digestProfile(await profiles.read(fresh.owner, fresh.actor_id)); }
+            catch { profileDigest = null; }
+            if (profileDigest == null) throw new SessionError(503, 'run.snapshot.profile_unreadable', 'The saved sign-ins could not be read, so no snapshot was taken; try again later.');
+        }
+        const tl = await db.maybe('SELECT MAX(id) AS max FROM run_session_actions WHERE session_id = $1', [fresh.id]);
+        const id = `snap_${require('openvibe-contracts').ids.ulid()}`;
+        const at = now();
+        // The session may have been erased (scoped deletion, account erasure) since it was read above. The
+        // cascading foreign key (migrations/0049) refuses a snapshot whose session is gone, also when the delete
+        // commits while this insert runs, so the capture is a 404 and leaves nothing of the erased session behind.
+        let made = true;
+        try {
+            await db.query(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, actor_id, width, height, ttl_s, idle_s, requirements, machine_asked, compute_pool, machine_id, desk, profile_updated_at, timeline_last_id, task_origins, created_at, profile_digest, compute_strategy)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+            [id, fresh.id, fresh.owner, fresh.kind, fresh.template || 'browser', fresh.actor_id || null, Number(fresh.width), Number(fresh.height), Number(fresh.ttl_s), Number(fresh.idle_s),
+             fresh.requirements ? JSON.stringify(fresh.requirements) : null, fresh.machine_asked || null, fresh.compute_pool || null, fresh.machine || null, fresh.desk || null,
+             prof ? Number(prof.updated_at) : null, tl && tl.max != null ? Number(tl.max) : null,
+             fresh.task_origins != null ? JSON.stringify(fresh.task_origins) : null, at, profileDigest, fresh.compute_strategy || null]);
+        } catch (e) { if (e.code === '23503') made = false; else throw e; }
+        if (!made) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        return presentSnapshot(await db.maybe('SELECT * FROM run_session_snapshots WHERE id = $1', [id]));
+    }
+    async function restoreSnapshot(row, snapshotId, via = null, { approvedHour } = {}) {
+        if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        // Only an omitted id means "the latest snapshot"; a supplied one ("", false, 0, null…) must name a
+        // snapshot, or a malformed id would silently open a billable desk from a different snapshot.
+        if (snapshotId !== undefined && (typeof snapshotId !== 'string' || snapshotId === '')) {
+            throw new SessionError(422, 'run.snapshot.id_invalid', 'snapshot_id, when given, is a snapshot id (snap_…); omit it to restore the latest snapshot.');
+        }
+        const snap = snapshotId !== undefined
+            ? await db.maybe('SELECT * FROM run_session_snapshots WHERE id = $1 AND session_id = $2', [String(snapshotId), row.id])
+            : await db.maybe('SELECT * FROM run_session_snapshots WHERE session_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1', [row.id]);
+        if (!snap) throw new SessionError(404, 'run.snapshot.not_found', 'this session has no snapshot to restore');
+        if (snap.actor_id && !profiles.enabled) throw new SessionError(503, 'run.snapshot.unavailable', SNAPSHOT_UNAVAILABLE);
+        // The restored desk opens the actor's CURRENT saved sign-ins at start; if they changed since the
+        // snapshot, restoring would silently open a different browser than the one captured. Refuse instead.
+        if (snap.actor_id && profiles.enabled && snap.profile_digest == null) {
+            // Captured before profile digests existed (or the capture could not read the profile): whether
+            // the sign-ins are still the captured ones is unverifiable, and reopening blind is how a wrong
+            // browser gets restored. Refuse; a fresh snapshot carries a digest.
+            throw new SessionError(409, 'run.snapshot.profile_unverifiable', 'This snapshot cannot prove its saved sign-ins are unchanged; take a new snapshot instead of restoring this one.');
+        }
+        if (snap.actor_id && profiles.enabled && snap.profile_digest != null) {
+            const curDigest = await profileDigestOf(snap.owner, snap.actor_id);
+            if (curDigest !== snap.profile_digest) throw new SessionError(409, 'run.snapshot.profile_changed', 'Saved sign-ins changed since this snapshot; take a new snapshot instead of restoring this one.');
+        }
+        const requirements = snap.requirements ? (typeof snap.requirements === 'string' ? JSON.parse(snap.requirements) : snap.requirements) : null;
+        const savedOrigins = snap.task_origins == null ? null : (typeof snap.task_origins === 'string' ? JSON.parse(snap.task_origins) : snap.task_origins);
+        const body = { kind: snap.kind, width: Number(snap.width), height: Number(snap.height), ttl_s: Number(snap.ttl_s), idle_s: Number(snap.idle_s),
+            ...(requirements ? { requirements } : {}), ...(snap.machine_asked ? { machine: snap.machine_asked } : {}) };
+        const out = await create(row.owner, via, body, { template: snap.template, ...(snap.actor_id ? { actor: snap.actor_id } : {}), ...(snap.compute_pool ? { pool: snap.compute_pool } : {}),
+            ...(snap.compute_strategy ? { strategy: snap.compute_strategy } : {}), approvedHour,
+            ...(savedOrigins != null ? { origins: savedOrigins } : {}),
+            ...(snap.actor_id ? { restoreProfileDigest: snap.profile_digest } : {}) });
+        return { ...out, snapshot: presentSnapshot(snap) };
+    }
 
     /**
      * The session's newest frame, as a small JPEG (plan 2026-11-07: the live still Surf's card shows and the Dock
@@ -767,8 +865,15 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             const current = await store.get(db, row.id);
             if (!current || current.state === 'ended') { await releaseDesk(row); return current; }
             if (current.state !== 'starting' || current.machine !== row.machine || current.desk !== row.desk) return current;
-            try { await profileCommand(row, 'profile_import', { profile: await profiles.read(row.owner, row.actor_id) }, startingFence(row)); }
-            catch (e) {
+            try {
+                const profile = await profiles.read(current.owner, current.actor_id);
+                // The queued restore and its recovery must import exactly the profile they check.
+                // Keep one read so a later read cannot choose a different profile.
+                if (current.restore_profile_digest != null && digestProfile(profile) !== current.restore_profile_digest) {
+                    return finish(current, 'unplaceable', 'Saved sign-ins changed since this snapshot; take a new snapshot instead of restoring this one.', { expectedPlacement: current });
+                }
+                await profileCommand(current, 'profile_import', { profile }, startingFence(current));
+            } catch (e) {
                 if (e.code === 'run.session.not_running') {
                     const fresh = await store.get(db, row.id);
                     if (!fresh || fresh.state === 'ended') await releaseDesk(row);
@@ -779,7 +884,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             }
         }
         const started = await db.tx(async (t) => {
-            const saved = await store.update(t, row.id, { state: 'running', started_at: row.started_at || now(), last_used_at: now(), lease_checked_at: now(), updated_at: now() }, row);
+            const saved = await store.update(t, row.id, { state: 'running', started_at: row.started_at || now(), last_used_at: now(), lease_checked_at: now(), updated_at: now(),
+                ...(row.restore_profile_digest != null ? { restore_profile_digest: null } : {}) }, row);
             if (saved) await emit(t, saved, 'run.session.started');
             return saved;
         });
@@ -989,7 +1095,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     }
 
     return {
-        create, act, finish, dropProfile, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, tick, deskCleanups, SessionError,
+        create, act, finish, dropProfile, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, takeSnapshot, restoreSnapshot, tick, deskCleanups, SessionError,
         createFillRequest, approveFill, decideFill, listFillRequests, getFillRequest,
         get: (id) => store.get(db, id),
         list: (owner, opts) => store.listOf(db, owner, opts),

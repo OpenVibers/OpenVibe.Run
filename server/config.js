@@ -146,6 +146,9 @@ function loadConfig(env = process.env) {
             unknownPolls: Math.max(1, int(env.RUN_DISPATCH_UNKNOWN_POLLS, 5)),
             // Jobs one tick places and mirrors; the next tick takes the rest.
             maxPerTick: Math.max(1, int(env.RUN_DISPATCH_MAX_PER_TICK, 200)),
+            // Worker slots per machine and class kept for interactive, realtime and critical jobs (live captions)
+            // while background and bulk ones (CI checks) wait queued. 0, the default, keeps none.
+            interactiveReserve: Math.max(0, int(env.RUN_INTERACTIVE_RESERVE_SLOTS, 0)),
         },
 
         // The checks scheduler (research-2026-11-13/shared-node-checks.md): the GitHub App made by the manifest

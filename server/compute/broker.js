@@ -1,6 +1,7 @@
 'use strict';
 const { randomUUID }=require('node:crypto');
 const {choose,scale,micros,charge,createProviders,STRATEGIES}=require('openvibe-sdk/compute');
+const {deskDeadline}=require('../sessions/store').maintenance; // the same billable-desk deadline sessions meter by
 const obj=v=>typeof v==='string'?JSON.parse(v):v;
 const bare=v=>String(v || '').replace(/^user:/,'');
 const {personOf,workerCapability,EXTERNAL_PROVIDERS}=require('../dispatch/placement');
@@ -616,7 +617,108 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   return {kind,quoted_at:new Date(now()).toISOString(),dry_run:cfg.dry_run,ram_floor_mb,selected,cheapest_quote:cheapest,
    ...(selected?{}:{reason:pools.length?'no route can run it right now':'no pool offers this kind yet'}),routes:routes.slice(0,200),errors};
  }
- return {decide,inventory,quotes,offers,reserve,provision,release,tick,status,poolConfig,
+ // Per-person desk-hour cost report (E2): billable desk seconds per owner in [from,to), and the settled
+ // rental charges allocated to them. A rental's settled cost in the window (its whole settled sum pro-rated
+ // by overlap with its lifetime) is split across the people whose desks ran on that machine in the window,
+ // by their desk seconds there; time no desk used stays unattributed and is reported as such, never spread
+ // across people. Unreleased rentals have no settled charges yet, so they allocate nothing.
+ async function userReport({from,to}={}) {
+  // Query strings may be blank (or repeated); only a single string of decimal digits (optionally negative) is a
+  // bound. Number() would round a fraction ('0.99999999999999999', '8640000000000000.4', '1e-400') to a whole
+  // value that then passes the integer check, so the spelling is checked before converting.
+  const parseMs=v=>typeof v==='number'?v:typeof v==='string'&&/^-?\d+$/.test(v.trim())?Number(v.trim()):NaN;
+  const F=parseMs(from),T=parseMs(to);
+  // A database bigint can be an integer outside the range Date#toISOString can represent.
+  const dateMs=v=>Number.isSafeInteger(v)&&Math.abs(v)<=8640000000000000;
+  if(!dateMs(F)||!dateMs(T)||T<=F||T-F>366*86400000) throw Object.assign(new Error('from and to must be integer ms timestamps with from < to spanning at most 366 days'),{status:422,code:'run.compute.report_range'});
+  const at=now();
+  const overlap=(a,b,c,d)=>Math.max(0,Math.min(b,d)-Math.max(a,c));
+  const rows=await db.many('SELECT * FROM run_sessions WHERE started_at IS NOT NULL AND started_at < $1 AND COALESCE(ended_at,$2) > $3',[T,at,F]);
+  const users=new Map();
+  const ensure=(owner)=>{const u=users.get(owner)||{owner,sessions:0,desk_ms:0,rental_cost_micros:0n,by_currency:{}};users.set(owner,u);return u;};
+  const finite=(v)=>v!=null&&Number.isFinite(Number(v));
+  for(const r of rows){
+   if(!finite(r.started_at)||!finite(r.created_at)) continue;
+   const dl=deskDeadline(r);
+   if(!finite(dl)) continue;
+   const end=Math.min(r.ended_at==null?at:Number(r.ended_at),dl);
+   const ms=overlap(Number(r.started_at),end,F,T);
+   if(ms<=0) continue;
+   const u=ensure(bare(r.owner)); u.sessions++; u.desk_ms+=ms;
+  }
+  let unattributed=0n;
+  const unattributedByCurrency={};
+  const rentals=await db.many('SELECT * FROM run_compute_rentals WHERE machine IS NOT NULL');
+  for(const r of rentals){
+   const lifeStart=Number(r.created_at),lifeEnd=Number(r.released_at ?? r.deadline);
+   if(!Number.isFinite(lifeStart)||!Number.isFinite(lifeEnd)) continue;
+   const winStart=Math.max(lifeStart,F),winEnd=Math.min(lifeEnd,T);
+   if(winEnd<=winStart || lifeEnd<=lifeStart) continue;
+   const currency=String(r.currency||'USD').toUpperCase();
+   const settled=BigInt(await db.value('SELECT COALESCE(SUM(amount_micros),0) FROM run_compute_charges WHERE rental=$1',[r.id])||0);
+   if(settled===0n) continue;
+   const periodCost=settled*BigInt(winEnd-winStart)/BigInt(lifeEnd-lifeStart);
+   // Each desk's overlap inside this rental's window slice, not the whole report window.
+   const sliced=rows.filter(x=>x.machine===r.machine&&finite(x.started_at)&&finite(x.created_at)&&finite(deskDeadline(x))).map(x=>{
+    const end=Math.min(x.ended_at==null?at:Number(x.ended_at),deskDeadline(x));
+    const s0=Math.max(Number(x.started_at),winStart), s1=Math.min(end,winEnd);
+    return {owner:bare(x.owner),ms:overlap(Number(x.started_at),end,winStart,winEnd),from:s0,to:s1};
+   }).filter(x=>x.ms>0&&x.to>x.from);
+   const totalMs=sliced.reduce((n,x)=>n+x.ms,0);
+   const windowMs=Math.round(winEnd-winStart);
+   // Used time is the UNION of busy intervals (FIX round 2): two overlapping desks for the same half
+   // hour used half the machine-hour once, not twice — summing desk-ms would erase real idle time.
+   let unionMs=0;
+   {
+    const ivs=sliced.map(x=>[x.from,x.to]).sort((a,b)=>a[0]-b[0]);
+    let cs=null,ce=null;
+    for(const [a,b] of ivs){
+     if(cs==null){cs=a;ce=b;}
+     else if(a<=ce){ce=Math.max(ce,b);}
+     else {unionMs+=ce-cs;cs=a;ce=b;}
+    }
+    if(cs!=null) unionMs+=ce-cs;
+   }
+   // Only the used fraction of the slice is allocated; the idle remainder stays unattributed (FIX):
+   // spreading the whole slice across whoever ran would charge people for time no desk used.
+   const usedCost=unionMs>0?periodCost*BigInt(Math.min(Math.round(unionMs),windowMs))/BigInt(windowMs):0n;
+   let allocated=0n;
+   sliced.forEach((x,i)=>{
+    // Rounding dust goes to the last share so allocations sum to usedCost exactly.
+    const share=i===sliced.length-1?usedCost-allocated:usedCost*BigInt(Math.round(x.ms))/BigInt(totalMs);
+    allocated+=share;
+    const u=ensure(x.owner);
+    if(currency==='USD') u.rental_cost_micros+=share;
+    else u.by_currency[currency]=String(BigInt(u.by_currency[currency]||'0')+share);
+   });
+   const rest=periodCost-allocated;
+   if(currency==='USD') unattributed+=rest;
+   else unattributedByCurrency[currency]=String(BigInt(unattributedByCurrency[currency]||'0')+rest);
+  }
+  // Rentals that never bound still settled money (reservation charges): no desk ever ran on them, so
+  // their whole in-window cost is unattributed — omitting them hid paid idle time entirely (FIX round 2).
+  for(const r of await db.many('SELECT * FROM run_compute_rentals WHERE machine IS NULL')){
+   const lifeStart=Number(r.created_at),lifeEnd=Number(r.released_at ?? r.deadline);
+   if(!Number.isFinite(lifeStart)||!Number.isFinite(lifeEnd)||lifeEnd<=lifeStart) continue;
+   const winStart=Math.max(lifeStart,F),winEnd=Math.min(lifeEnd,T);
+   if(winEnd<=winStart) continue;
+   const currency=String(r.currency||'USD').toUpperCase();
+   const settled=BigInt(await db.value('SELECT COALESCE(SUM(amount_micros),0) FROM run_compute_charges WHERE rental=$1',[r.id])||0);
+   if(settled===0n) continue;
+   const periodCost=settled*BigInt(Math.round(winEnd-winStart))/BigInt(Math.round(lifeEnd-lifeStart));
+   if(currency==='USD') unattributed+=periodCost;
+   else unattributedByCurrency[currency]=String(BigInt(unattributedByCurrency[currency]||'0')+periodCost);
+  }
+  const list=[...users.values()].map(u=>({
+   owner:u.owner,sessions:u.sessions,desk_seconds:Math.round(u.desk_ms/100)/10,desk_hours:Math.round(u.desk_ms/360)/10000,
+   rental_cost_micros:u.rental_cost_micros.toString(),rental_cost_usd:Number(u.rental_cost_micros)/1e6,
+   rental_cost_by_currency:u.by_currency,
+  })).sort((a,b)=>b.desk_seconds-a.desk_seconds||a.owner.localeCompare(b.owner));
+  const deskMs=list.reduce((n,u)=>n+Math.round(u.desk_seconds*1000),0);
+  return {from:new Date(F).toISOString(),to:new Date(T).toISOString(),generated_at:new Date(at).toISOString(),users:list,
+   totals:{desk_seconds:Math.round(deskMs/100)/10,desk_hours:Math.round(deskMs/360)/10000,unattributed_rental_micros:unattributed.toString(),unattributed_by_currency:unattributedByCurrency}};
+ }
+ return {decide,inventory,quotes,offers,reserve,provision,release,tick,status,poolConfig,userReport,
   async available(hosts){const blocked=new Set((await live()).filter(r=>['draining','releasing','uncertain'].includes(r.state)).map(r=>r.machine));return hosts.filter(h=>!blocked.has(h.machine_id));},
   async setStrategy(id,strategy){await poolConfig(id);if(!STRATEGIES.includes(strategy))throw Object.assign(new Error('invalid strategy'),{status:422});await db.query('INSERT INTO run_compute_pools (id,strategy) VALUES ($1,$2) ON CONFLICT(id) DO UPDATE SET strategy=EXCLUDED.strategy',[id,strategy]);await journal('strategy.changed',{strategy},{pool:id});},
   async bind(id,machine){const r=await db.maybe("SELECT * FROM run_compute_rentals WHERE id=$1 AND state='starting'",[id]);if(!r)throw new Error('rental not starting');if(!cfg.inventory[machine] || cfg.inventory[machine].pool!==r.pool)throw new Error('machine must be in configured pool inventory');await db.query("UPDATE run_compute_rentals SET machine=$2,state='running',last_error=CASE WHEN starts_with(last_error,$3) THEN NULL ELSE last_error END WHERE id=$1",[id,machine,AMBIGUOUS]);await journal('machine.bound',{machine},r);},
