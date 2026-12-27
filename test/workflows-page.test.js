@@ -48,7 +48,8 @@ async function startRace(t, body) {
             assert.match(r.text, /<title>Workflows you can run · OpenVibe\.Run<\/title>/);
             assert.ok(api.json.plays.length >= 1, 'Run lists at least the race');
             const docs = [...r.text.matchAll(/<code class="language-json">([\s\S]*?)<\/code>/g)].map((m) => JSON.parse(unesc(m[1])));
-            assert.deepStrictEqual(docs, api.json.plays, 'one card per listed play, carrying the very document the API answers');
+            // A creation workflow's card also carries its blueprint (it has KNOWS; a play does not).
+            assert.deepStrictEqual(docs.filter((d) => !d.knows), api.json.plays, 'one card per listed play, carrying the very document the API answers');
             for (const play of api.json.plays) {
                 assert.ok(r.text.includes(`id="${play.id}"`), `${play.id} has its own anchor`);
                 assert.ok(r.text.includes(`Version ${play.version}.`), `${play.id} says its version`);
@@ -81,6 +82,26 @@ async function startRace(t, body) {
             assert.ok(html.includes('Run does not set that rate and cannot state it, so no amount or currency is given here'), 'the amount is said to be unstated');
             assert.ok(html.includes('(5 minutes in all if you give none)'), 'the default wall time the race service enforces');
             assert.ok(!/[$€£]\s?\d|\b(USD|EUR)\b/.test(html.replace(/<code[\s\S]*?<\/code>/g, '')), 'no amount in any currency');
+        });
+
+        await check('creation: the Blog post workflow is listed next to the race, with its form, model, tools and destination from its blueprint', async () => {
+            const api = await t.call('GET', '/api/v1/plays', { token: t.network.signService({ sub: 'svc:compare', cap: ['run.job.list'] }) });
+            assert.deepStrictEqual(api.json.plays.map((p) => p.id), ['race', 'blog-post'], 'the API lists it after the race');
+            const html = await page(t);
+            const at = html.indexOf('id="blog-post"');
+            assert.ok(at > html.indexOf('id="race"') && html.indexOf('id="race"') > 0, 'its own card, after the race');
+            const blog = html.slice(at);
+            for (const words of ['What you fill in', 'Your blog: its handle on OpenVibe.Blog.', 'Length (optional): one of short, medium, long; medium if you leave it.',
+                'The cheapest medium-size model that can do it', 'Uses blog_draft, to have your blog write a draft from them, never publishing it (asks you first each time).',
+                'Where it goes', 'Nothing is published until you read it there and publish it.', 'The reviewer checks the writer against this bar: on the topic asked', '2 roles: Writer, Reviewer.',
+                'It passed the review every workflow passes before Run lists it, whoever wrote it']) assert.ok(blog.includes(words), words);
+            assert.ok(blog.includes('Not open to start yet'), 'says it cannot be started here yet');
+            assert.ok(!/curl -X POST[^<]*blog/.test(blog), 'no start call for a workflow Run cannot start');
+            const docs = [...blog.matchAll(/<code class="language-json">([\s\S]*?)<\/code>/g)].map((m) => JSON.parse(unesc(m[1])));
+            const bp = docs.find((d) => d.knows);
+            assert.ok(bp, 'carries its blueprint');
+            assert.strictEqual(bp.id, 'bp_run-blog-post');
+            assert.strictEqual(docs.find((d) => d.id === 'blog-post').roles.find((r) => r.id === 'writer').agent, 'bp_run-blog-post@1', 'the play runs that blueprint');
         });
 
         await check('the page is crawlable: in the navbar, the sitemap, llms.txt and as Markdown', async () => {

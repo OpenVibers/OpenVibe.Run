@@ -12,12 +12,18 @@
  *   POST /api/v1/sessions/:id/commands       run.session.control  run.session-control-request@1 → run.session-control-result@1
  *   POST /api/v1/sessions/:id/end            run.session.control  → run.session@1, ended
  *   GET  /api/v1/sessions/:id/still          run.session.read     the newest frame (JPEG, at most 640 px, at most 1/s);
- *                                                                 the curtain picture while "Curtain now" is up
+ *                                                                 the curtain picture while "Curtain now" is up; when the
+ *                                                                 desk says what its picture is (plan item 170), also
+ *                                                                 X-OV-Frame-Seq, X-OV-Frame-Changed, X-OV-Frame-Blank
  *   POST /api/v1/sessions/:id/curtain        run.session.control  { up } → run.session@1
  *   POST /api/v1/sessions/:id/control/grant  run.session.control  { holder } → { lease }; with RUN_SESSION_GRANT_OWNER_ONLY=1
  *                                                                 the person's own sign-in only (a svc: caller is 403)
  *   POST /api/v1/sessions/:id/control/request run.session.control → { lease }; takes an unheld desk, except that with
  *                                                                 RUN_SESSION_GRANT_OWNER_ONLY=1 an AI's request is only recorded
+ *   GET  /api/v1/sessions/:id/snapshot       run.session.read     → { available, snapshot, snapshots } (E2)
+ *   POST /api/v1/sessions/:id/snapshot       run.session.control  → 201 { snapshot }
+ *   POST /api/v1/sessions/:id/snapshot/restore run.session.create   { snapshot_id? } → 201 run.session@1 + snapshot;
+ *                                                                 ?approved_hour_nano= as on POST /sessions (person only)
  *   POST /api/v1/deletions                   run.session.control  { scope, … } → the completion record (server/sessions/
  *                                                                 deletion.js); only with RUN_SCOPED_DELETION=1, and
  *                                                                 `all` only from the person's own sign-in
@@ -54,8 +60,10 @@ function sessionsRouter({ sessions, deletion = null, verifyFillToken = async () 
         if (!USER_SUBJECT.test(subject) || !ids.isSubjectId('user', subject)) { problem(res, req, 422, 'run.session.subject_required', 'a service opens a session for a person: X-OV-Subject usr_…'); return null; }
         return { owner: `user:${subject}`, via: `service:${sub.slice(4)}`, actor: { kind: 'ai', subject: sub } };
     }
-    async function mine(req, res, cap, allowGuest = false) {
-        const w = who(req, res, cap);
+    function mine(req, res, cap, allowGuest = false) {
+        return sessionFor(req, res, who(req, res, cap), allowGuest);
+    }
+    async function sessionFor(req, res, w, allowGuest = false) {
         if (!w) return null;
         const id = String(req.params.id || '');
         const row = SESSION_RE.test(id) ? await sessions.get(id) : null;
@@ -182,7 +190,25 @@ function sessionsRouter({ sessions, deletion = null, verifyFillToken = async () 
     }));
     r.get('/sessions/:id/snapshot', wrap(async (req, res) => {
         const row = await mine(req, res, 'run.session.read');
-        if (row) res.json(sessions.snapshot(row));
+        if (row) res.json(await sessions.snapshot(row));
+    }));
+    r.post('/sessions/:id/snapshot', wrap(async (req, res) => {
+        const row = await mine(req, res, 'run.session.control');
+        if (row) res.status(201).json({ snapshot: await sessions.takeSnapshot(row) });
+    }));
+    // Restore opens a new (billable) session, so it needs the create scope, not merely control of the old one.
+    r.post('/sessions/:id/snapshot/restore', wrap(async (req, res) => {
+        // A restored desktop is a new desktop: the old session's approval is not carried over, and only the person
+        // approves its price (?approved_hour_nano=, their own token), as on POST /sessions.
+        const caller = who(req, res, 'run.session.create');
+        if (!caller) return;
+        const approvedHour = req.query.approved_hour_nano;
+        if (approvedHour !== undefined && caller.actor.kind !== 'person') return problem(res, req, 403, 'run.session.consent_person_only', 'only the person approves what a desktop costs them, with their own sign-in');
+        if (approvedHour !== undefined && typeof approvedHour !== 'string') return problem(res, req, 422, 'run.session.invalid', 'approved_hour_nano is one whole number of nano-USD an hour');
+        const row = await sessionFor(req, res, caller);
+        if (!row) return;
+        const out = await sessions.restoreSnapshot(row, req.body && typeof req.body === 'object' ? req.body.snapshot_id : undefined, caller.via, { approvedHour });
+        res.status(out.created === false ? 200 : 201).json({ ...sessions.present(out.row), snapshot: out.snapshot });
     }));
     r.post('/sessions/:id/control/grant', wrap(async (req, res) => {
         const row = await mine(req, res, 'run.session.control');
@@ -214,6 +240,14 @@ function sessionsRouter({ sessions, deletion = null, verifyFillToken = async () 
         res.set('X-Content-Type-Options', 'nosniff');
         res.set('Content-Type', shot.type);
         res.set('Content-Length', String(shot.bytes.length));
+        // Plan item 170: a viewer skips a picture whose seq it already has, and says "nothing has loaded" when blank.
+        // Each header is sent only when the desk said it; the curtain says none.
+        const f = shot.frame;
+        if (f) {
+            res.set('X-OV-Frame-Seq', String(f.seq));
+            if (typeof f.changed === 'boolean') res.set('X-OV-Frame-Changed', String(f.changed));
+            if (typeof f.blank === 'boolean') res.set('X-OV-Frame-Blank', String(f.blank));
+        }
         res.status(200).end(shot.bytes);
     }));
     // Curtain now: the privacy screen, so the next still is the curtain picture and never the desk.

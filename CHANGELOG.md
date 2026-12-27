@@ -31,6 +31,14 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   30 s (migrations 0035, 0036). The submit's check and insert and the sweep's last look for a live job naming the
   bytes and their removal hold one lock per ref, so a job is never accepted on bytes another job's end is removing.
   Without one, refs pass through unchecked.
+- A creation workflow next to the race (plan new 337): `blog-post`, an `agents.play@1` whose writer role runs the
+  `agents.blueprint@1` `bp_run-blog-post@1` (its form: blog, topic, length; a medium-size model; the Blog MCP tools
+  `blog_feed` and `blog_draft`, each asking first), a reviewer on another model family that checks the notes against a
+  written bar, and a destination: a draft on the person's OpenVibe.Blog that nothing publishes. `review()` in
+  `server/plays/create.js` is the one path to the list and never reads the author, so a workflow by OpenVibe and one
+  by a person pass the same checks. `GET /api/v1/plays` lists it after the race, and `/workflows` shows its card with
+  the form, model, tools, destination, check and billing, and its blueprint. No call starts it yet, and the card says
+  so.
 - `/workflows`, the public catalogue of the agent workflows Run lists (plan new 337): one card per play (today the
   `race`) with its roles, steps and stop rule; whether this deployment can run it now, read from its own state (the
   job loop, a dispatcher that can send a `linux` job to a machine, the matchmaker's entrants) with what it still needs;
@@ -40,6 +48,13 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   matchmaker can pair and otherwise naming the entrants; and the very `agents.play@1` document `GET /api/v1/plays`
   answers. In the navbar, the sitemap, `llms.txt`, the IndexNow batch and as a Markdown twin. The dispatcher answers
   `places(class)`: whether a job of that class can leave the queue here at all.
+- A session's still says what its picture is (plan item 170): when the desk's `screen` answer carries Link's `frame`,
+  `GET /api/v1/sessions/{id}/still` also answers `X-OV-Frame-Seq` (how many different pictures this run of the desk
+  has shown), `X-OV-Frame-Changed` and `X-OV-Frame-Blank` (one flat colour, such as an empty white page), each only
+  when the desk said it and well formed. A viewer can skip a picture it already has and say "nothing has loaded yet"
+  instead of showing a white box. A desk without `frame` and the curtain picture answer no such header. A desk that
+  answers late is checked again first: a picture whose capture began before the curtain went up (or up and down), a
+  sign-in fill began or the session ended is never shown or kept, even when another Run process made the change.
 - The Arena's race on the one engine (compare-arena-ecosystem.md §3, contracts 0.422.0): the `race` play as
   `agents.play@1` (one role per side, one parallel phase, an even budget split, `blind: true`, stop on person), listed
   by `GET /api/v1/plays`; `POST /api/v1/races` starts one child `linux` job per side (2–4) under one parent race with

@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const { ids } = require('openvibe-contracts');
 const { boot, check, done } = require('./helpers/app');
 const { createProfiles } = require('../server/sessions/profiles');
+const { newSessionId } = require('../server/sessions/store');
 
 (async () => {
     const subject = ids.newId('user');
@@ -288,6 +289,46 @@ const { createProfiles } = require('../server/sessions/profiles');
                 assert.deepEqual(await saved.read(owner, a), before, 'the saved copy is unchanged');
             }
             await close(row);
+        });
+
+        await check('a restored snapshot opens its saved copy on the computer without the kept tab data', async () => {
+            const a = actor(12);
+            const copy = { cookies: [cookie('.a.example')], origins: [store('https://a.example', 'site')], session_origins: [store('https://bank.example', 'tab fixture')] };
+            await saved.write(owner, a, copy);
+            const id = newSessionId();
+            await t.db.exec(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, template, actor_id, machine_asked, created_at, updated_at)
+                VALUES ($1, $2, 'browser', 'ended', 1024, 700, 900, 300, 'd', 'kept-browser', $3, $4, 1, 1)`, [id, owner, a, host]);
+            const ended = await sessions.get(id);
+            const snap = await sessions.takeSnapshot(ended);
+            const { row } = await sessions.restoreSnapshot(ended, snap.id);
+            imported.length = 0;
+            await sessions.tick();
+            const running = await sessions.get(row.id);
+            assert.equal(running.state, 'running', `the restored computer opened (${running.end_detail || ''})`);
+            assert.deepEqual(imported, [{ cookies: copy.cookies, origins: copy.origins }], 'only Link\'s wire profile is sent');
+            assert.deepEqual(await saved.read(owner, a), copy, 'the kept tab data stays in the saved copy');
+            await close(running);
+        });
+
+        await check('a snapshot whose computer closes while its sign-ins are saved is still taken from the saved copy', async () => {
+            const a = actor(13);
+            await saved.write(owner, a, { cookies: [cookie('.a.example')], origins: [] });
+            const row = await open(a);
+            // The close commits after the snapshot read the session as running and before the save took the lock.
+            const maybe = t.db.maybe;
+            let reads = 0;
+            t.db.maybe = async (...args) => {
+                const r = await maybe.apply(t.db, args);
+                if (/FROM run_sessions WHERE id = \$1/.test(args[0]) && args[1] && args[1][0] === row.id && ++reads === 1) {
+                    await t.db.exec("UPDATE run_sessions SET state='ended' WHERE id=$1", [row.id]);
+                }
+                return r;
+            };
+            let snap;
+            try { snap = await sessions.takeSnapshot(row); } finally { t.db.maybe = maybe; }
+            assert.equal(snap.session_id, row.id);
+            assert.equal(snap.actor_id, a);
+            desksOn.delete(row.desk);
         });
     } finally { await t.close(); }
 })().then(done).catch(error => { console.error(error); process.exitCode = 1; });

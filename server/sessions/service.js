@@ -23,6 +23,7 @@
  * run_usage_outbox (Run's usage relay posts it to Billing, server/jobs/usage.js). EVENTS: run.session.started when
  * the desk answered, run.session.ended when it ended, in run_events_outbox, in the same transaction.
  */
+const crypto = require('crypto');
 const contracts = require('openvibe-contracts');
 const store = require('./store');
 const { createDrain } = require('../drain');
@@ -36,6 +37,11 @@ const TRUST_ORDER = ['user-owned', 'first-party', 'partner', 'community'];
 const DEFAULT_TRUST = ['first-party'];
 const STARTING_STALE_MS = 60_000;
 const DESK_CLEANUP_RETRY_MS = 60_000;
+// A desk that will not close is tried this many times, each wait twice the last (1, 2, 4, 8, 15 min), then given up:
+// about half an hour in all. The session's status says so the whole time (store.present).
+const DESK_CLEANUP_TRIES = 6;
+const DESK_CLEANUP_MAX_WAIT_MS = 15 * 60_000;
+const cleanupWait = (tries) => Math.min(DESK_CLEANUP_RETRY_MS * 2 ** (tries - 1), DESK_CLEANUP_MAX_WAIT_MS);
 const SESSIONS_PER_TICK = 200;
 const DUE_PER_LANE = 32;
 const DUE_CONCURRENCY = 8;
@@ -49,6 +55,44 @@ const SOURCE = 'openvibe-run.session';
 // is cached for the second, so a page refreshing every two seconds asks the desk at most once per second.
 const STILL_MIN_MS = 1000;
 const STILL_WIDTH = 640;
+
+// Plan 282: a machine is picked by its id, but a person tells their machines apart by name. When the asked machine's
+// name (case and extra spaces ignored) is also another of the person's machines' name, Run refuses instead of
+// guessing, the same as OpenVibe.Computer's start card, so a caller of the API gets the same protection.
+// Names that look the same are the same name, folded as OpenVibe.Computer's start card folds them: Unicode-equivalent
+// spellings and full-width letters (NFKC), marks that draw nothing (format and control characters, default-ignorable
+// code points), case and runs of spaces. A name of only such marks is no name: that machine is asked by its id alone.
+// A blank that still takes room (the braille blank, the Hangul fillers) reads as a space there, never as nothing.
+const UNSEEN = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+const BLANK = /[\u115F\u1160\u2800\u3164\uFFA0]/gu;
+const nameKey = (n) => (typeof n === 'string' ? n.normalize('NFKC').replace(BLANK, ' ').replace(UNSEEN, '').replace(/\s+/g, ' ').trim().toLowerCase().normalize('NFKC') : '');
+const shownName = (n) => Array.from(n.replace(BLANK, ' ').replace(UNSEEN, '').replace(/\s+/g, ' ').trim()).slice(0, 80).join('');
+function sharedName(hosts, machine) {
+    const own = (hosts || []).filter((h) => h && h.trust === 'user-owned' && !h.shared && typeof h.machine_id === 'string');
+    const asked = own.find((h) => h.machine_id === machine);
+    const key = asked && nameKey(asked.name);
+    if (!key) return null;
+    return own.some((h) => h.machine_id !== machine && nameKey(h.name) === key) ? shownName(asked.name) : null;
+}
+// Bot lists for each kind only the machines that run it, so a twin that runs only the other kind is in the other list.
+const otherKind = (kind) => (kind === 'desktop' ? 'browser' : 'desktop');
+// The request waits this long at most for Bot's lists; past it, placement makes the same check before any lease.
+const MACHINE_CHECK_MS = 3000;
+const AMBIGUOUS = (name) => `Two of your machines are named "${name}". Rename one in OpenVibe.Link, then ask again.`;
+
+/**
+ * What the desk said about its picture (plan item 170, Link's `frame`): `seq` counts the different pictures this run of
+ * the desk has shown, `changed` says whether this one differs from the last, `blank` whether it is one flat colour.
+ * Only well-formed fields pass; anything else is dropped, and a desk that sends no `frame` gets none (null).
+ */
+function frameOf(f) {
+    if (!f || typeof f !== 'object' || Array.isArray(f)) return null;
+    if (!Number.isSafeInteger(f.seq) || f.seq < 0) return null;
+    const out = { seq: f.seq };
+    if (typeof f.changed === 'boolean') out.changed = f.changed;
+    if (typeof f.blank === 'boolean') out.blank = f.blank;
+    return out;
+}
 
 class SessionError extends Error {
     constructor(status, code, detail) { super(detail || code); this.status = status; this.code = code; this.detail = detail; }
@@ -72,8 +116,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     let sweep = null;  // the cutoff and last key only; never retain a session row across ticks
     let again = null;
     const hostCache = new Map();   // subject → { at, hosts }
-    const stills = new Map();      // session id → { at, bytes, type, width, height } (one second)
+    const stills = new Map();      // session id → { at, bytes, type, width, height, frame } (one second)
     const pending = new Map();     // session id → Promise of the frame being captured
+    const stillTurn = new Map();   // session id → a number moved on by each curtain, fill or Stop: a capture begun before it is not shown
+    const turnStill = (id) => { stills.delete(id); stillTurn.set(id, (stillTurn.get(id) || 0) + 1); if (stillTurn.size > 1000) stillTurn.delete(stillTurn.keys().next().value); };
     const stillWarned = new Set(); // "session code" already logged: why a desk sent no picture, once each
     const fills = new Map();       // session id → active blind fill id; credential data is never held here
 
@@ -81,7 +127,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
 
     // ── events and usage, inside the caller's transaction ─────────────────────────────────────────────────────
     async function emit(t, row, event) {
-        const payload = store.present(row, now());
+        const payload = store.present(row, now(), { cleanup: false });   // an event is kept: no note that soon goes stale
         contracts.assertValid(`${event}@1`, payload);
         const prepared = outbox.events.prepare({
             event_type: event, version: 1, source: 'run', actor: ACTOR, timestamp: new Date(now()).toISOString(),
@@ -127,8 +173,9 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (actorId && template !== 'kept-browser') throw new SessionError(422, 'run.profile.invalid', 'An Actor uses a kept browser.');
         if (strategy && !require('openvibe-sdk/compute').STRATEGIES.includes(strategy)) throw new SessionError(422, 'run.compute.strategy', 'unknown compute strategy');
         if (strategy && !pool) throw new SessionError(422, 'run.compute.pool', 'a strategy requires a compute pool');
+        const internalOrigins = Object.hasOwn(compute, 'origins');
         let taskOrigins;
-        try { taskOrigins = parseOrigins(body.origins); }
+        try { taskOrigins = parseOrigins(internalOrigins ? compute.origins : body.origins); }
         catch (e) { throw new SessionError(422, 'run.session.invalid', e.message); }
         const { origins: _boundary, ...contractBody } = body;
         const v = contracts.validate('run.session-create-request@1', contractBody);
@@ -155,7 +202,14 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         }
         if (template === 'kept-browser' && !profiles.enabled) throw new SessionError(503, 'run.profile.unavailable', 'Saved sign-ins need an Actor and Run’s durable signing key.');
         if (pool) { if (!broker) throw new SessionError(503, 'run.compute.off'); await broker.poolConfig(pool); }
-        if (Object.hasOwn(body, 'origins') && !cfg.originsEnabled) throw new SessionError(403, 'run.session.origins_disabled', 'Task origin boundaries are not enabled here yet.');
+        if (!internalOrigins && Object.hasOwn(body, 'origins') && !cfg.originsEnabled) throw new SessionError(403, 'run.session.origins_disabled', 'Task origin boundaries are not enabled here yet.');
+        if (body.machine && desks.enabled) {
+            // Bot not answering, or not in time, is no refusal here: placement asks again and checks the same thing
+            // before any lease.
+            const hosts = await ownLists(bare(owner), kind);
+            const name = hosts && sharedName(hosts, body.machine);
+            if (name) throw new SessionError(409, 'run.session.machine_ambiguous', AMBIGUOUS(name));
+        }
         if ((await store.openCount(db, owner)) >= maxOpen) throw new SessionError(429, 'run.session.limit', `at most ${maxOpen} sessions at once: end one first`);
         const at = now();
         const id = store.newSessionId();
@@ -164,6 +218,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             width: body.width || 1280, height: body.height || 800, ttl_s: body.ttl_s || 3600, idle_s: body.idle_s || 900,
             compute_pool: pool, compute_strategy: strategy, compute_decision: null, template, actor_id: actorId, machine_asked: body.machine || null, requirements: body.requirements || null, idempotency_key: body.idempotency_key || null,
             request_digest: digest, reasons: [], task_id: body.task_id || null, curtain: false, task_origins: taskOrigins, billing_max_hour_nano: approvedHour,
+            ...(compute.restoreProfileDigest ? { restore_profile_digest: compute.restoreProfileDigest } : {}),
             control_lease: { thing: `run.session:${id}`, holder: { kind: 'person', subject: bare(owner) }, since_ms: at, expires_ms: at + 60_000, watchers: [], seq: 1 },
             created_at: at, updated_at: at,
         };
@@ -187,23 +242,41 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     async function finish(row, reason, detail = null, options = {}) {
         return row && row.actor_id ? profiles.lock(row.owner, row.actor_id, async () => finishLocked(await store.get(db, row.id), reason, detail, options)) : finishLocked(row, reason, detail, options);
     }
-    /** → true once Bot no longer holds this session's desk (ended, or another session's lease is there now). */
+    /** Close the session's desk now. → true once Bot no longer holds this session's desk (ended, or another session's
+     *  lease is there now). → false when Bot did not confirm it; an ended row then keeps the desk for the bounded
+     *  cleanup lane, so the failed close is retried and shows in the session's status until it is done.
+     *  Only Bot's own bot.lease_not_found counts as closed (exactAbsence, as in the lane): a host whose Link is not
+     *  connected answers 404 bot.device_not_found and keeps its lease, so that is a close still to do. */
     async function releaseDesk(row) {
-        try { await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id }); return true; }
-        catch (e) { log.warn(`[Run] session ${row.id}: the desk did not end cleanly (${e.code || e.message})`); return e.code === 'run.session.other_lease'; }
+        try { await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id, exactAbsence: true }); return true; }
+        catch (e) {
+            log.warn(`[Run] session ${row.id}: the desk did not end cleanly (${e.code || e.message})`);
+            if (e.code === 'run.session.other_lease') return true;
+            await store.retainDeskCleanup(db, row, now() + DESK_CLEANUP_RETRY_MS).catch(() => {});
+            return false;
+        }
     }
-    // retryRelease (scoped deletion): a running desk Bot did not confirm ending is queued for the durable desk cleanup
-    // (desk_cleanup_after, due now), so Run keeps the tuple and ends it later instead of forgetting it.
-    async function finishLocked(row, reason, detail = null, { release = true, save = true, retryRelease = false, expectedLease = null, expectedPlacement = null } = {}) {
+    // A probe of a running desk (the lease check, the still, a command) asks Bot for an exact answer. Only Bot's own
+    // 404 bot.lease_not_found says the lease is gone. Any other 404 (bot.device_not_found: the host is offline or no
+    // longer lent to the person) leaves the lease on the machine. The session still ends host_lost, so its time stops,
+    // but its desk is kept for the bounded cleanup lane until that desk's close is confirmed.
+    const hostUnreachable = (e) => Boolean(e) && e.name === 'DeskError' && e.status === 404;
+    function hostLost(row, { unreachable = false, expectedLease = null } = {}) {
+        return finish(row, 'host_lost', unreachable ? 'its machine can no longer be reached' : 'its machine no longer holds the desk',
+            { release: false, keepDesk: unreachable, expectedLease });
+    }
+    // retryRelease (scoped deletion): a running desk Bot did not confirm ending is queued for the cleanup lane due now,
+    // not after the usual wait, so Run keeps the tuple and ends it soon instead of forgetting it.
+    async function finishLocked(row, reason, detail = null, { release = true, save = true, retryRelease = false, keepDesk = false, expectedLease = null, expectedPlacement = null } = {}) {
         if (!row || row.state === 'ended') return row;
         if (expectedPlacement && (!samePlacement(row, expectedPlacement) || row.state !== expectedPlacement.state)) return row;
         const running = row.state === 'running';
-        let unreleased = false;
+        let closeFailed = false;
         if (release && running && row.machine && row.desk && desks.enabled) {
             if (row.actor_id && save) {
                 try { const note = categories.notice(await saveProfile(row, true)); if (note) detail = detail ? `${detail}. ${note}` : note; } catch { detail = 'The last sign-in changes could not be saved; the earlier saved copy is kept.'; }
             }
-            unreleased = !await releaseDesk(row);
+            closeFailed = !await releaseDesk(row);
         }
         const stopped = await db.tx(async (t) => {
             const fresh = await store.lock(t, row.id);
@@ -214,10 +287,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             const metered = await meter(t, ended, { final: true });
             // Stop may not have seen a POST which Bot has accepted but not answered. Preserve the
             // terminal tuple and arrange a delayed, durable cleanup as well as the immediate attempt.
+            // A running desk Bot did not confirm closed is kept the same way, so the failed close is retried.
             const cleanupAt = release && fresh.state === 'starting' && fresh.machine && fresh.desk ? ended.ended_at + STARTING_STALE_MS
-                : retryRelease && unreleased && fresh.desk && samePlacement(fresh, row) ? ended.ended_at : null;
-            const saved = await store.update(t, row.id, { state: 'ended', ended_at: ended.ended_at, end_reason: reason, end_detail: ended.end_detail, metered_minutes: metered, desk_cleanup_after: cleanupAt, updated_at: now() });
-            stills.delete(row.id);
+                : (closeFailed || keepDesk) && samePlacement(fresh, row) && fresh.machine && fresh.desk ? ended.ended_at + (retryRelease ? 0 : DESK_CLEANUP_RETRY_MS) : null;
+            const saved = await store.update(t, row.id, { state: 'ended', ended_at: ended.ended_at, end_reason: reason, end_detail: ended.end_detail, metered_minutes: metered, desk_cleanup_after: cleanupAt, updated_at: now(),
+                ...(fresh.restore_profile_digest != null ? { restore_profile_digest: null } : {}) });
+            turnStill(row.id);
             await emit(t, saved, 'run.session.ended');
             return saved;
         });
@@ -358,8 +433,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     const startingFence = (row) => dispatchFence(row, (_t, fresh) => {
         if (fresh.updated_at !== row.updated_at) throw notRunning();
     });
-    async function fencedDeskCall(name, args, dispatch) {
-        if (desks.fencesDispatch) return desks[name](...args, { dispatch });
+    async function fencedDeskCall(name, args, dispatch, options = {}) {
+        if (desks.fencesDispatch) return desks[name](...args, { ...options, dispatch });
         // The injected in-process transport has no separate auth phase.
         return (await dispatch(() => desks[name](...args))).response;
     }
@@ -377,13 +452,14 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const caller = actorHolder(actor, row);
         let r;
         try {
-            r = await fencedDeskCall('act', [row.machine, row.desk, bare(row.owner), { id, kind: cmd.kind, value: cmd.value }], controllerFence(row, lease, caller));
+            r = await fencedDeskCall('act', [row.machine, row.desk, bare(row.owner), { id, kind: cmd.kind, value: cmd.value }], controllerFence(row, lease, caller), { exactAbsence: true });
         } catch (e) {
             if (e.code === 'run.session.control_held') await logAction(row, id, cmd, caller, 'refused', e.code);
-            throw e;
+            if (!hostUnreachable(e)) throw e;
+            r = false;
         }
-        if (r === null) {
-            const ended = await finish(row, 'host_lost', 'its machine no longer holds the desk', { release: false, expectedLease: lease });
+        if (r === null || r === false) {
+            const ended = await hostLost(row, { unreachable: r === false, expectedLease: lease });
             return { session_id: row.id, id, result: 'refused', code: 'run.session.host_lost', reason: 'the session\'s machine went away', state: ended ? ended.state : 'ended', delivery: 'not_delivered', retry: { safe: true, reason: 'The machine no longer holds this desk' } };
         }
         const at = now();
@@ -514,6 +590,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             return expiresAt;
         });
         fills.set(row.id, id);
+        turnStill(row.id);
         Promise.resolve(notifyFill({ subject: bare(row.owner), id, origin, agent: String(holder.subject).slice(0, 200), computer: String(row.machine).slice(0, 200), expiresAt: new Date(expires).toISOString() }))
             .catch((e) => log.warn(`[Run] fill notification ${id}: ${e.code || e.message}`));
         return { request_id: id, status: 'pending' };
@@ -593,7 +670,104 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!row || !subject || String(subject) === bare(row.owner)) return false;
         return Boolean(await db.maybe('SELECT 1 FROM run_session_control_guests WHERE session_id = $1 AND subject = $2', [row.id, String(subject)]));
     }
-    function snapshot() { return { available: false, message: 'Snapshots are not available on this machine.' }; }
+    // ── Snapshots (E2): durable restorable records of a session ──
+    // A snapshot is Run's own record (run_session_snapshots): the desk's kind/size/lifetime and, for a kept
+    // browser, the moment its sealed sign-ins were last saved. The desk runs on Bot's machine and is never
+    // copied; restoring opens a fresh session of the same kind whose start imports that saved profile, as a
+    // kept desk already does. Without the durable signing key an Actor's sign-ins cannot be sealed, so an
+    // Actor session's snapshot stays honestly unavailable; a plain session's metadata snapshot needs no key.
+    const SNAPSHOT_UNAVAILABLE = 'Snapshots are not available on this machine.';
+    const presentSnapshot = (r) => r ? {
+        id: r.id, session_id: r.session_id, kind: r.kind, template: r.template, actor_id: r.actor_id || null,
+        size: { width: Number(r.width), height: Number(r.height) }, ttl_s: Number(r.ttl_s), idle_s: Number(r.idle_s),
+        requirements: r.requirements ? (typeof r.requirements === 'string' ? JSON.parse(r.requirements) : r.requirements) : null,
+        machine_asked: r.machine_asked || null, compute_pool: r.compute_pool || null,
+        captured: { machine: r.machine_id || null, desk: r.desk || null, profile_updated_at: r.profile_updated_at == null ? null : new Date(Number(r.profile_updated_at)).toISOString(), timeline_last_id: r.timeline_last_id == null ? null : Number(r.timeline_last_id) },
+        created_at: new Date(Number(r.created_at)).toISOString(),
+    } : null;
+    async function snapshot(row) {
+        if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        if (row.actor_id && !profiles.enabled) return { available: false, message: SNAPSHOT_UNAVAILABLE };
+        const rows = await db.many('SELECT * FROM run_session_snapshots WHERE session_id = $1 ORDER BY created_at DESC, id DESC LIMIT 10', [row.id]);
+        return { available: true, snapshot: presentSnapshot(rows[0]), snapshots: rows.map(presentSnapshot) };
+    }
+    const digestProfile = (value) => value == null ? null : crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+    const profileDigestOf = async (owner, actorId) => {
+        if (!actorId || !profiles.enabled) return null;
+        try { return digestProfile(await profiles.read(owner, actorId)); }
+        catch { return null; }
+    };
+
+    async function takeSnapshot(row) {
+        if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        if (row.actor_id && !profiles.enabled) throw new SessionError(503, 'run.snapshot.unavailable', SNAPSHOT_UNAVAILABLE);
+        const fresh = await store.get(db, row.id);
+        if (!fresh) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        // A computer that closed meanwhile has had its end save; the snapshot is taken from the saved copy.
+        if (fresh.actor_id && fresh.state === 'running') {
+            try { await saveProfile(fresh); } catch (e) { if (e.code !== 'run.session.not_running') throw e; }
+        }
+        const prof = fresh.actor_id ? await db.maybe('SELECT updated_at FROM run_actor_profiles WHERE owner = $1 AND actor_id = $2', [fresh.owner, fresh.actor_id]) : null;
+        // A snapshot whose sign-ins could not be read can never be verified at restore (every restore would be
+        // a 409), so a failed read fails the capture before anything is stored.
+        let profileDigest = null;
+        if (fresh.actor_id) {
+            try { profileDigest = digestProfile(await profiles.read(fresh.owner, fresh.actor_id)); }
+            catch { profileDigest = null; }
+            if (profileDigest == null) throw new SessionError(503, 'run.snapshot.profile_unreadable', 'The saved sign-ins could not be read, so no snapshot was taken; try again later.');
+        }
+        const tl = await db.maybe('SELECT MAX(id) AS max FROM run_session_actions WHERE session_id = $1', [fresh.id]);
+        const id = `snap_${require('openvibe-contracts').ids.ulid()}`;
+        const at = now();
+        // The session may have been erased (scoped deletion, account erasure) since it was read above. The
+        // cascading foreign key (migrations/0049) refuses a snapshot whose session is gone, also when the delete
+        // commits while this insert runs, so the capture is a 404 and leaves nothing of the erased session behind.
+        let made = true;
+        try {
+            await db.query(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, actor_id, width, height, ttl_s, idle_s, requirements, machine_asked, compute_pool, machine_id, desk, profile_updated_at, timeline_last_id, task_origins, created_at, profile_digest, compute_strategy)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+            [id, fresh.id, fresh.owner, fresh.kind, fresh.template || 'browser', fresh.actor_id || null, Number(fresh.width), Number(fresh.height), Number(fresh.ttl_s), Number(fresh.idle_s),
+             fresh.requirements ? JSON.stringify(fresh.requirements) : null, fresh.machine_asked || null, fresh.compute_pool || null, fresh.machine || null, fresh.desk || null,
+             prof ? Number(prof.updated_at) : null, tl && tl.max != null ? Number(tl.max) : null,
+             fresh.task_origins != null ? JSON.stringify(fresh.task_origins) : null, at, profileDigest, fresh.compute_strategy || null]);
+        } catch (e) { if (e.code === '23503') made = false; else throw e; }
+        if (!made) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        return presentSnapshot(await db.maybe('SELECT * FROM run_session_snapshots WHERE id = $1', [id]));
+    }
+    async function restoreSnapshot(row, snapshotId, via = null, { approvedHour } = {}) {
+        if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        // Only an omitted id means "the latest snapshot"; a supplied one ("", false, 0, null…) must name a
+        // snapshot, or a malformed id would silently open a billable desk from a different snapshot.
+        if (snapshotId !== undefined && (typeof snapshotId !== 'string' || snapshotId === '')) {
+            throw new SessionError(422, 'run.snapshot.id_invalid', 'snapshot_id, when given, is a snapshot id (snap_…); omit it to restore the latest snapshot.');
+        }
+        const snap = snapshotId !== undefined
+            ? await db.maybe('SELECT * FROM run_session_snapshots WHERE id = $1 AND session_id = $2', [String(snapshotId), row.id])
+            : await db.maybe('SELECT * FROM run_session_snapshots WHERE session_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1', [row.id]);
+        if (!snap) throw new SessionError(404, 'run.snapshot.not_found', 'this session has no snapshot to restore');
+        if (snap.actor_id && !profiles.enabled) throw new SessionError(503, 'run.snapshot.unavailable', SNAPSHOT_UNAVAILABLE);
+        // The restored desk opens the actor's CURRENT saved sign-ins at start; if they changed since the
+        // snapshot, restoring would silently open a different browser than the one captured. Refuse instead.
+        if (snap.actor_id && profiles.enabled && snap.profile_digest == null) {
+            // Captured before profile digests existed (or the capture could not read the profile): whether
+            // the sign-ins are still the captured ones is unverifiable, and reopening blind is how a wrong
+            // browser gets restored. Refuse; a fresh snapshot carries a digest.
+            throw new SessionError(409, 'run.snapshot.profile_unverifiable', 'This snapshot cannot prove its saved sign-ins are unchanged; take a new snapshot instead of restoring this one.');
+        }
+        if (snap.actor_id && profiles.enabled && snap.profile_digest != null) {
+            const curDigest = await profileDigestOf(snap.owner, snap.actor_id);
+            if (curDigest !== snap.profile_digest) throw new SessionError(409, 'run.snapshot.profile_changed', 'Saved sign-ins changed since this snapshot; take a new snapshot instead of restoring this one.');
+        }
+        const requirements = snap.requirements ? (typeof snap.requirements === 'string' ? JSON.parse(snap.requirements) : snap.requirements) : null;
+        const savedOrigins = snap.task_origins == null ? null : (typeof snap.task_origins === 'string' ? JSON.parse(snap.task_origins) : snap.task_origins);
+        const body = { kind: snap.kind, width: Number(snap.width), height: Number(snap.height), ttl_s: Number(snap.ttl_s), idle_s: Number(snap.idle_s),
+            ...(requirements ? { requirements } : {}), ...(snap.machine_asked ? { machine: snap.machine_asked } : {}) };
+        const out = await create(row.owner, via, body, { template: snap.template, ...(snap.actor_id ? { actor: snap.actor_id } : {}), ...(snap.compute_pool ? { pool: snap.compute_pool } : {}),
+            ...(snap.compute_strategy ? { strategy: snap.compute_strategy } : {}), approvedHour,
+            ...(savedOrigins != null ? { origins: savedOrigins } : {}),
+            ...(snap.actor_id ? { restoreProfileDigest: snap.profile_digest } : {}) });
+        return { ...out, snapshot: presentSnapshot(snap) };
+    }
 
     /**
      * The session's newest frame, as a small JPEG (plan 2026-11-07: the live still Surf's card shows and the Dock
@@ -603,21 +777,31 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
      *
      * Curtain now: while the session's curtain is up the answer is the curtain picture, never a call to the desk.
      * A session that is not running has no frame (404): the caller never learns whether a machine is there.
-     * → { bytes, type, width, height, curtain } or throws SessionError.
+     * The desk's `frame` (seq, changed, blank) comes back as it said it, checked by frameOf; the curtain has none.
+     * The desk may answer late: a capture begun before a curtain, a sign-in fill or Stop (here or in another Run
+     * process, read again from the database) is never shown or kept.
+     * → { bytes, type, width, height, curtain, frame } or throws SessionError.
      */
-    async function still(row) {
+    async function withheld(row) {
         if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
-        const protectedFill = fills.has(row.id) || await db.maybe("SELECT id FROM run_session_fill_requests WHERE session_id = $1 AND (state IN ('pending','running') OR (state IN ('ok','failed','expired') AND resumed_at IS NULL)) LIMIT 1", [row.id]);
+        const protectedFill = fills.has(row.id) || await db.maybe(fillActiveSql, [row.id]);
         if (protectedFill) throw new SessionError(423, 'run.fill.in_progress', 'capture withheld while a sign-in fill is active');
         if (row.state !== 'running' || !row.machine || !row.desk) throw new SessionError(404, 'run.session.no_still', 'this session has no picture');
-        if (row.curtain) return { bytes: curtain.BYTES, type: curtain.TYPE, width: curtain.WIDTH, height: curtain.HEIGHT, curtain: true };
+        if (row.curtain) return { bytes: curtain.BYTES, type: curtain.TYPE, width: curtain.WIDTH, height: curtain.HEIGHT, curtain: true, frame: null };
+        return null;
+    }
+    async function still(row) {
+        const shut = await withheld(row);
+        if (shut) return shut;
         const fresh = stills.get(row.id);
         if (fresh && now() - fresh.at < STILL_MIN_MS) return fresh;
         if (pending.has(row.id)) return pending.get(row.id);
+        const turn = stillTurn.get(row.id) || 0;
         const shot = (async () => {
-            const r = await desks.act(row.machine, row.desk, bare(row.owner), { id: `still-${Math.floor(now() / 1000)}`, kind: 'screen', value: { max_width: STILL_WIDTH } });
-            if (r === null) {
-                await finish(row, 'host_lost', 'its machine no longer holds the desk', { release: false });
+            const r = await desks.act(row.machine, row.desk, bare(row.owner), { id: `still-${Math.floor(now() / 1000)}`, kind: 'screen', value: { max_width: STILL_WIDTH } }, { exactAbsence: true })
+                .catch((e) => { if (hostUnreachable(e)) return false; throw e; });
+            if (r === null || r === false) {
+                await hostLost(row, { unreachable: r === false });
                 throw new SessionError(404, 'run.session.no_still', 'this session has no picture');
             }
             const d = r && r.result === 'ack' && r.data ? r.data : null;
@@ -636,7 +820,13 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             }
             const bytes = Buffer.from(String(d.content_b64), 'base64');
             if (!bytes.length) throw new SessionError(404, 'run.session.no_still', 'the desk sent no picture');
-            const out = { at: now(), bytes, type: d.format === 'png' ? 'image/png' : 'image/jpeg', width: Number(d.width) || null, height: Number(d.height) || null, curtain: false };
+            // Ask again now the desk has answered: the curtain, a fill or Stop may have come while it took the picture.
+            const after = await store.get(db, row.id);
+            if (!after || !samePlacement(after, row)) throw new SessionError(404, 'run.session.no_still', 'this session has no picture');
+            const shutNow = await withheld(after);
+            if (shutNow) return shutNow;
+            if ((stillTurn.get(row.id) || 0) !== turn) throw new SessionError(404, 'run.session.no_still', 'the curtain moved while the desk took its picture; ask again');
+            const out = { at: now(), bytes, type: d.format === 'png' ? 'image/png' : 'image/jpeg', width: Number(d.width) || null, height: Number(d.height) || null, curtain: false, frame: frameOf(d.frame) };
             stills.set(row.id, out);
             if (stills.size > 500) stills.delete(stills.keys().next().value);
             return out;
@@ -649,7 +839,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     async function setCurtain(row, up) {
         if (!row || row.state === 'ended') throw new SessionError(409, 'run.session.not_running', 'the session has ended');
         const saved = await store.update(db, row.id, { curtain: Boolean(up), updated_at: now() });
-        stills.delete(row.id);
+        turnStill(row.id);
         return saved;
     }
 
@@ -662,6 +852,15 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         hostCache.set(key, { at: now(), hosts });
         if (hostCache.size > 500) hostCache.clear();
         return hosts;
+    }
+    /** Both of Bot's lists for the person, within MACHINE_CHECK_MS. → hosts, or null when Bot did not answer in time */
+    async function ownLists(subject, kind) {
+        let timer;
+        const late = new Promise((resolve) => { timer = setTimeout(resolve, cfg.machineCheckMs || MACHINE_CHECK_MS, null); });
+        if (timer.unref) timer.unref();
+        const lists = Promise.all([hostsFor(subject, kind), hostsFor(subject, otherKind(kind))]).then((both) => [].concat(...both.map((l) => l || [])));
+        try { return await Promise.race([lists.catch(() => null), late]); }
+        finally { clearTimeout(timer); }
     }
     const forgetHosts = (subject) => { hostCache.delete(`browser:${subject}`); hostCache.delete(`desktop:${subject}`); };
     function candidates(row, hosts, community = false) {
@@ -704,9 +903,16 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             const current = await store.get(db, row.id);
             if (!current || current.state === 'ended') { await releaseDesk(row); return current; }
             if (current.state !== 'starting' || current.machine !== row.machine || current.desk !== row.desk) return current;
-            // Only Link's wire profile is sent: never kept tab data, which a current Link refuses on this command.
-            try { await profileCommand(row, 'profile_import', { profile: categories.wireProfile(await profiles.read(row.owner, row.actor_id)) }, startingFence(row)); }
-            catch (e) {
+            try {
+                const profile = await profiles.read(current.owner, current.actor_id);
+                // The queued restore and its recovery must import exactly the profile they check.
+                // Keep one read so a later read cannot choose a different profile.
+                if (current.restore_profile_digest != null && digestProfile(profile) !== current.restore_profile_digest) {
+                    return finish(current, 'unplaceable', 'Saved sign-ins changed since this snapshot; take a new snapshot instead of restoring this one.', { expectedPlacement: current });
+                }
+                // Only Link's wire profile is sent: never kept tab data, which a current Link refuses on this command.
+                await profileCommand(current, 'profile_import', { profile: categories.wireProfile(profile) }, startingFence(current));
+            } catch (e) {
                 if (e.code === 'run.session.not_running') {
                     const fresh = await store.get(db, row.id);
                     if (!fresh || fresh.state === 'ended') await releaseDesk(row);
@@ -717,7 +923,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             }
         }
         const started = await db.tx(async (t) => {
-            const saved = await store.update(t, row.id, { state: 'running', started_at: row.started_at || now(), last_used_at: now(), lease_checked_at: now(), updated_at: now() }, row);
+            const saved = await store.update(t, row.id, { state: 'running', started_at: row.started_at || now(), last_used_at: now(), lease_checked_at: now(), updated_at: now(),
+                ...(row.restore_profile_digest != null ? { restore_profile_digest: null } : {}) }, row);
             if (saved) await emit(t, saved, 'run.session.started');
             return saved;
         });
@@ -731,6 +938,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (now() - row.created_at >= row.ttl_s * 1000) return finish(row, 'unplaceable', 'no machine had room before the session\'s time ran out', { release: false });
         let hosts;
         try { hosts = await hostsFor(bare(row.owner), row.kind); } catch (e) { if (!e.retryable) log.warn(`[Run] session ${row.id}: desk hosts: ${e.code}`); return row; }
+        if (row.machine_asked) {
+            let others;
+            try { others = await hostsFor(bare(row.owner), otherKind(row.kind)); } catch (e) { if (!e.retryable) log.warn(`[Run] session ${row.id}: desk hosts: ${e.code}`); return row; }
+            const ambiguous = sharedName([].concat(hosts || [], others || []), row.machine_asked);
+            if (ambiguous) return finish(row, 'unplaceable', AMBIGUOUS(ambiguous), { release: false });
+        }
         hosts = hosts.filter((h) => isolated(row, h));
         if (broker) hosts = await broker.available(hosts);
         const community = await placementChoices.allowsCommunity(bare(row.owner));
@@ -812,8 +1025,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!renewing) renewing = dueLease(db, at, at - leaseCheckMs, DUE_PER_LANE).then(rows => maintain(rows, async (row) => {
             const nowAt = now();
             if (deskDeadline(row) <= nowAt || nowAt - (row.lease_checked_at || 0) < leaseCheckMs) return;
-            const lease = await desks.get(row.machine, row.desk, bare(row.owner)).catch(() => undefined);
-            if (lease === null) { await finish(row, 'host_lost', 'its machine no longer holds the desk', { release: false }); return; }
+            const lease = await desks.get(row.machine, row.desk, bare(row.owner), { exactAbsence: true }).catch((e) => (hostUnreachable(e) ? false : undefined));
+            if (lease === null || lease === false) { await hostLost(row, { unreachable: lease === false }); return; }
             // Count failed checks as attempts too: a failing host must not keep
             // occupying the head of the renewal lane while healthy desks wait.
             const stillRunning = await noteLeaseCheck(db, row.id, now());
@@ -869,15 +1082,32 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         }
         // Bounded, non-blocking cleanup of stopped allocations; a failed lookup/release retains
         // the tuple and next check even across a Run restart. Do not delay other session work.
+        // At most DESK_CLEANUP_TRIES tries, counted when taken, so a restart mid-try cannot make the count endless.
         if (desks.enabled) for (const row of await store.dueDeskCleanup(db, now())) {
-            const retry = now() + DESK_CLEANUP_RETRY_MS;
-            if (!await store.advanceDeskCleanup(db, row.id, row.desk_cleanup_after, retry)) continue;
-            void (async () => {
-                await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id, exactAbsence: true });
-                await store.advanceDeskCleanup(db, row.id, retry, null);
-            })().catch((e) => log.warn(`[Run] session ${row.id}: desk cleanup will retry (${e.code || e.message})`));
+            const tries = (Number(row.desk_cleanup_attempts) || 0) + 1;
+            const gaveUp = () => log.warn(`[Run] session ${row.id}: desk ${row.desk} on ${String(row.machine).slice(0, 40)} did not close after ${DESK_CLEANUP_TRIES} tries; an operator has to close it`);
+            if (tries > DESK_CLEANUP_TRIES) { if (await store.endDeskCleanup(db, row.id, row.desk_cleanup_after, now())) gaveUp(); continue; }
+            const retry = now() + cleanupWait(tries);
+            if (!await store.claimDeskCleanup(db, row.id, row.desk_cleanup_after, retry)) continue;
+            const attempt = (async () => {
+                try { await desks.end(row.machine, row.desk, bare(row.owner), { expectedSession: row.id, exactAbsence: true }); }
+                catch (e) {
+                    // Another session's lease on that desk: Bot no longer holds this one's (as releaseDesk), so it is closed.
+                    if (e.code === 'run.session.other_lease') { await store.endDeskCleanup(db, row.id, retry, null); return; }
+                    if (tries < DESK_CLEANUP_TRIES) { log.warn(`[Run] session ${row.id}: desk cleanup will retry (${e.code || e.message})`); return; }
+                    if (await store.endDeskCleanup(db, row.id, retry, now())) gaveUp();
+                    return;
+                }
+                await store.endDeskCleanup(db, row.id, retry, null);
+            })().catch((e) => log.warn(`[Run] session ${row.id}: desk cleanup will retry (${e.code || e.message})`))
+                .finally(() => { cleaning.delete(attempt); });
+            cleaning.add(attempt);
         }
     }
+    /** The cleanup tries the lane has started and not finished, each through its own last write: stop() lets them
+     *  end before the pool closes, and a caller that must see their result (a test on a real database) awaits them. */
+    const cleaning = new Set();
+    const deskCleanups = () => Promise.allSettled([...cleaning]).then(() => undefined);
     /** Desktop money in its own single flight (server/sessions/billing.js): holds kept alive and settles retried in
      *  their own turn, never behind placement or the sweep's page, and never holding them up. */
     function tickMoney() {
@@ -904,7 +1134,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     }
 
     return {
-        create, act, finish, dropProfile, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, tick, SessionError,
+        create, act, finish, dropProfile, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, takeSnapshot, restoreSnapshot, tick, deskCleanups, SessionError,
         createFillRequest, approveFill, decideFill, listFillRequests, getFillRequest,
         get: (id) => store.get(db, id),
         list: (owner, opts) => store.listOf(db, owner, opts),
@@ -920,9 +1150,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             if (timer) clearInterval(timer);
             timer = null;
             await Promise.allSettled([running, again, expiring, renewing, charging]);
+            await deskCleanups();
         },
         status: () => ({ enabled: desks.enabled, note: desks.note, tick_ms: tickMs, max_open: maxOpen, desktop_billing: { enabled: money.enabled, note: money.note } }),
     };
 }
 
-module.exports = { createSessions, SessionError, OPERATION, OPERATION_DESKTOP, SOURCE };
+module.exports = { createSessions, SessionError, frameOf, OPERATION, OPERATION_DESKTOP, SOURCE };
