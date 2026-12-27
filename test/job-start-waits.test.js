@@ -117,6 +117,41 @@ async function main() {
             assert.ok(sent.includes(plain.json.job.id) && sent.includes(past.json.job.id));
         });
 
+        await check('a start half a second ahead is held: never eligible before it, placed once it comes', async () => {
+            const r = await submit({ starts_at: at(500) }, 'subsecond:1');
+            assert.strictEqual(r.status, 201, r.text);
+            const id = r.json.job.id;
+            const held = await row(id);
+            assert.match(held.held_by_wait || '', /^wai_/, 'held, however near its start');
+            const startsMs = Number(held.starts_ms);
+            t.clock.offset = startsMs - 400 - Date.now();   // 100 ms after the create, 400 ms before the start
+            const eligibleBefore = (await store.waiting(t.db, 1000)).some((j) => j.id === id);
+            await poller.tick();
+            assert.strictEqual(eligibleBefore, false, 'not waiting for a node before its start');
+            assert.ok(!sent.includes(id), 'not sent before its start');
+            assert.strictEqual((await row(id)).held_by_wait, held.held_by_wait);
+            t.clock.offset = startsMs - Date.now();
+            await poller.tick();
+            assert.strictEqual(sent.filter((x) => x === id).length, 1, 'sent once its start came');
+        });
+
+        await check('a start finer than a millisecond is read rounded up, so its wait never ends before it', async () => {
+            const base = new Date(now() + HOUR).toISOString();   // …:SS.mmmZ
+            const fine = base.replace('Z', '000001Z');            // one nanosecond past base
+            const exact = new Date(now() + 2 * HOUR).toISOString().replace('Z', '000000Z');
+            const a = await submit({ starts_at: fine }, 'fine:1');
+            const b = await submit({ starts_at: exact }, 'fine:2');
+            assert.strictEqual(a.status, 201, a.text);
+            assert.strictEqual(b.status, 201, b.text);
+            const ra = await row(a.json.job.id);
+            assert.strictEqual(Number(ra.starts_ms), Date.parse(base) + 1, 'rounded up to the next millisecond');
+            assert.strictEqual(Number((await wait(ra.held_by_wait)).deadline_ms), Date.parse(base) + 1);
+            assert.strictEqual(Number((await row(b.json.job.id)).starts_ms), Date.parse(exact), 'whole milliseconds stay as they are');
+            const again = await submit({ starts_at: fine }, 'fine:1');
+            assert.strictEqual(again.status, 200, again.text);
+            assert.strictEqual(again.json.job.id, a.json.job.id);
+        });
+
         await check('a repeat answers the same job and makes no second wait; a different start with the same key is 409', async () => {
             const startsAt = at(2 * HOUR);
             const first = await submit({ starts_at: startsAt }, 'repeat:1');
@@ -209,14 +244,21 @@ async function main() {
             assert.strictEqual(await t.db.value("SELECT count(*)::int FROM run_jobs WHERE project_id = $1 AND idempotency_key = 'bound:20'", [busy]), 0);
             assert.strictEqual((await submit({}, 'bound:plain', busy)).status, 201, 'a job without a start is not bounded by it');
         });
-        await check('a job whose inputs are in the 2 h input store cannot be held past their lifetime: 422, nothing stored', async () => {
-            const late = await submit({ starts_at: at(2 * HOUR + 60_000), args: { audio: refArg(inputs.put()) } }, 'inputs:late');
-            assert.strictEqual(late.status, 422, late.text);
-            assert.strictEqual(late.json.code, 'run.job.starts_after_inputs');
-            assert.strictEqual(await t.db.value("SELECT count(*)::int FROM run_jobs WHERE idempotency_key = 'inputs:late'"), 0);
-            const near = await submit({ starts_at: at(HOUR), args: { audio: refArg(inputs.put()) } }, 'inputs:near');
-            assert.strictEqual(near.status, 201, near.text);
-            assert.match((await row(near.json.job.id)).held_by_wait || '', /^wai_/);
+        await check('a job whose inputs are in the 2 h input store is refused any later start, even one well inside 2 h: 422, nothing stored', async () => {
+            // The bytes may have been put up to 2 h before this create (here 110 minutes): the store says only whether
+            // they are there, so a start one hour ahead would be released to fail run.job.input_gone.
+            for (const [key, ms] of [['inputs:late', 2 * HOUR + 60_000], ['inputs:hour', HOUR], ['inputs:soon', 500]]) {
+                const r = await submit({ starts_at: at(ms), args: { audio: refArg(inputs.put()) } }, key);
+                assert.strictEqual(r.status, 422, `${key}: ${r.text}`);
+                assert.strictEqual(r.json.code, 'run.job.starts_after_inputs');
+                assert.strictEqual(await t.db.value('SELECT count(*)::int FROM run_jobs WHERE idempotency_key = $1', [key]), 0);
+            }
+            // A start already come is no wait: the job is taken and placed at once, as without starts_at.
+            const past = await submit({ starts_at: at(-60_000), args: { audio: refArg(inputs.put()) } }, 'inputs:past');
+            assert.strictEqual(past.status, 201, past.text);
+            assert.strictEqual((await row(past.json.job.id)).held_by_wait, null);
+            await poller.tick();
+            assert.ok(sent.includes(past.json.job.id), 'sent while its bytes are there');
         });
 
         await check('many waits due at once: one sweep releases every job they held and marks each wait handed on', async () => {

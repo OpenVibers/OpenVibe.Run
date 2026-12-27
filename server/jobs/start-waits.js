@@ -9,7 +9,7 @@
  *   endHold(t, row, at)   in the cancel's transaction: the held job's wait ends with it (Stop waiting)
  *   contractPart(body)    starts_at read by Run before the pinned contract, which does not have it yet
  *   startOf(body, at)     the start a create names; refused while RUN_JOB_START_WAITS is off (the default)
- *   checkInputs(ms, refs) a start later than the input store keeps the job's bytes is refused
+ *   checkInputs(ms, refs) a job whose inputs are in the input store is refused any start still ahead
  *   createStartSweep()    the deadline sweep: waits due → jobs released, whatever the switch says now
  *
  * The wait's end hands on through onEnd, in the same transaction as the wait's own transition: release() clears
@@ -18,7 +18,8 @@
  * deadline that Stop waiting reaches ends as the deadline says (woken), and still releases nothing: the cancel moved the
  * job out of queued first, in the same transaction.
  *
- * A job is held only for a start more than a second away: a nearer one is placed on the next tick anyway.
+ * A job is held for any start still ahead, however near: never placed before it. A start with more than millisecond
+ * precision is read rounded up to the next millisecond, so the wait never ends before the start the caller named.
  */
 const { createPgWaits } = require('openvibe-sdk/events');
 const { TTL_SEC: INPUT_LIFE_SEC } = require('openvibe-sdk/job-inputs');
@@ -26,7 +27,6 @@ const { fail, iso } = require('../util');
 
 /** The longest a job may wait for its start: createPgWaits' own longest wait (maxMs, 7 days). */
 const LONGEST_MS = 7 * 24 * 3600_000;
-const NEAR_MS = 1000;
 const ownerOf = (projectId) => `run:${projectId}`;
 
 /** onEnd: the wait woke, so its own job — still queued and still held by this wait — may be placed. */
@@ -90,28 +90,34 @@ const waitsOn = (q, now) => createPgWaits(q, { now, maxMs: LONGEST_MS, onEnd: (w
 function startOf(body, at, { enabled }) {
     if (body.starts_at === undefined || body.starts_at === null) return null;
     if (!enabled) fail(422, 'run.job.starts_at_off', 'Run does not hold jobs for a start time here yet; send the job without starts_at');
-    const ms = typeof body.starts_at === 'string' ? Date.parse(body.starts_at) : NaN;
+    let ms = typeof body.starts_at === 'string' ? Date.parse(body.starts_at) : NaN;
     if (!Number.isFinite(ms)) fail(422, 'run.invalid_input', 'starts_at is an RFC 3339 date-time with its offset');
+    // Date.parse drops the digits past the millisecond: a start such as …:00.123000001Z is read as …:00.124Z, never early.
+    const sub = /\.[0-9]{3}([0-9]+)/.exec(body.starts_at);
+    if (sub && /[1-9]/.test(sub[1])) ms += 1;
     if (ms > at + LONGEST_MS) fail(422, 'run.job.starts_too_late', `starts_at is at most ${LONGEST_MS / 86_400_000} days ahead`);
     return ms;
 }
 
 /**
- * A job whose big inputs are in the input store (server/jobs/input-refs.js) is refused a start later than those bytes
- * can still be there: the store keeps them at most INPUT_LIFE_SEC (2 h) from their put(), which was before `at`, so
- * such a job would only be released to fail run.job.input_gone (or on the node). Refused before anything is stored.
+ * A job whose big inputs are in the input store (server/jobs/input-refs.js) is refused any start still ahead (one it
+ * would be held for). The store keeps the bytes at most INPUT_LIFE_SEC (2 h) from their put(), and that put() may have
+ * been any time before `at`: the store answers only whether the bytes are there, not how long they stay, and the
+ * descriptor's expires_at is the caller's, never trusted. So no wait, however short, is known to end before the bytes
+ * go, and a held job would only be released to fail run.job.input_gone. Refused before anything is stored; a start
+ * already come is placed at once, as without starts_at. `at` is the create's own clock, the one hold() is given.
  */
 function checkInputs(startsMs, refs, at) {
     if (startsMs == null || !refs) return;
-    if (startsMs > at + INPUT_LIFE_SEC * 1000) {
-        fail(422, 'run.job.starts_after_inputs', `a job whose inputs are in the input store starts at most ${INPUT_LIFE_SEC / 3600} hours ahead: the store keeps them no longer`);
+    if (startsMs > at) {
+        fail(422, 'run.job.starts_after_inputs', `a job whose inputs are in the input store cannot wait for a later start: the store keeps them at most ${INPUT_LIFE_SEC / 3600} hours from their put, which may run out first; put them at the start and send the job then`);
     }
 }
 
 /** In the create's transaction, for a job just inserted: hold it in a wait until its start. A failure rolls the job back. */
 async function hold(t, row, at) {
     const startsMs = row.starts_ms == null ? null : Number(row.starts_ms);
-    if (startsMs == null || startsMs <= at + NEAR_MS) return row;
+    if (startsMs == null || startsMs <= at) return row;
     let wait;
     try {
         wait = await waitsOn(t, () => at).create({
