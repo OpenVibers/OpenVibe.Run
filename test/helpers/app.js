@@ -24,7 +24,10 @@ const { serviceAuth, ids } = require('openvibe-contracts');
 const { testDb } = require('./db');
 
 function listen(server) {
-    return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`)));
+    return new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`));
+    });
 }
 
 /**
@@ -33,8 +36,21 @@ function listen(server) {
  * dispatcher's token for audience openvibe.bot). tokenRequests counts the mint calls, so a test can see
  * that the client caches its token instead of fetching one per call.
  */
+// One RSA keypair per test process (MU-T1): keygen is ~50-200 ms under load and checks.test.js boots
+// ~20 times; the stub's identity (issuer, kid) is unchanged, only its per-boot regeneration is gone.
+let cachedNetworkKeys = null;
+function networkKeys() {
+    if (!cachedNetworkKeys) cachedNetworkKeys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    return cachedNetworkKeys;
+}
+let cachedStreamKey = null;
+function streamPrivateKey() {
+    if (!cachedStreamKey) cachedStreamKey = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).replace(/\n/g, '\\n');
+    return cachedStreamKey;
+}
+
 async function startNetwork() {
-    const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const { publicKey, privateKey } = networkKeys();
     const publicPem = publicKey.export({ type: 'spki', format: 'pem' });
     const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' });
     const issuer = 'http://network.test';
@@ -137,7 +153,16 @@ async function startNetwork() {
 
 async function boot(opts = {}) {
     const network = await startNetwork();
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'run-test-'));
+    let dir = null;
+    let store = null;
+    let app = null;
+    let server = null;
+    let config = null;
+    let clock = null;
+    let logs = null;
+    let log = null;
+    try {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'run-test-'));
     const env = {
         NODE_ENV: 'test',
         BASE_URL: 'http://run.test',
@@ -149,24 +174,41 @@ async function boot(opts = {}) {
         RUN_JOBS: 'off',
         // No offers cache in tests: a check that changes the published offers (t.setOffers) must see them at once.
         RUN_OFFERS_TTL_MS: '0',
-        RUN_STREAM_PRIVATE_KEY: crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).replace(/\n/g, '\\n'),
+        RUN_STREAM_PRIVATE_KEY: streamPrivateKey(),
         ...(opts.env || {}),
     };
     for (const k of Object.keys(require.cache)) if (k.includes(`${path.sep}server${path.sep}`)) delete require.cache[k];
     const { loadConfig } = require('../../server/config');
     const { createApp } = require('../../server/app');
-    const config = loadConfig(env);
-    const clock = { offset: 0 };
-    const logs = [];
-    const log = { log: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')) };
-    const store = opts.db ? { db: opts.db, store: opts.db.store, close: async () => {} } : await testDb({ store: opts.store });
-    const app = createApp({ config, db: store.db, valkey: opts.valkey || null, now: () => Date.now() + clock.offset, log, ...(opts.appOpts || {}) });
-    await app.locals.keys.load();
-    app.locals.tickets.start();
-    const server = await new Promise((resolve) => {
-        const s = http.createServer(app);
-        s.listen(0, '127.0.0.1', () => resolve(s));
-    });
+    config = loadConfig(env);
+    clock = { offset: 0 };
+    logs = [];
+    log = { log: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')) };
+    try {
+        store = opts.db ? { db: opts.db, store: opts.db.store, close: async () => {} } : await testDb({ store: opts.store });
+        app = createApp({ config, db: store.db, valkey: opts.valkey || null, now: () => Date.now() + clock.offset, log, ...(opts.appOpts || {}) });
+        await app.locals.keys.load();
+        app.locals.tickets.start();
+        server = await new Promise((resolve, reject) => {
+            const s = http.createServer(app);
+            s.once('error', reject);
+            s.listen(0, '127.0.0.1', () => resolve(s));
+        });
+    } catch (err) {
+        // Failed boot (no close handler reaches the caller): close whatever did start — the HTTP
+        // server, the tickets loop, the store, the stub Network — instead of leaking it.
+        if (server) { server.closeAllConnections?.(); await new Promise((r) => server.close(() => r())).catch(() => {}); }
+        if (app?.locals?.tickets?.stop) { try { app.locals.tickets.stop(); } catch { /* already down */ } }
+        if (store) await store.close().catch(() => {});
+        throw err;
+    }
+    } catch (err) {
+        // Scratch creation (or anything before the inner boot try) failed after the stub Network
+        // started: it must not stay listening with no close handler handed back.
+        await network.close().catch(() => {});
+        if (dir) fs.rmSync(dir, { recursive: true, force: true });
+        throw err;
+    }
     const base = `http://127.0.0.1:${server.address().port}`;
     const { stream, outbox, tickets, events: runEvents, dispatch } = app.locals;
 

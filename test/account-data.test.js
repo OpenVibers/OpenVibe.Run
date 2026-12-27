@@ -20,7 +20,7 @@ const B = 'usr_01JZ0000000000000000000BBB';
     const d = await testDb();
     try {
         const accountData = create({ db: d.db });
-        const missing = await uncovered(d.db, { tables: [...TABLES, 'run_jobs'], exempt: { config_snapshots: 'Owner configuration revision audit; service settings and encrypted credentials are retained independently of the operator account', account_data_events: 'the ledger of requests itself: which export and deletion Run applied' } });
+        const missing = await uncovered(d.db, { tables: [...TABLES, { table: 'run_jobs', handles: ['requester'] }], exempt: { config_snapshots: 'Owner configuration revision audit; service settings and encrypted credentials are retained independently of the operator account', account_data_events: 'the ledger of requests itself: which export and deletion Run applied', 'run_checks_installations.account_id': 'the numeric GitHub id of an account the checks App is installed on, kept only for the operator-configured owners (RUN_CHECKS_OWNERS); never an OpenVibe person' } });
         assert.deepStrictEqual(missing, [], `a table with a person column is neither covered nor exempted: ${missing.join(', ')}`);
 
         for (const [subject, name, jobId] of [[A, 'ada', 'job_01JZ0000000000000000000ADA'], [B, 'bo', 'job_01JZ0000000000000000000BQB']]) {
@@ -32,6 +32,10 @@ const B = 'usr_01JZ0000000000000000000BBB';
                 VALUES ($1, $2, 'browser', 1, 1, now())`, [subject, `off_${name}`]);
             await d.db.exec(`INSERT INTO run_contributor_choices (subject, enabled, terms, updated_at)
                 VALUES ($1, false, $2::jsonb, 1)`, [subject, JSON.stringify({ marker: name, machines: [] })]);
+        }
+        for (const [subject, sessId, snapId] of [[A, 'ses_ada', 'snap_ada'], [B, 'ses_bo', 'snap_bo']]) {
+            await d.db.exec(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, width, height, ttl_s, idle_s, created_at)
+                VALUES ($1, $2, $3, 'browser', 'browser', 1280, 720, 900, 60, 1)`, [snapId, sessId, `user:${subject}`]);
         }
         const part = await accountData.exportPart(A);
         const file = part.files.find((f) => f.name === 'sessions.json');
@@ -49,9 +53,14 @@ const B = 'usr_01JZ0000000000000000000BBB';
         const learned = part.files.find((f) => f.name === 'placement-outcomes.json');
         assert.ok(learned, 'placement-outcomes.json is in the part');
         assert.deepStrictEqual(learned.content.map((r) => r.option_key), ['off_ada'], 'only their own placement counts');
+        const snaps = part.files.find((f) => f.name === 'snapshots.json');
+        assert.ok(snaps, 'snapshots.json is in the part');
+        assert.deepStrictEqual(snaps.content.map((r) => r.id), ['snap_ada'], 'only their own snapshots are exported');
 
         const counts = await accountData.erase([A]);
         assert.strictEqual(counts.erased.run_sessions, 1);
+        assert.strictEqual(counts.erased.run_session_snapshots, 1, 'their snapshots are erased with the account');
+        assert.strictEqual(Number(await d.db.value('SELECT count(*) FROM run_session_snapshots WHERE owner = $1', [`user:${B}`])), 1, "Bo's snapshots stay");
         assert.strictEqual(counts.erased.run_contributor_choices, 1, 'contributor terms are erased with the account');
         const left = (await d.db.many('SELECT owner FROM run_sessions')).map((r) => r.owner);
         assert.deepStrictEqual(left, [`user:${B}`], 'only Bo\'s session is left');

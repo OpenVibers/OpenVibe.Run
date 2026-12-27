@@ -47,6 +47,9 @@ const { PROVIDER: BROWSER_PROVIDER } = require('./browser-provider');
 /** The offer `provider` names that route to an external adapter, never to Bot. */
 const EXTERNAL_PROVIDERS = new Set([BROWSER_PROVIDER]);
 
+/** Latency classes that may use the worker slots RUN_INTERACTIVE_RESERVE_SLOTS keeps; background and bulk may not. */
+const URGENT = new Set(['interactive', 'realtime', 'critical']);
+
 /** The reserved Fabric capability of a runtime class (platform.runtime-class@1; ADR-046). */
 const workerCapability = (runtimeClass) => `worker:${runtimeClass}`;
 
@@ -122,11 +125,30 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         ? createServiceTokenClient({ tokenUrl: `${config.network.internalUrl}/oauth/token`, clientId, clientSecret, audience: 'openvibe.network', scope: 'network.registry.read', fetch: fetchImpl, now })
         : null;
     let owned = { at: 0, offers: [] };
-    /** Every live user-owned node offer that names its owner, from the internal list, cached like the public ones. */
-    async function ownedOffers({ maxAgeMs = offersTtlMs } = {}) {
+    /**
+     * Every live user-owned node offer that names its owner, from the internal list, cached like the public ones.
+     * withDown: who owns which machine, offline ones too (contributor terms): Network leaves an offer marked down out
+     * of that list unless asked for status=down, so both are read, always afresh and never into the cache, which
+     * placement keeps to the machines that are not down.
+     */
+    async function ownedOffers({ maxAgeMs = offersTtlMs, withDown = false } = {}) {
         if (!registryTokens) return [];
-        if (owned.at && now() - owned.at < maxAgeMs) return owned.offers;
         const href = `${config.network.internalUrl}/internal/resources?kind=node&trust=user-owned`;
+        if (withDown) {
+            const [live, down] = await Promise.all([readOwned(href), readOwned(`${href}&status=down`)]);
+            // A machine on the live list is whoever that list names; a down one only when its offers agree on the owner.
+            const isLive = new Set(live.map((o) => o.node_id));
+            const owners = new Map();
+            for (const o of down) if (!isLive.has(o.node_id)) owners.set(o.node_id, (owners.get(o.node_id) || new Set()).add(o.owner));
+            return [...live, ...down.filter((o) => !isLive.has(o.node_id) && owners.get(o.node_id).size === 1)];
+        }
+        if (owned.at && now() - owned.at < maxAgeMs) return owned.offers;
+        const good = await readOwned(href);
+        owned = { at: now(), offers: good };
+        return good;
+    }
+    /** One read of the internal user-owned list: its offers that match the contract and name their owner. */
+    async function readOwned(href) {
         let res;
         try {
             res = await fetchImpl(href, { headers: { Accept: 'application/json', ...(await registryTokens.authHeaders()) }, signal: AbortSignal.timeout(timeoutMs) });
@@ -145,7 +167,6 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
             }
             return o.trust === 'user-owned' && typeof o.owner === 'string' && o.kind === 'node' && typeof o.node_id === 'string' && o.node_id.length > 0;
         });
-        owned = { at: now(), offers: good };
         return good;
     }
 
@@ -153,10 +174,14 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
     async function offers(kind = 'node', { maxAgeMs = offersTtlMs } = {}) {
         const cache = caches.get(kind) || { at: 0, offers: [], fetched: 0 };
         if (cache.at && now() - cache.at < maxAgeMs) return cache.offers;
-        const href = offersUrlOf(kind);
+        const href = registryTokens
+            ? `${config.network.internalUrl}/internal/resources?kind=${kind}`
+            : offersUrlOf(kind);
+        const headers = { Accept: 'application/json' };
+        if (registryTokens) Object.assign(headers, await registryTokens.authHeaders());
         let res;
         try {
-            res = await fetchImpl(href, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(timeoutMs) });
+            res = await fetchImpl(href, { headers, signal: AbortSignal.timeout(timeoutMs) });
         } catch (e) {
             const why = e && (e.name === 'TimeoutError' || e.name === 'AbortError') ? `no answer within ${timeoutMs} ms` : 'unreachable';
             throw new PlacementError('run.dispatch.no_offers', `Network did not answer for the resource offers (${why})`);
@@ -207,12 +232,53 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
             const person = personOf(requester);
             if (!person || offer.owner !== person) return { ok: false, code: 'run.job.node_offline', detail: `machine ${nodeId} is not one of yours` };
         }
-        if (offer.trust === 'community' && !(await placementChoices.allowsCommunity(personOf(requester)))) {
-            return { ok: false, code: 'run.job.community_off', detail: `machine ${nodeId} is a community machine; turn on community machines to use it` };
+        if (offer.trust === 'community') {
+            // A failed read of the person's choice is not "community off": nothing is decided, it is a retry.
+            const person = personOf(requester);
+            let community = false;
+            if (person) {
+                try { community = (await placementChoices.get(person, { strict: true })).community; } catch (e) {
+                    throw new PlacementError('run.placement.unavailable', 'Run could not read the person\'s choice of machines');
+                }
+            }
+            if (!community) return { ok: false, code: 'run.job.community_off', detail: `machine ${nodeId} is a community machine; turn on community machines to use it` };
         }
         if (!(offer.capabilities || []).includes(want)) return { ok: false, code: 'run.job.worker_failed', detail: `machine ${nodeId} does not run ${runtimeClass} jobs` };
         if (!offer.health || offer.health.status !== 'up') return { ok: false, code: 'run.job.node_offline', detail: `machine ${nodeId} is not connected` };
         return { ok: true, offer };
+    }
+
+    /**
+     * Adjust candidate offers' free worker slots against the jobs Run has placed since the offer was reported.
+     * platform.resource-offer@1 defines capacity.workers as free slots at updated_at; jobs already active when the
+     * machine reported are reflected in that number. Compare the offer's report time with the job's stable
+     * placed_at (never updated_at, which mirroring bumps on every poll), so only jobs Run placed at or after the
+     * report are subtracted (an offer without updated_at counts all active jobs).
+     *
+     * The interactive reserve (RUN_INTERACTIVE_RESERVE_SLOTS, 0 by default): a background or bulk job sees that many
+     * fewer free slots, so a long CI job cannot take the slot live captions need, and it waits queued. The machine's
+     * size is what Run can back (its free slots now plus Run's own jobs on it, a floor), and one slot is always left
+     * to everyone, so a one-slot machine is never closed to background work.
+     */
+    async function withCapacity(list, row) {
+        if (!db) return list;
+        const capped = list.some((o) => o && o.kind === 'node' && o.capacity && o.capacity.workers && Number.isInteger(o.capacity.workers[row.class]));
+        if (!capped) return list;
+        const active = await db.many("SELECT node_id, class, COALESCE((job->>'placed_at')::bigint, 0) AS placed_at FROM run_jobs WHERE state IN ('placed', 'running') AND node_id IS NOT NULL");
+        const reserve = URGENT.has(obj(obj(row.job).requirements).latency_class) ? 0 : (config.dispatch.interactiveReserve || 0);
+        return list.map((o) => {
+            if (!o || o.kind !== 'node' || !o.capacity || !o.capacity.workers) return o;
+            const slots = o.capacity.workers[row.class];
+            if (!Number.isInteger(slots)) return o;
+            const reportedAt = Date.parse(o.updated_at || '');
+            const mine = active.filter((r) => r.node_id === o.node_id && r.class === row.class);
+            const used = mine.filter((r) => !Number.isFinite(reportedAt) || Number(r.placed_at) >= reportedAt).length;
+            const open = Math.max(0, slots - used);
+            const held = Math.max(0, Math.min(reserve, open + mine.length - 1));
+            const free = Math.max(0, open - held);
+            if (free === slots) return o;
+            return { ...o, capacity: { ...o.capacity, workers: { ...o.capacity.workers, [row.class]: free } } };
+        });
     }
 
     /**
@@ -227,12 +293,15 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         if (pinned) {
             const status = await pinStatus(pinned, row.class, row.requester);
             if (!status.ok) throw new PlacementError(status.code, status.detail, { retryable: status.code === 'run.job.node_offline' });
-            const o = status.offer;
+            const o = (await withCapacity([status.offer], row))[0];
+            const pinnedSlots = o.capacity?.workers?.[row.class];
+            if (Number.isInteger(pinnedSlots) && pinnedSlots <= 0) return null;   // pinned machine full: wait queued, never move
+            const placedOffer = o;
             return {
-                node_id: o.node_id, provider: o.provider ?? null, region: o.region ?? null, kind: o.kind,
-                offer_id: o.offer_id, trust: o.trust, reasons: [`pinned to ${o.node_id}`],
-                option_key: optionKey(o), step_kind: row.class,
-                explain: publicExplain({ line: `On ${displayNameOf(o, personOf(row.requester))}: this job was pinned there.`, ranked: [], rejected: [] }),
+                node_id: placedOffer.node_id, provider: placedOffer.provider ?? null, region: placedOffer.region ?? null, kind: placedOffer.kind,
+                offer_id: placedOffer.offer_id, trust: placedOffer.trust, reasons: [`pinned to ${placedOffer.node_id}`],
+                option_key: optionKey(placedOffer), step_kind: row.class,
+                explain: publicExplain({ line: `On ${displayNameOf(placedOffer, personOf(row.requester))}: this job was pinned there.`, ranked: [], rejected: [] }),
             };
         }
         const requirements = { ...obj(row.job).requirements || requirementsDefault(row.class) };
@@ -278,6 +347,9 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
                 || (pc.promotion_expires && !(Date.parse(pc.promotion_expires) > now()))) return [];
             return [{ ...o, trust: 'partner', owner: undefined }];
         });
+        // A machine's offer carries its free worker slots at updated_at (contract capacity.workers); subtract only
+        // the placed/running jobs Run added since that report so plan() holds overflow queued.
+        candidates = await withCapacity(candidates, row);
         const poolId = config.compute && config.compute.job_pool;
         const pool = poolId && config.compute.pools[poolId];
         if (pool) {
@@ -351,6 +423,7 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         choose,
         pinStatus,
         offers,
+        ownedOffers,
         workerCapability,
         status: () => {
             const cache = caches.get('node') || { at: 0, fetched: 0 };

@@ -1,7 +1,8 @@
 'use strict';
-// The held-restore migration (run_actor_profiles.held) upgrades a database that already has every other migration
-// main carries, and builds a fresh one: its number is its own and comes after the rest (openvibe-sdk migrate refuses
-// two migrations with one number, and one older than an applied migration).
+// The held-restore migration (run_actor_profiles.held) upgrades a database that has every migration numbered below
+// it, and builds a fresh one: its number is its own (openvibe-sdk migrate refuses two migrations with one number, and
+// one older than an applied migration). Only the files numbered below it are copied, so a later migration anyone
+// adds is simply applied after it here and never makes this test fail.
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -13,33 +14,38 @@ const { check, done } = require('./helpers/app');
 const quiet = { log() {}, warn() {}, error: (...a) => console.error(...a) };
 const files = fs.readdirSync(MIGRATIONS).filter((f) => f.endsWith('.sql')).sort();
 const HELD = files.filter((f) => /^\d{4,}_actor_profile_held\.sql$/.test(f));
+const num = (f) => Number(/^(\d+)_/.exec(f)[1]);
+const BELOW = HELD.length === 1 ? files.filter((f) => num(f) < num(HELD[0])) : [];
+const FROM = HELD.length === 1 ? files.filter((f) => num(f) >= num(HELD[0])) : [];
 
 async function heldColumn(db) {
     return db.maybe(`SELECT data_type FROM information_schema.columns WHERE table_name = 'run_actor_profiles' AND column_name = 'held'`);
 }
 
 (async () => {
-    await check('every migration has a number of its own, and the held migration is numbered after every other', async () => {
+    await check('every migration has a number of its own, and the held migration is numbered after main\'s 0049', async () => {
         const ids = files.map((f) => (/^(\d{4,})_/.exec(f) || [])[1]);
         assert.ok(ids.every(Boolean), 'every file is NNNN_name.sql');
         const twice = ids.filter((id, i) => ids.indexOf(id) !== i);
         assert.deepEqual(twice, [], `numbers used twice: ${twice.join(', ')}`);
         assert.equal(HELD.length, 1, 'one actor_profile_held migration');
-        const held = Number(/^(\d+)_/.exec(HELD[0])[1]);
-        const before = files.filter((f) => f !== HELD[0]).map((f) => Number(/^(\d+)_/.exec(f)[1]));
-        assert.ok(before.every((n) => n < held), `${HELD[0]} comes after ${Math.max(...before)}`);
+        // Production has applied main's 0049_snapshot_session_fk; a number at or below it would be refused at boot.
+        assert.ok(num(HELD[0]) > 49, `${HELD[0]} comes after 0049_snapshot_session_fk`);
+        assert.ok(BELOW.some((f) => f === '0049_snapshot_session_fk.sql'), 'main\'s 0049 is numbered below it');
     });
 
-    await check('upgrade: a database at every other migration takes the held migration, nothing else', async () => {
+    await check('upgrade: a database at every migration below it takes the held migration first', async () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'run-mig-'));
         const db = createDb({ pglite: true, service: 'run-test', log: quiet });
         try {
-            for (const f of files) if (!HELD.includes(f)) fs.copyFileSync(path.join(MIGRATIONS, f), path.join(dir, f));
+            for (const f of BELOW) fs.copyFileSync(path.join(MIGRATIONS, f), path.join(dir, f));
             await db.migrate({ dir, log: quiet, windowDays: 0 });
             assert.equal(await heldColumn(db), null, 'the existing database has no held column yet');
             await db.exec(`INSERT INTO run_actor_profiles (owner, actor_id, sealed, updated_at) VALUES ('user:u', 'act_a', 'x', 1)`);
             const out = await db.migrate({ dir: MIGRATIONS, log: quiet, windowDays: 0 });
-            assert.deepEqual(out.applied.map((m) => m.name), ['actor_profile_held']);
+            // The held migration first, then whatever is numbered after it (none today).
+            assert.deepEqual(out.applied.map((m) => m.name), FROM.map((f) => f.replace(/^\d+_|\.sql$/g, '')));
+            assert.equal(out.applied[0].name, 'actor_profile_held');
             assert.deepEqual(out.held, []);
             assert.equal((await heldColumn(db)).data_type, 'text');
             const row = await db.one(`SELECT sealed, held FROM run_actor_profiles WHERE owner = 'user:u'`);

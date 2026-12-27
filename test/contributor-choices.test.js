@@ -16,11 +16,18 @@ const { createContributorChoices, normalize } = require('../server/contributor-c
 
 (function main() {
     (async () => {
-        const t = await boot();
+        // Run's registry secret, so the internal list of people's own machines is read (an enabled offer needs it).
+        const t = await boot({ env: { OV_OAUTH_CLIENT_SECRET: 'run-test-secret' } });
         const ada = ids.newId('user');
         const bea = ids.newId('user');
+        const carol = ids.newId('user');
         const first = ids.newId('device');
         const second = ids.newId('device');
+        const third = ids.newId('device');
+        const fourth = ids.newId('device');
+        const own = (owner, node) => ({ offer_id: `node:${node}`, node_id: node, kind: 'node', region: 'eu', trust: 'user-owned', owner,
+            capabilities: ['worker:browser'], health: { status: 'up', checked_at: new Date().toISOString() }, pricing: { model: 'prepaid' }, updated_at: new Date().toISOString() });
+        t.network.setOffers([own(ada, first), own(ada, second), own(bea, third), own(carol, fourth)]);
         const as = (subject) => ({ token: t.network.signUser({ subject }) });
         const base = {
             enabled: true,
@@ -76,7 +83,7 @@ const { createContributorChoices, normalize } = require('../server/contributor-c
                 assert.strictEqual((await t.call('GET', '/api/v1/me/contributor', as(bea))).json.enabled, false);
                 const beaGroup = await t.call('PUT', '/api/v1/me/contributor', {
                     ...as(bea),
-                    body: { ...base, machines: [second], kinds: ['desktop'], models: [], audience: 'group', group: 'family', price: { per: 'million_tokens', credits: 250 }, verification: { canaries: false, spot_reruns: true } },
+                    body: { ...base, machines: [third], kinds: ['desktop'], models: [], audience: 'group', group: 'family', price: { per: 'million_tokens', credits: 250 }, verification: { canaries: false, spot_reruns: true } },
                 });
                 assert.strictEqual(beaGroup.status, 200, beaGroup.text);
                 assert.deepStrictEqual([beaGroup.json.audience, beaGroup.json.group, beaGroup.json.price.credits], ['group', 'family', 250]);
@@ -126,7 +133,6 @@ const { createContributorChoices, normalize } = require('../server/contributor-c
             });
 
             await check('returned envelopes round-trip; closed defaults reset and a disabled group may be unnamed', async () => {
-                const carol = ids.newId('user');
                 const closed = (await t.call('GET', '/api/v1/me/contributor', as(carol))).json;
                 assert.deepStrictEqual([closed.enabled, closed.audience, closed.group], [false, 'group', null]);
                 // Sending the GET envelope back unchanged ignores its read-only fields and resets to closed defaults.
@@ -137,7 +143,7 @@ const { createContributorChoices, normalize } = require('../server/contributor-c
                 assert.ok(Number.isFinite(resetBody.updated_at) && resetBody.updated_at > 0);
 
                 // A named group is required while enabled, but disabling may leave the group unnamed and keep choices.
-                const grouped = await t.call('PUT', '/api/v1/me/contributor', { ...as(carol), body: { ...base, audience: 'group', group: 'family' } });
+                const grouped = await t.call('PUT', '/api/v1/me/contributor', { ...as(carol), body: { ...base, machines: [fourth], audience: 'group', group: 'family' } });
                 assert.strictEqual(grouped.status, 200, grouped.text);
                 const unnamed = { ...base, enabled: false, audience: 'group', group: null };
                 const disabled = await t.call('PUT', '/api/v1/me/contributor', { ...as(carol), body: unnamed });

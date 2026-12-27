@@ -4,6 +4,7 @@
 // session field never blocks a cookie/local core that fits the 47,000-byte budget on its own.
 // Desk hosts, Bot and the broker are mocks; the sessions service, profiles and the database are the real ones.
 const assert = require('node:assert/strict');
+const crypto = require('crypto');
 const { ids } = require('openvibe-contracts');
 const { boot, check, done } = require('./helpers/app');
 const { createSessions } = require('../server/sessions/service');
@@ -204,6 +205,36 @@ const coreOf = (p) => ({ cookies: p.cookies, origins: p.origins });
             assert.deepEqual(imports.at(-1).profile, SAVED);
             assert.deepEqual(ok.reasons.filter(r => /saved/i.test(r)), [], 'a confirmed restore reports nothing');
             await sessions.finish(ok, 'ended');
+        });
+
+        await check('a snapshot restore imports the one copy it checked, still reports a partial restore, and refuses a changed copy', async () => {
+            // main's rule (snapshots): one read, checked against the snapshot's digest, is exactly what is imported.
+            // This PR's restore is fitted to it: that same copy, cut to its core on a host that cannot hold session storage.
+            const digestOf = (v) => crypto.createHash('sha256').update(JSON.stringify(v)).digest('hex');
+            const actor = nextActor();
+            await profiles.write(owner, actor, clone(SAVED));
+            const digest = digestOf(await profiles.read(owner, actor));
+            offered = [PLAIN]; picked = null; clock += 6_000;
+            onImport = (p) => ({ browser: coreOf(p), reply: { done: true } });
+            const before = imports.length;
+            const one = await start(actor, { restoreProfileDigest: digest });
+            assert.equal(one.state, 'running');
+            assert.deepEqual(imports.slice(before).map(i => i.profile), [coreOf(SAVED)], 'the checked copy, cut to its core, imported once');
+            assert.ok(one.reasons.some(r => /Saved session storage was not sent/.test(r)), `reported (${JSON.stringify(one.reasons)})`);
+            assert.equal((await t.db.one('SELECT restore_profile_digest FROM run_sessions WHERE id=$1', [one.id])).restore_profile_digest, null, 'the digest is spent once running');
+            await sessions.finish(one, 'ended');
+            assert.deepEqual((await profiles.read(owner, actor)).session_origins, SAVED.session_origins, 'the last good session storage kept');
+
+            const changed = { ...clone(SAVED), cookies: [{ name: 'login', value: 'synthetic-signin-b', domain: '.a.example', path: '/' }] };
+            await profiles.write(owner, actor, changed);
+            clock += 6_000;
+            const at = imports.length;
+            const two = await start(actor, { restoreProfileDigest: digest });
+            assert.equal(two.state, 'ended');
+            assert.equal(two.end_reason, 'unplaceable');
+            assert.equal(imports.length, at, 'a changed copy is never imported');
+            offered = [TRUSTED];
+            onImport = (p) => ({ browser: clone(p), reply: { done: true } });
         });
     } finally { await t.close(); }
 })().then(done).catch(e => { console.error(e); process.exit(1); });
