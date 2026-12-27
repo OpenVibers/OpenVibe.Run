@@ -126,7 +126,7 @@ function fakeDesks() {
         assert.equal(bad.status, 422);
     });
 
-    await check('browser and throwaway presets are accepted; kept profiles and snapshots say plainly when unavailable', async () => {
+    await check('browser and throwaway presets are accepted; kept profiles say plainly when unavailable', async () => {
         const unavailable = await t.call('POST', '/api/v1/sessions?template=kept-browser', { ...as(bea), body: { kind: 'browser' } });
         assert.strictEqual(unavailable.status, 503);
         assert.match(unavailable.json.detail, /Saved sign-ins need/);
@@ -134,7 +134,7 @@ function fakeDesks() {
         assert.strictEqual(throwaway.status, 201, throwaway.text);
         await sessions.finish(await sessions.get(throwaway.json.id), 'ended', 'test complete');
         const snapshot = await t.call('GET', `/api/v1/sessions/${ses.id}/snapshot`, as(ada));
-        assert.deepStrictEqual(snapshot.json, { available: false, message: 'Snapshots are not available on this machine.' });
+        assert.deepStrictEqual(snapshot.json, { available: true, snapshot: null, snapshots: [] }, 'a plain session has no snapshot yet, and reading one needs no signing key');
     });
 
     await check('commands reach its desk; anyone else\'s call is 404', async () => {

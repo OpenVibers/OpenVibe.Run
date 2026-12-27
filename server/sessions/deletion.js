@@ -6,7 +6,7 @@
  *   view       { session_id, subject }  one person's share of one session: the grant goes, and the controls come back
  *                                       to the owner if that person held them
  *   session    { session_id }           one session: its shares go, its desk stops, then its timeline, fill requests,
- *                                       process output and the session itself are erased
+ *                                       snapshots, process output and the session itself are erased
  *   task       { task_id }              every session of one task, each as `session`
  *   workspace  { actor_id }             one agent's saved sign-ins: its open session stops without saving, then the
  *                                       sealed copy is erased (its past sessions stay)
@@ -77,6 +77,9 @@ function createDeletion({ db, sessions, now = () => Date.now() }) {
         }
         rec.add('run_session_actions', await db.exec('DELETE FROM run_session_actions WHERE session_id = $1', [row.id]));
         rec.add('run_session_fill_requests', await db.exec('DELETE FROM run_session_fill_requests WHERE session_id = $1', [row.id]));
+        // Its snapshots (run_session_snapshots) are its record too: its shape, desk and origins, and a restore that
+        // would reopen the session the person deleted.
+        rec.add('run_session_snapshots', await db.exec('DELETE FROM run_session_snapshots WHERE session_id = $1 AND owner = $2', [row.id, row.owner]));
         // Its process output too (item 125): a held row keeps no output, so it goes now and not with the row.
         rec.add('session_output_chunks', await db.exec('DELETE FROM session_output_chunks WHERE session_id = $1', [row.id]));
         const gone = await db.exec(`DELETE FROM run_sessions WHERE id = $1 AND owner = $2 AND ${ERASABLE}`, [row.id, row.owner]);
