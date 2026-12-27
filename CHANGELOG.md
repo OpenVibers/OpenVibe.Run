@@ -16,7 +16,7 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   now, terms saved before this check included, and off when none is left. Nothing reads the terms yet.
 - Jobs that wait for their start (plan 377, off by default): with `RUN_JOB_START_WAITS=on`, a create naming `starts_at`
   (at most 7 days ahead) holds the job queued in an openvibe-sdk/events time wait on the new `event_waits` table
-  (migration 0045, `waitsSchema()`), made in the create's own transaction; the wait's `onEnd` releases the job in the
+  (migration 0050, `waitsSchema()`), made in the create's own transaction; the wait's `onEnd` releases the job in the
   wait's transaction and the poller places it. Its `ttl_ms` counts from the start. A held job is neither placed nor
   counted as compute demand. Cancelling it ends its wait. A job whose inputs are in the 2 h input store may start at
   most 2 hours ahead (422 `run.job.starts_after_inputs`). Off, `starts_at` is 422 `run.job.starts_at_off`, and jobs held

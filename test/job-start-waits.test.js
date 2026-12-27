@@ -25,7 +25,7 @@ const HOUR = 3600_000;
 
 async function main() {
     await check('the migration creates event_waits exactly as openvibe-sdk waitsSchema() writes it', async () => {
-        const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0045_job_start_waits.sql'), 'utf8');
+        const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0050_job_start_waits.sql'), 'utf8');
         assert.ok(sql.includes(waitsSchema()), 'the migration carries waitsSchema() verbatim');
     });
 
@@ -311,6 +311,30 @@ async function main() {
         }
         assert.deepStrictEqual(bought, [false], 'only the released job rents');
     });
+
+    {
+        const m = await boot();
+        try {
+            await check('a job held for its start is queued but not waiting for a node in /metrics; released, it is waiting', async () => {
+                const metric = (text, name, labels = '') => {
+                    const line = text.split('\n').find((s) => s.startsWith(`${name}${labels} `));
+                    return line ? Number(line.split(' ').at(-1)) : undefined;
+                };
+                const at = Date.now();
+                const id = ids.newId('job');
+                await m.db.query(`INSERT INTO run_jobs (id, project_id, requester, idempotency_key, class, job, ttl_ms, state, created_at, updated_at, held_by_wait, starts_ms)
+                    VALUES ($1, 'proj_1', 'svc:builder', 'held:1', 'linux', '{}', 3600000, 'queued', $2, $2, 'wai_01J8Z4M2Q0R7T9YV3K6N8P1W2X', $3)`, [id, at, at + HOUR]);
+                let r = await m.call('GET', '/metrics', { token: null });
+                assert.strictEqual(r.status, 200, r.text);
+                assert.strictEqual(metric(r.text, 'run_jobs_queued'), 1, 'still a stored queued job');
+                assert.strictEqual(metric(r.text, 'run_jobs_waiting', '{class="linux"}'), 0, 'not waiting for a node while held');
+                await m.db.query('UPDATE run_jobs SET held_by_wait = NULL WHERE id = $1', [id]);
+                r = await m.call('GET', '/metrics', { token: null });
+                assert.strictEqual(metric(r.text, 'run_jobs_queued'), 1);
+                assert.strictEqual(metric(r.text, 'run_jobs_waiting', '{class="linux"}'), 1, 'released, it waits for a node');
+            });
+        } finally { await m.close(); }
+    }
 
     done();
 }
