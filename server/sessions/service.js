@@ -94,6 +94,66 @@ function frameOf(f) {
     return out;
 }
 
+/** A run.session.* event for the row, in the caller's transaction t (one row per session and event). */
+async function sessionEvent(t, outbox, row, event, at) {
+    const payload = store.present(row, at, { cleanup: false });   // an event is kept: no note that soon goes stale
+    contracts.assertValid(`${event}@1`, payload);
+    const prepared = outbox.events.prepare({
+        event_type: event, version: 1, source: 'run', actor: ACTOR, timestamp: new Date(at).toISOString(),
+        subject: { type: 'session', id: row.id }, visibility: 'internal', priority: 'low', payload,
+    }, { now: at });
+    contracts.assertValid('events.event-envelope@1', prepared);
+    await t.maybe(`INSERT INTO ${EVENTS_TABLE} (event_id, envelope, created_at) VALUES ($1, $2, $3) ON CONFLICT (event_id) DO NOTHING RETURNING id`,
+        [`run:${row.id}:${event}`, JSON.stringify(prepared), at]);
+}
+
+/** Queue the session's desk time not yet metered at `at`: whole minutes, with `final` the remainder too. → minutes metered */
+async function meterSession(t, row, at, { final = false } = {}) {
+    if (row.started_at == null || !row.machine) return row.metered_minutes || 0;
+    const secs = store.deskSeconds(row, at);
+    const whole = Math.floor(secs / 60);
+    const readings = [];
+    const one = (n, quantity) => {
+        const key = `run:${row.id}:${n}`;
+        return { id: key, idempotency_key: key, service: usage.SERVICE, operation: row.kind === 'desktop' ? OPERATION_DESKTOP : OPERATION, unit: 's', quantity,
+            at: new Date(row.started_at + n * 60_000).toISOString(), source: SOURCE, subject: row.owner, node: row.machine };
+    };
+    for (let n = row.metered_minutes || 0; n < whole; n++) readings.push(one(n, 60));
+    let metered = Math.max(row.metered_minutes || 0, whole);
+    const rest = Math.round((secs - whole * 60) * 10) / 10;
+    if (final && rest > 0 && metered === whole) { readings.push(one(whole, rest)); metered = whole + 1; }
+    if (readings.length) await usage.enqueue(t, readings, at);
+    return metered;
+}
+
+/**
+ * Inside the account erasure's transaction (server/account-data.js): every open session of these owners ends now, as
+ * finish() ends one, without saving its sign-ins (they leave with the account). Its last desk time is metered and
+ * run.session.ended written with it (`outbox` given). A desk Bot may hold is left to the desk cleanup lane, due at
+ * once (a start once it is stale, as finish() waits for one), which ends it on its machine; a placement or a start that
+ * read the row before this finds it ended and gives its desk back (store.update's guard, startLeasedDesk()). Billing
+ * then settles or releases a desktop's hold from the ended row (billing.js settleDue), and no lane places, extends,
+ * meters or saves it any more. → rows ended
+ */
+async function endOpenOf(t, owners, at, { outbox = null, detail = 'its account was deleted' } = {}) {
+    const open = await t.many("SELECT id FROM run_sessions WHERE owner = ANY($1::text[]) AND state <> 'ended' ORDER BY created_at, id", [owners]);
+    let n = 0;
+    for (const { id } of open) {
+        const fresh = await store.lock(t, id);
+        if (!fresh || fresh.state === 'ended') continue;
+        const ended = { ...fresh, state: 'ended', ended_at: at, end_reason: 'ended', end_detail: detail };
+        const metered = await meterSession(t, ended, at, { final: true });
+        const saved = await store.update(t, id, { state: 'ended', ended_at: at, end_reason: 'ended', end_detail: detail, metered_minutes: metered,
+            // As finishLocked(): a start Bot may have taken without answering yet is cleaned up once it is stale.
+            desk_cleanup_after: fresh.machine && fresh.desk ? (fresh.state === 'starting' ? at + STARTING_STALE_MS : at) : (fresh.desk_cleanup_after ?? null), updated_at: at,
+            ...(fresh.restore_profile_digest != null ? { restore_profile_digest: null } : {}) }, fresh);
+        if (!saved) continue;
+        if (outbox) await sessionEvent(t, outbox, saved, 'run.session.ended', at);
+        n++;
+    }
+    return n;
+}
+
 class SessionError extends Error {
     constructor(status, code, detail) { super(detail || code); this.status = status; this.code = code; this.detail = detail; }
 }
@@ -124,36 +184,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
 
     const bare = (owner) => String(owner).replace(/^user:/, '');
 
-    // ── events and usage, inside the caller's transaction ─────────────────────────────────────────────────────
-    async function emit(t, row, event) {
-        const payload = store.present(row, now(), { cleanup: false });   // an event is kept: no note that soon goes stale
-        contracts.assertValid(`${event}@1`, payload);
-        const prepared = outbox.events.prepare({
-            event_type: event, version: 1, source: 'run', actor: ACTOR, timestamp: new Date(now()).toISOString(),
-            subject: { type: 'session', id: row.id }, visibility: 'internal', priority: 'low', payload,
-        }, { now: now() });
-        contracts.assertValid('events.event-envelope@1', prepared);
-        await t.maybe(`INSERT INTO ${EVENTS_TABLE} (event_id, envelope, created_at) VALUES ($1, $2, $3) ON CONFLICT (event_id) DO NOTHING RETURNING id`,
-            [`run:${row.id}:${event}`, JSON.stringify(prepared), now()]);
-    }
+    // ── events and usage, inside the caller's transaction (sessionEvent and meterSession below) ────────────────
+    const emit = (t, row, event) => sessionEvent(t, outbox, row, event, now());
     /** Queue the desk time not yet metered: whole minutes, and with `final` the remainder too. → minutes now metered */
-    async function meter(t, row, { final = false } = {}) {
-        if (row.started_at == null || !row.machine) return row.metered_minutes || 0;
-        const secs = store.deskSeconds(row, now());
-        const whole = Math.floor(secs / 60);
-        const readings = [];
-        const one = (n, quantity) => {
-            const key = `run:${row.id}:${n}`;
-            return { id: key, idempotency_key: key, service: usage.SERVICE, operation: row.kind === 'desktop' ? OPERATION_DESKTOP : OPERATION, unit: 's', quantity,
-                at: new Date(row.started_at + n * 60_000).toISOString(), source: SOURCE, subject: row.owner, node: row.machine };
-        };
-        for (let n = row.metered_minutes || 0; n < whole; n++) readings.push(one(n, 60));
-        let metered = Math.max(row.metered_minutes || 0, whole);
-        const rest = Math.round((secs - whole * 60) * 10) / 10;
-        if (final && rest > 0 && metered === whole) { readings.push(one(whole, rest)); metered = whole + 1; }
-        if (readings.length) await usage.enqueue(t, readings, now());
-        return metered;
-    }
+    const meter = (t, row, opts) => meterSession(t, row, now(), opts);
 
     // ── create, act, finish ───────────────────────────────────────────────────────────────────────────────────
     /** A new session is an admission: pending in the drain (server/drain.js) until its row is written or refused. */
@@ -1128,4 +1162,4 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     };
 }
 
-module.exports = { createSessions, SessionError, frameOf, OPERATION, OPERATION_DESKTOP, SOURCE };
+module.exports = { createSessions, SessionError, frameOf, endOpenOf, meterSession, OPERATION, OPERATION_DESKTOP, SOURCE };

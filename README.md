@@ -236,14 +236,20 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   statement, 50 rows at a time, safe to stop and run again) are for the operator to run by hand.
 - **A deleted account's jobs.** The job stays as the project's record, with the requester `user:deleted`, but its
   `args` (what the person sent, input refs included) do not: an ended job loses all of them, short ones too, in the
-  erasure itself. A queued job was never sent: the erasure ends it `cancelled` (a start wait holding it ends too) and
-  its `args` go with the ended ones, so it is never sent after the person is gone. One placed or running keeps them,
+  erasure itself. A queued job was never sent: the erasure ends it `cancelled` (a start wait holding it ends too), with
+  its `run.job.cancelled`, the agent step's end and the stream's `end`, and its `args` go with the ended ones, so it is
+  never sent after the person is gone. A job submitted for the person in the hour after the erasure (under a delegation
+  Run cached before it) is `403 project.not_delegated` (`server/jobs/erased-subjects.js`). One placed or running keeps them,
   since a node may need them, and loses them on the first sweep after it ends (every 10 minutes,
   `server/jobs/args-end.js`; jobs tombstoned earlier are found the same way). `args_ended` is then `"erased"`, and a
   repeat of the job's idempotency key is `409 run.idempotency.conflict`.
-- **A deleted account's desktops.** A session is erased with the account, except a desktop whose money Billing has
-  not settled yet (`billing_state` quoted or held): its row stays, so the minutes used are still charged and the hold
-  given back (`server/sessions/billing.js` settles from that row). Scoped deletion's `all` keeps the same rows.
+- **A deleted account's sessions and desktops.** Every open one ends in the erasure, without saving its sign-ins, so
+  nothing is placed, started, extended, metered or saved for the person afterwards; a desk on a machine is closed by
+  the desk cleanup lane. The rows are erased, except a desktop whose money Billing has not settled yet (`billing_state`
+  quoted or held) or whose desk Bot may still hold: that row keeps only what settling and closing need (its timeline,
+  fill requests and shares go), so the minutes it ran are charged and the rest of the hold given back
+  (`server/sessions/billing.js` settles from it), and the deleted accounts' sweep removes it once both are done.
+  Scoped deletion's `all` keeps the same rows.
 - **Cancelling.** A **queued** job was never sent anywhere: cancelled at once (`exit` stays null, usage stays 0). A
   **placed or running** job may be on a node this instant, so it is marked `cancel_requested`, Bot is asked for its
   `job_cancel` (once per job — Bot repeats it on every reconnect until the job ends — and the poller retries the

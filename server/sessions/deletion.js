@@ -34,7 +34,7 @@ const FORMS = {
 };
 const DELETED = 'deleted by its person';
 // The row may go: the session has ended, Bot no longer holds its desk, and Billing has settled (or never had) its money.
-const ERASABLE = `state = 'ended' AND desk_cleanup_after IS NULL AND ${accountData.SETTLED}`;
+const { ERASABLE } = accountData;
 
 class DeletionError extends Error {
     constructor(status, code, detail) { super(detail); this.status = status; this.code = code; this.detail = detail; }
@@ -55,10 +55,11 @@ function parse(body) {
     return { scope: b.scope, target };
 }
 
-function createDeletion({ db, sessions, now = () => Date.now() }) {
+function createDeletion({ db, sessions, now = () => Date.now(), events = null, stream = null }) {
     // The account erase for `all` leaves run_sessions alone: this module erases the sessions it has stopped itself, and
-    // keeps the ones whose desk may still be on its machine (or that opened while it ran) until they are stopped.
-    const erasing = accountData.create({ db, keep: ['run_sessions'] });
+    // keeps the ones whose desk may still be on its machine (or that opened while it ran) until they are stopped. The
+    // queued jobs it ends get their run.job.cancelled and their stream's end (events, stream: the app's).
+    const erasing = accountData.create({ db, keep: ['run_sessions'], events, stream, now });
 
     function record(scope, target) {
         const erased = {};

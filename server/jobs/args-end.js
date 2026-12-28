@@ -116,13 +116,19 @@ async function eraseDeleted(db, { batch = BATCH, batches = 400 } = {}) {
     return rows;
 }
 
-/** Both sweeps every ten minutes, never two at once; one failing does not stop the other. → its timer, for clearInterval */
+/**
+ * Both sweeps every ten minutes, never two at once; one failing does not stop the other. The deleted accounts' sweep
+ * also removes the session rows an erasure kept once their money and desk are done, and the hour-old erased-account
+ * marks (server/account-data.js sweepErased()). → its timer, for clearInterval
+ */
 function start(db, { log = console } = {}) {
     let running = false;
     const timer = setInterval(async () => {
         if (running) return;
         running = true;
         try { await eraseDeleted(db); } catch (e) { log.warn(`[Run] deleted accounts' job arguments: ${e.code || e.message}`); }
+        // Required here: server/account-data.js requires this module.
+        try { await require('../account-data').sweepErased(db); } catch (e) { log.warn(`[Run] deleted accounts' kept sessions: ${e.code || e.message}`); }
         try { await sweep(db); } catch (e) { log.warn(`[Run] ended jobs' arguments: ${e.code || e.message}`); }
         running = false;
     }, EVERY_MS);

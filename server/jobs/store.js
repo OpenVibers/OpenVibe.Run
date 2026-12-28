@@ -23,6 +23,7 @@
 const contracts = require('openvibe-contracts');
 const { identity, ERASED } = require('./args-end');
 const startWaits = require('./start-waits');
+const erasedSubjects = require('./erased-subjects');
 const { fail, iso, readCursor, cursorOf, requirementsDefault, newJobId } = require('../util');
 
 // Run's own error code per platform.job-frame@1 job_exit reason (run.job-read-result@1 $defs.error).
@@ -122,8 +123,14 @@ function normalize(body, { projectId, requester, via = null, idempotencyKey, now
     };
 }
 
-/** Insert a new job. The same (project_id, idempotency_key) already there returns that row, created:false. */
+/**
+ * Insert a new job. The same (project_id, idempotency_key) already there returns that row, created:false. A job for a
+ * person whose account was erased in the last hour is refused (403 project.not_delegated): a delegation Run had cached
+ * before the erasure says nothing about a person who is gone (server/jobs/erased-subjects.js). Called in the
+ * submit's transaction, so the mark's lock is held until the row commits.
+ */
 async function put(db, row) {
+    if (await erasedSubjects.erased(db, row.requester)) fail(403, 'project.not_delegated', 'the person this job is for has deleted their account');
     const inserted = await db.maybe(
         `INSERT INTO run_jobs (id, project_id, requester, via, idempotency_key, class, job, ttl_ms, state, created_at, updated_at, wall_ms, usage_read, input_refs, starts_ms)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
@@ -281,8 +288,10 @@ async function cancel(db, id, projectId, at) {
  * Inside the account erasure's transaction (server/account-data.js): the queued jobs of these requesters end
  * `cancelled`, as cancel() ends one, and a start wait holding one ends with it. A queued job was never sent anywhere,
  * so nothing is left to send after the person is gone; a poller that read the row before this moved it finds it no
- * longer queued when it records the send, and asks the worker to stop it (server/jobs/poller.js placeOne()).
- * → rows ended
+ * longer queued when it records the send, and asks the worker to stop it (server/jobs/poller.js placeOne()). The
+ * caller writes each one's run.job.cancelled in the same transaction and tells the stream once it committed, as the
+ * cancel route does.
+ * → the rows ended
  */
 async function cancelQueuedOf(t, requesters, at) {
     const rows = await t.many(
@@ -290,7 +299,7 @@ async function cancelQueuedOf(t, requesters, at) {
          WHERE requester = ANY($1::text[]) AND state = 'queued' RETURNING *`,
         [requesters, at]);
     for (const row of rows) await startWaits.endHold(t, row, at);
-    return rows.length;
+    return rows;
 }
 
 /**
