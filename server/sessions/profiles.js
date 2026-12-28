@@ -1,7 +1,11 @@
 'use strict';
 const crypto = require('crypto');
 const { createStreamTickets } = require('../jobs/ticket');
+const erasedSubjects = require('../jobs/erased-subjects');
 const error = (status, message) => Object.assign(new Error(message), { status, code: 'run.profile.unavailable' });
+// A person whose account was erased (server/jobs/erased-subjects.js): nothing of theirs is saved again, not by a save
+// that read their session before the erasure, nor by a sign-out with a sign-in Run still takes.
+const gone = () => Object.assign(new Error('the person these sign-ins are for has deleted their account'), { status: 403, code: 'run.session.account_deleted' });
 function createProfiles({ config, db, now = Date.now, log = console }) {
     const tickets = createStreamTickets({ config, log, now });
     tickets.start();
@@ -29,6 +33,8 @@ function createProfiles({ config, db, now = Date.now, log = console }) {
     }
     async function write(owner, actor, value) {
         if (!value || !Array.isArray(value.cookies) || !Array.isArray(value.origins)) throw error(502, 'This computer could not save its sign-ins.');
+        // Read again right before the write: the answer it saves came from the machine after lock() looked.
+        if (await erasedSubjects.erased(db, owner)) throw gone();
         await db.exec(`INSERT INTO run_actor_profiles(owner,actor_id,sealed,updated_at) VALUES($1,$2,$3,$4)
             ON CONFLICT(owner,actor_id) DO UPDATE SET sealed=EXCLUDED.sealed,updated_at=EXCLUDED.updated_at`, [owner, actor, seal(owner, actor, value), now()]);
     }
@@ -45,8 +51,12 @@ function createProfiles({ config, db, now = Date.now, log = console }) {
         p.origins = p.origins.filter(o => { try { return !under(new URL(o.origin).hostname); } catch { return true; } });
         await write(owner, actor, p);
     }
+    // The mark's lock is taken shared first and held until this transaction ends, the machine's answer included: an
+    // erasure of the owner (server/account-data.js) waits for a save already under way and then removes what it wrote,
+    // and one that runs first leaves its mark, so nothing, not even an empty row, is written for the owner after it.
     async function lock(owner, actor, fn) {
         return db.tx(async t => {
+            if (await erasedSubjects.erased(t, owner)) throw gone();
             await t.exec('INSERT INTO run_actor_profiles(owner,actor_id,updated_at) VALUES($1,$2,$3) ON CONFLICT DO NOTHING', [owner, actor, now()]);
             await t.one('SELECT actor_id FROM run_actor_profiles WHERE owner=$1 AND actor_id=$2 FOR UPDATE', [owner, actor]);
             return fn(t);

@@ -243,14 +243,20 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   before, or by a service naming them) is `403 run.session.account_deleted` (`server/jobs/erased-subjects.js`). One placed or running keeps them,
   since a node may need them, and loses them on the first sweep after it ends (every 10 minutes,
   `server/jobs/args-end.js`; jobs tombstoned earlier are found the same way). `args_ended` is then `"erased"`, and a
-  repeat of the job's idempotency key is `409 run.idempotency.conflict`.
+  repeat of the job's idempotency key is `409 run.idempotency.conflict`. A placed one its node refuses before it
+  starts (`not_ready`, `shutting_down`) is not queued again for another node: it ends `cancelled`, as does a queued one
+  an earlier release tombstoned and left queued. Its reads and its `run.job.*` events show the requester as
+  `{ type: system, id: deleted }`, never a person.
 - **A deleted account's sessions and desktops.** Every open one ends in the erasure, without saving its sign-ins, so
   nothing is placed, started, extended, metered or saved for the person afterwards; a desk on a machine is closed by
   the desk cleanup lane. The rows are erased, except a desktop whose money Billing has not settled yet (`billing_state`
   quoted or held) or whose desk Bot may still hold: that row keeps only what settling and closing need (its timeline,
   fill requests and shares go), so the minutes it ran are charged and the rest of the hold given back
-  (`server/sessions/billing.js` settles from it), and the deleted accounts' sweep removes it once both are done.
-  Scoped deletion's `all` keeps the same rows.
+  (`server/sessions/billing.js` settles from it), and the deleted accounts' sweep removes it once both are done. Once
+  its desk is closed and its hold is not one to ask for again (not quoted), its owner becomes `user:deleted`. A desktop
+  whose settle Billing left `unresolved` keeps its row, with Billing's answer, for good, owned by no one. Scoped deletion
+  keeps the same rows (an unresolved one counted under `retained`). No sign-in is saved for the person after the
+  erasure: a save under way when it started is removed with it, and a later one is `403 run.session.account_deleted`.
 - **Cancelling.** A **queued** job was never sent anywhere: cancelled at once (`exit` stays null, usage stays 0). A
   **placed or running** job may be on a node this instant, so it is marked `cancel_requested`, Bot is asked for its
   `job_cancel` (once per job — Bot repeats it on every reconnect until the job ends — and the poller retries the

@@ -38,6 +38,12 @@ const ERROR_OF_EXIT = {
 const UNPLACEABLE_DETAIL = 'No computer was free for this job in the time it had. Try again in a while.';
 const END_STATES = ['succeeded', 'failed', 'cancelled', 'expired'];
 const isEndState = (state) => END_STATES.includes(state);
+// The requester of a job whose person's account was erased (server/account-data.js): the project's record of the work
+// stays, nothing of it is sent to a node again. It names no one, so it is no subject-ref@1 either: the job's read and
+// its run.job.* events show it as the principal system:deleted (toJob), never a person, so a job that was placed or
+// running at the erasure still mirrors its start, ends with its meter and event, and leaves the project's list readable.
+const DELETED = 'user:deleted';
+const deletedRef = () => ({ type: 'system', id: 'deleted' });
 
 // The keys of platform.job@1 — the frame body of the job, and nothing Run keeps beside it.
 const FRAME_KEYS = ['id', 'class', 'artifact', 'args', 'ttl_ms', 'limits', 'net', 'inputs'];
@@ -305,7 +311,10 @@ async function cancelQueuedOf(t, requesters, at) {
 /**
  * Put a placed job back in the queue after its worker refused it before it started (not_ready, shutting_down):
  * placement, timings, meter and placed_at are cleared, so the row reads as queued again. Only a row that never
- * started, read no usage and has no cancel pending moves. → the row, or null.
+ * started, read no usage and has no cancel pending moves, and never one whose person's account was erased (requester
+ * DELETED): the erasure ended their queued jobs and left a placed one only because a node may be running it, so a node
+ * refusing it ends it (server/jobs/poller.js) rather than queueing it, its arguments still in the row, for another
+ * node. → the row, or null.
  */
 async function requeue(db, id, at) {
     return db.maybe(
@@ -315,8 +324,8 @@ async function requeue(db, id, at) {
                 placement_line = NULL, placement_option_key = NULL, placement_step_kind = NULL, placement_explain = NULL,
                 job = job - 'placed_at', updated_at = $2
          WHERE id = $1 AND state IN ('placed', 'running') AND started_ms IS NULL AND usage_read = 0
-           AND COALESCE(job->>'cancel_requested', 'false') <> 'true' RETURNING *`,
-        [id, at]);
+           AND COALESCE(job->>'cancel_requested', 'false') <> 'true' AND requester <> $3 RETURNING *`,
+        [id, at, DELETED]);
 }
 
 // The state a mirror leaves the row in, written once and used by every column, so each column is judged by the
@@ -408,7 +417,7 @@ function toJob(row) {
     const job = obj(row.job);
     const state = row.state;
     const wallMs = Number(row.wall_ms || 0);
-    const requester = contracts.ids.parseSubject(String(row.requester));
+    const requester = row.requester === DELETED ? deletedRef() : contracts.ids.parseSubject(String(row.requester));
     return {
         id: row.id,
         project_id: row.project_id,
@@ -451,4 +460,5 @@ module.exports = {
     put, mint, byKey, get, getMany, getOwn, list, adminList, cancel, cancelQueuedOf, requeue, mirror, settle, toJob, readResult, frameOf,
     // The poller's reads (waiting → placed → active → ended).
     waiting, active, trackedOpen, dueTtl,
+    DELETED,
 };

@@ -259,7 +259,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         let out;
         try {
             out = await db.tx(async (t) => {
-                // A person whose account was erased in the last hour gets no new session: their sign-in Network signed
+                // A person whose account was erased in the last two hours gets no new session: their sign-in Network signed
                 // before the deletion is still within its lifetime, and a service naming them is not checked with
                 // Network at all. The mark's shared lock is held until this row commits, so an erasure either ends the
                 // row written here (endOpenOf) or runs first and this insert is refused (server/jobs/erased-subjects.js).

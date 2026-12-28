@@ -118,8 +118,8 @@ async function eraseDeleted(db, { batch = BATCH, batches = 400 } = {}) {
 
 /**
  * Both sweeps every ten minutes, never two at once; one failing does not stop the other. The deleted accounts' sweep
- * also removes the session rows an erasure kept once their money and desk are done, and the hour-old erased-account
- * marks (server/account-data.js sweepErased()). → its timer, for clearInterval
+ * also removes the session rows an erasure kept once their money and desk are done (and the owner of one kept for its
+ * money alone), and the erased-account marks older than two hours (server/account-data.js sweepErased()). → its timer, for clearInterval
  */
 function start(db, { log = console } = {}) {
     let running = false;

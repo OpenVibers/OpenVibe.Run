@@ -19,8 +19,10 @@
  * it. For `all`, a session opened after the deletion stopped the others is held the same way (reason `open`). A desktop
  * whose money Billing has not settled yet (billing_state quoted or held, server/sessions/billing.js) keeps its row too
  * (reason `billing`): settleDue retries the settle or release from that row, and erasing it would leave the minutes
- * used uncharged and the person's hold never given back. Desk time already queued for Billing stays, as with account
- * deletion: it is the money record.
+ * used uncharged and the person's hold never given back. One whose settle Billing left unresolved keeps its row for good,
+ * with Billing's answer, as the money record an operator reconciles from: it is counted under `retained`
+ * (run_sessions_unresolved), not `held`, since no later request can finish it, and what it said about the task is
+ * cleared. Desk time already queued for Billing stays, as with account deletion: it is the money record.
  */
 const crypto = require('crypto');
 const accountData = require('../account-data');
@@ -34,7 +36,7 @@ const FORMS = {
 };
 const DELETED = 'deleted by its person';
 // The row may go: the session has ended, Bot no longer holds its desk, and Billing has settled (or never had) its money.
-const { ERASABLE } = accountData;
+const { ERASABLE, CLEARED } = accountData;
 
 class DeletionError extends Error {
     constructor(status, code, detail) { super(detail); this.status = status; this.code = code; this.detail = detail; }
@@ -85,7 +87,12 @@ function createDeletion({ db, sessions, now = () => Date.now(), events = null, s
         const gone = await db.exec(`DELETE FROM run_sessions WHERE id = $1 AND owner = $2 AND ${ERASABLE}`, [row.id, row.owner]);
         if (gone) { rec.add('run_sessions', gone); return; }
         // Not erased: held while its desk cleanup is due or its money unsettled, unless another request erased it meanwhile.
-        const kept = await db.maybe('SELECT state, desk_cleanup_after FROM run_sessions WHERE id = $1', [row.id]);
+        const kept = await db.maybe('SELECT state, desk_cleanup_after, billing_state FROM run_sessions WHERE id = $1', [row.id]);
+        if (kept && kept.state === 'ended' && kept.desk_cleanup_after == null && kept.billing_state === 'unresolved') {
+            await db.exec(`UPDATE run_sessions SET ${CLEARED} WHERE id = $1 AND owner = $2`, [row.id, row.owner]);
+            rec.retained.run_sessions_unresolved = (rec.retained.run_sessions_unresolved || 0) + 1;
+            return;
+        }
         if (kept) rec.held.push({ session_id: row.id, reason: kept.state === 'ended' && kept.desk_cleanup_after == null ? 'billing' : 'desk_cleanup' });
     }
 

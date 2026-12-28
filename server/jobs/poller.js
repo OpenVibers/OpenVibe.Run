@@ -145,6 +145,10 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         return row;
     }
 
+    /** A job whose person's account was erased and that no node runs: it ends cancelled, with its event. */
+    const endForGone = (row, at) => end(row, at, { state: 'cancelled', exit: row.node_id ? 'cancelled' : null })
+        .then((s) => note(row.id, s.row ? s.row.state : 'gone', { changed: s.changed, reason: 'account_erased' }));
+
     const fail = (row, at, errorCode, detail) => end(row, at, { state: 'failed', errorCode, errorDetail: detail ? String(detail).slice(0, 1024) : null })
         .then((s) => note(row.id, 'failed', { changed: s.changed, error: errorCode }));
 
@@ -302,6 +306,9 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         // below still covers an end that lands while the frame is in flight.
         const current = await store.get(db, row.id);
         if (!current || current.state !== 'queued') return note(row.id, current ? current.state : 'gone', { reason: 'ended_before_send' });
+        // A queued job whose person's account was erased: the erasure ends those cancelled, but one the release before
+        // it tombstoned and left queued is still here. It is never sent for a person who is gone.
+        if (current.requester === store.DELETED) return endForGone(current, at);
         // Run's own clock at the send: where a provider job's observed duration starts.
         const sentAt = toProvider ? now() : at;
         let sent;
@@ -473,6 +480,10 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
                 stream.state(row.id, 'queued', at);
                 return note(row.id, 'queued', { requeued: true, fault: b.fault_code });
             }
+            // requeue() never queues a job whose person's account was erased, read in its own statement (the erasure
+            // may have tombstoned it after this page was read): no node ran it, so it ends cancelled, sent nowhere else.
+            const current = await store.get(db, row.id);
+            if (current && current.requester === store.DELETED && !END_STATES.has(current.state)) return endForGone(current, at);
         }
 
         if (moved && END_STATES.has(moved)) {

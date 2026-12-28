@@ -209,6 +209,70 @@ function fakeDesks() {
             assert.strictEqual(await row(s.id), null, 'no row of the person is kept after its money is settled');
         });
 
+        await check("a desktop whose settle Billing left unresolved keeps its row and Billing's answer through the erasure and every sweep, naming no one", async () => {
+            const cy = ids.newId('user');
+            const s = await open(cy);
+            assert.deepStrictEqual([s.state, s.billing_state], ['running', 'held'], 'set-up: a desktop running on a hold');
+            // Billing closed the hold on its side: the settle is answered 409, kept unresolved with that answer.
+            (await holdOf(s.id)).status = 'released';
+            t.clock.offset += 30_000;
+            await sessions.finish(await sessions.get(s.id), 'ended', 'done');
+            await sessions.deskCleanups();
+            const before = await row(s.id);
+            assert.deepStrictEqual([before.state, before.billing_state, before.desk_cleanup_after], ['ended', 'unresolved', null], 'set-up: unresolved, its desk closed');
+            assert.ok(before.billing_receipt, "set-up: Billing's answer is on the row");
+            const counts = await accountData().erase([cy]);
+            assert.strictEqual(counts.retained.run_sessions, 1, `kept for its money: ${JSON.stringify(counts)}`);
+            const kept = await row(s.id);
+            assert.ok(kept, 'the erasure keeps the money record');
+            assert.deepStrictEqual([kept.billing_state, kept.billing_hold_id, kept.billing_hour_nano, kept.billing_hold_nano],
+                [before.billing_state, before.billing_hold_id, before.billing_hour_nano, before.billing_hold_nano], 'with what was held and asked');
+            assert.deepStrictEqual(kept.billing_receipt, before.billing_receipt, "and Billing's answer");
+            assert.strictEqual(kept.owner, 'user:deleted', 'it leads to no one');
+            assert.strictEqual((await sweepErased(t.db, { now: now() })).sessions, 0, 'the sweep keeps it');
+            t.clock.offset += 24 * 3600_000;
+            await sessions.tick();
+            assert.strictEqual((await sweepErased(t.db, { now: now() })).sessions, 0, 'a day later too');
+            assert.ok(await row(s.id), 'still there');
+            assert.strictEqual(Number(await t.db.value('SELECT count(*) FROM run_sessions WHERE owner = $1', [`user:${cy}`])), 0, 'no row names the person');
+        });
+
+        await check('a desktop whose settle Billing has not taken yet is kept for its money without its owner, then settled and swept', async () => {
+            const dee = ids.newId('user');
+            const s = await open(dee);
+            // Ended by its person; Billing's settle did not get through, so it waits its turn, the hold still to settle.
+            await t.db.exec("UPDATE run_sessions SET state = 'ended', ended_at = $2, end_reason = 'ended', billing_retry_at = $3 WHERE id = $1", [s.id, now(), now() + 60_000]);
+            await sessions.tick();
+            await sessions.deskCleanups();
+            const before = await row(s.id);
+            assert.deepStrictEqual([before.state, before.billing_state, before.desk_cleanup_after], ['ended', 'held', null], 'set-up: its settle is still to do, its desk closed');
+            await accountData().erase([dee]);
+            assert.strictEqual((await row(s.id)).owner, 'user:deleted', 'the erasure leaves it no owner: settling goes by the hold alone');
+            assert.strictEqual((await sweepErased(t.db, { now: now() })).sessions, 0, 'kept while Billing has not settled it');
+            assert.strictEqual(Number(await t.db.value('SELECT count(*) FROM run_sessions WHERE owner = $1', [`user:${dee}`])), 0, 'no row names the person while it waits');
+            t.clock.offset += 61_000;
+            await sessions.tick();
+            assert.strictEqual((await row(s.id)).billing_state, 'settled', 'Billing settled it from the ownerless row');
+            assert.strictEqual((await holdOf(s.id)).status, 'settled');
+            assert.strictEqual((await sweepErased(t.db, { now: now() })).sessions, 1, 'then the sweep removes it');
+        });
+
+        await check("a person's own deletion of a desktop Billing left unresolved keeps its money record, counted as retained, not held for ever", async () => {
+            const eve = ids.newId('user');
+            const s = await open(eve);
+            (await holdOf(s.id)).status = 'released';
+            await t.db.exec("UPDATE run_sessions SET task_origins = '[\"https://eve.example\"]'::jsonb, task_id = $2 WHERE id = $1", [s.id, ids.newId('task')]);
+            await sessions.finish(await sessions.get(s.id), 'ended', 'done');
+            await sessions.deskCleanups();
+            assert.strictEqual((await row(s.id)).billing_state, 'unresolved', 'set-up: unresolved');
+            const deletion = require('../server/sessions/deletion').createDeletion({ db: t.db, sessions, now, events, stream });
+            const rec = await deletion.run(`user:${eve}`, { scope: 'session', session_id: s.id });
+            const kept = await row(s.id);
+            assert.ok(kept && kept.billing_receipt, "Billing's answer stays");
+            assert.deepStrictEqual([kept.task_origins, kept.task_id], [null, null], 'what it said about the task is gone');
+            assert.deepStrictEqual([rec.complete, rec.held, rec.retained.run_sessions_unresolved], [true, [], 1], JSON.stringify(rec));
+        });
+
         await check("an erased account's queued job ends with run.job.cancelled, its agent step's end and its stream's end", async () => {
             const ada = ids.newId('user');
             const P = ids.newId('project');

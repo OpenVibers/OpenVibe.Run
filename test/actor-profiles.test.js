@@ -46,5 +46,37 @@ const { boot, check, done } = require('./helpers/app');
             assert.deepEqual(browsers.get(three.desk).cookies.map(c => c.domain), ['b.example']);
             await sessions.finish(three, 'ended');
         });
+        await check("an erased person's sign-ins are never saved again: not by a save that read their session before, nor by their still-valid sign-in", async () => {
+            const ada = 'user:' + ids.newId('user');
+            const r = await sessions.create(ada, 'service:actor', { kind: 'browser' }, { template: 'kept-browser', actor });
+            await sessions.tick();
+            const running = await sessions.get(r.row.id);
+            assert.equal(running.state, 'running', 'set-up: her browser runs');
+            browsers.set(running.desk, { cookies: [{ name: 'login', value: 'synthetic-signin-ada', domain: 'ada.example', path: '/' }], origins: [] });
+            const rows = () => t.db.value('SELECT count(*)::int FROM run_actor_profiles WHERE owner = $1', [ada]).then(Number);
+            const { events, stream, outbox } = t.app.locals;
+            const erasure = require('../server/account-data').create({ db: t.db, log: { log() {}, warn() {}, error() {} }, events, stream, outbox });
+            // The renewal lane read her running session; her account is erased before its save runs.
+            const stale = { ...running };
+            await erasure.erase([ada.slice(5)]);
+            assert.equal(await rows(), 0, 'set-up: the erasure left nothing');
+            await sessions.saveProfile(stale).catch((e) => assert.equal(e.code, 'run.session.account_deleted'));
+            assert.equal(await rows(), 0, 'the late save writes no row for her, not even an empty one');
+            // A sign-out with her sign-in, which Run still takes for up to an hour, writes nothing either.
+            await assert.rejects(() => sessions.signOut(ada, actor, 'ada.example'), (e) => e.status === 403 && e.code === 'run.session.account_deleted');
+            assert.deepEqual(await sessions.profileSites(ada, actor), { sites: [] }, 'her saved sites are gone');
+            assert.equal(await rows(), 0, 'no row names her after the erasure');
+            // A save that held its lock before the erasure took its own: what it wrote goes with the erasure.
+            const bo = 'user:' + ids.newId('user');
+            const his = await sessions.create(bo, 'service:actor', { kind: 'browser' }, { template: 'kept-browser', actor });
+            await sessions.tick();
+            const hisRow = await sessions.get(his.row.id);
+            browsers.set(hisRow.desk, { cookies: [{ name: 'login', value: 'synthetic-signin-bo', domain: 'bo.example', path: '/' }], origins: [] });
+            await sessions.saveProfile(hisRow);
+            assert.equal(Number(await t.db.value('SELECT count(*)::int FROM run_actor_profiles WHERE owner = $1 AND sealed IS NOT NULL', [bo])), 1, 'set-up: his save committed');
+            const counts = await erasure.erase([bo.slice(5)]);
+            assert.ok(counts.erased.run_actor_profiles >= 1, JSON.stringify(counts));
+            assert.equal(Number(await t.db.value('SELECT count(*)::int FROM run_actor_profiles WHERE owner = $1', [bo])), 0, 'his sign-ins left with him');
+        });
     } finally { await t.close(); }
 })().then(done).catch(e => { console.error(e); process.exit(1); });
