@@ -96,6 +96,9 @@ function createApp(opts = {}) {
     const races = opts.races || require('./races/service').createRaces({
         config, db, jobs: require('./jobs/store'), events, stream, bench, now, log, drain,
     });
+    // Creation workflow starts (plan new 337): one Writer run from a filled-in form, off unless RUN_WORKFLOW_STARTS.
+    // A start is new work, so it passes the same drain gate as the job, session and race routes.
+    const starts = require('./plays/start').createWorkflowStarts({ config, db, jobs: require('./jobs/store'), events, stream, now, log, drain });
     // A person's own creation workflows (plan new 337): reviewed like OpenVibe's, kept for them when they pass. Off
     // unless RUN_WORKFLOW_SUBMISSIONS is on.
     const submissions = require('./plays/submissions').createWorkflowSubmissions({ config, db, now });
@@ -202,6 +205,7 @@ function createApp(opts = {}) {
             deletion: config.sessions.deletionEnabled ? require('./sessions/deletion').createDeletion({ db, sessions, now }) : null,
         }),
         require('./api/races').racesRouter({ races, apiAuth }),
+        require('./api/workflows').workflowsRouter({ starts, apiAuth }),
         require('./api/workflow-submissions').workflowSubmissionsRouter({ submissions, apiAuth }),
         v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inputs, now, log, drain }));
 

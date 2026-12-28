@@ -30,13 +30,15 @@ async function rows(t, subject) {
 }
 
 async function closed() {
-    const t = await boot({ env: { OV_OAUTH_CLIENT_SECRET: 'run-test-secret' } });
+    // Workflow starts on: the two switches are separate, so starting a listed workflow never opens sending your own.
+    const t = await boot({ env: { OV_OAUTH_CLIENT_SECRET: 'run-test-secret', RUN_WORKFLOW_STARTS: 'on' } });
     try {
         const P = ids.newId('project');
         const ada = ids.newId('user');
         t.network.members.set(`${P} ${ada}`, { role: 'owner' });
         const as = { token: t.network.signService({ sub: 'svc:studio', cap: CAPS }), headers: { 'X-OV-Subject': ada, 'X-OV-Project': P } };
         await check('off by default: sending or listing is 404 and keeps nothing', async () => {
+            assert.deepStrictEqual(t.app.locals.config.workflows, { starts: true, submissions: false });
             const r = await t.call('POST', PATH, { body: mine(ada), ...as });
             assert.strictEqual(r.status, 404, r.text);
             assert.strictEqual(r.json.code, 'run.workflow_submissions_closed');
@@ -184,7 +186,7 @@ async function open() {
         });
 
         await check('switched off while running: the next send and list are 404 and keep nothing', async () => {
-            t.app.locals.config.workflowSubmissions = false;
+            t.app.locals.config.workflows.submissions = false;
             const r = await t.call('POST', PATH, { body: mine(ada, { play: { id: 'late' } }), ...as(ada, P) });
             assert.strictEqual(r.status, 404, r.text);
             assert.strictEqual((await t.call('GET', PATH, as(ada, P))).status, 404);

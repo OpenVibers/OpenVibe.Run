@@ -201,9 +201,14 @@ function loadConfig(env = process.env) {
             hashKey: env.RUN_RACE_HASH_KEY || env.OV_OAUTH_CLIENT_SECRET || 'run-race-development-key',
         },
 
-        // A person's own creation workflows (plan new 337, server/plays/submissions.js): POST /api/v1/workflows/submissions
-        // reviews one and keeps it when it passes, GET lists the person's own. Off unless RUN_WORKFLOW_SUBMISSIONS is on.
-        workflowSubmissions: bool(env.RUN_WORKFLOW_SUBMISSIONS),
+        // Creation workflows (plan new 337). starts (server/plays/start.js): POST /api/v1/workflows/:id/runs starts one, and
+        // the /workflows card shows its start call, only when RUN_WORKFLOW_STARTS is on. submissions
+        // (server/plays/submissions.js): POST /api/v1/workflows/submissions reviews a person's own and keeps it when it
+        // passes, GET lists the person's own, only when RUN_WORKFLOW_SUBMISSIONS is on. Both off by default.
+        workflows: {
+            starts: bool(env.RUN_WORKFLOW_STARTS),
+            submissions: bool(env.RUN_WORKFLOW_SUBMISSIONS),
+        },
 
         // The external managed-browser provider (plan T14 R4a, server/dispatch/browser-provider.js): class browser
         // jobs placed on a kind=provider offer named `browser-provider` go to its API instead of Bot. Off while

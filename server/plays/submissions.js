@@ -59,7 +59,7 @@ function ownIds() {
 }
 
 function createWorkflowSubmissions({ config, db, now = () => Date.now() }) {
-    const open = () => Boolean(config.workflowSubmissions);
+    const open = () => Boolean(config.workflows && config.workflows.submissions);
 
     function person(requester) {
         if (!open()) fail(404, 'run.workflow_submissions_closed', 'sending your own workflow is not open on this deployment');
