@@ -13,7 +13,7 @@ function gate() {
 (async () => {
     const machine = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2C';
     const leases = new Map(), requests = [], pauses = {};
-    let commandTransport = null, lostReply = null, cleanupOffline = false;
+    let commandTransport = null, lostReply = null, cleanupOffline = false, afterEnd = null;
     const endCalls = [];
     const through = async (options, send) => options?.dispatch ? (await options.dispatch(send)).response : send();
     const desks = {
@@ -39,7 +39,9 @@ function gate() {
         async end(host, desk) {
             endCalls.push(desk);
             if (cleanupOffline) throw new DeskError(503, 'run.session.bot_unavailable', 'cleanup offline', { retryable: true });
-            return leases.delete(desk) ? { ended: true, stopped: true } : null;
+            const ended = leases.delete(desk);
+            if (afterEnd) { const then = afterEnd; afterEnd = null; await then(desk); }   // Bot ended it; its reply is still on the way
+            return ended ? { ended: true, stopped: true } : null;
         },
         async act(host, desk, subject, command, options) {
             if (commandTransport) return commandTransport.act(host, desk, subject, command, options);
@@ -179,6 +181,26 @@ function gate() {
         assert.equal(running.desk, pending.desk);
         assert.equal(requests.filter(x => x === id).length, 1);
         await post('/end');
+    });
+
+    await check('a lease check while Stop closes the desk keeps the Stop, not "its machine no longer holds the desk"', async () => {
+        const { id, post } = await open();
+        await sessions.tick();
+        assert.equal((await sessions.get(id)).state, 'running');
+        // The tick's lease check runs after Bot ended the desk and before Stop wrote the session's end: it finds no lease.
+        let looked = 0;
+        const get = desks.get;
+        desks.get = async (host, desk) => { if (desk === (await sessions.get(id)).desk) looked++; return get(host, desk); };
+        afterEnd = async () => { t.clock.offset += 31_000; await sessions.tick(); };
+        let stopped;
+        try { stopped = await post('/end'); }
+        finally { desks.get = get; afterEnd = null; }
+        assert.equal(stopped.status, 200, stopped.text);
+        assert.equal(looked, 1, 'the lease check ran while the desk was being closed');
+        const row = await sessions.get(id);
+        assert.deepEqual([row.state, row.end_reason], ['ended', 'ended'], 'the Stop is how it ended, not a lost machine');
+        const ended = (await t.outboxRows('run.session.ended')).filter(e => e.payload.id === id);
+        assert.deepEqual(ended.map(e => e.payload.end.reason), ['ended'], 'one end, said once');
     });
 
     const until = async (condition) => {

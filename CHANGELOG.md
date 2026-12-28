@@ -135,6 +135,10 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Changed
 
+- A session Run is closing itself (Stop, its time, a Billing hold it could not keep) no longer ends as `host_lost`
+  when a lease check, a still or a command runs while the desk is being closed: that probe finds the lease gone because
+  of the close, and the close now writes how the session ended. Main's `sessions-desktop-billing` test failed on this
+  race under PostgreSQL.
 - Deleting an account now removes the arguments of the person's jobs, not only their name on them: an ended job
   loses every argument (short ones too, so no guessable hash is kept) in the erasure; a queued or running one keeps
   them until it ends, then the 10-minute sweep removes them, as it does for jobs tombstoned before this change
