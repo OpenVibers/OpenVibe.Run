@@ -873,8 +873,9 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     // The hosts a new session of `kind` from this person would go to now, by place()'s own rules: Bot's list for them,
     // online, sandboxed unless their own, not held by an unsettled rental, community only for a person who chose it, an
     // own machine only under a name none of their others shares (both of Bot's lists read, or no answer), and a
-    // machine that charges only while a start there can go ahead (billing quote: the person's own price when Billing
-    // already keeps their price-lock day, else today's public price, the most it can be; a free one needs no hold).
+    // machine that charges unless a start there surely waits (billing quote: Billing frozen or not set up; a free one
+    // needs no hold). Its price is today's public one, the most the person can pay (never exact above 0: their own is
+    // read only by a start, as its first read stores their price-lock day); one not read is listed unpriced, not open.
     // Reads only: no lease, no hold, no row, and nothing written at Billing. Nothing names another person's machine
     // (no id, no address, no owner, nothing about its other users): only the person's own machines carry their id and
     // their own name.
@@ -898,20 +899,20 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         }
         if (broker) hosts = await broker.available(hosts);
         if (!await placementChoices.allowsCommunity(subject)) hosts = hosts.filter((h) => h.trust !== 'community');
-        const free = { hour_nano: '0', exact: true, open: true, detail: null };
-        const pay = kind === 'desktop' && typeof money.quote === 'function' ? await money.quote(owner) : free;
+        const free = { hour_nano: '0', exact: true, open: true, hide: false, detail: null };
+        const pay = kind === 'desktop' && typeof money.quote === 'function' ? await money.quote() : free;
         const { usd } = require('./billing');
         const out = [];
         for (const h of hosts) {
             const charged = money.charged({ kind }, h);
-            // A priced start waits while Billing takes no hold; a free one (hour 0) takes none and starts.
-            if (charged && (pay.hour_nano == null || (pay.hour_nano !== '0' && !pay.open))) continue;
+            // A priced start surely waits while Billing is frozen or not set up; a free one (hour 0) takes no hold.
+            if (charged && pay.hour_nano !== '0' && pay.hide) continue;
             const hour = charged ? pay.hour_nano : '0';
             const cls = CLASS[h.trust];
             const name = cls === 'own' && typeof h.name === 'string' ? shownName(h.name) : '';
             out.push({ name: name || NAMES[cls] || 'Your computer', class: cls, ...(cls === 'own' ? { machine: h.machine_id } : {}),
                 free: Number(h.free) > 0, hour_nano: hour, exact: charged ? pay.exact : true,
-                price: hour === '0' ? 'free' : `up to ${usd(BigInt(hour))} an hour` });
+                price: hour == null ? 'price not known just now' : hour === '0' ? 'free' : `up to ${usd(BigInt(hour))} an hour` });
         }
         out.sort((a, b) => (RANK[a.class] - RANK[b.class]) || (Number(b.free) - Number(a.free)));
         return { kind, hosts: out, payments: { open: pay.open, detail: pay.detail } };

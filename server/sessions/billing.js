@@ -11,7 +11,7 @@
  * holds only: a hold already taken is kept alive, settled or released with the switch off too.
  *
  *   createDesktopBilling({ config, db, fetchImpl, now, log }) → { on, enabled, reachable, note, charged(row, host),
- *       hold(row), quote(owner), keepDue(lapse), settle(row), settleDue() }
+ *       hold(row), quote(), keepDue(lapse), settle(row), settleDue() }
  *
  * CONSENT. The person approves the most an hour they pay when they ask for the desktop (POST /sessions
  * ?approved_hour_nano=, their own token; kept in billing_max_hour_nano). Without it no desktop is placed on a machine
@@ -67,7 +67,7 @@ const holdNano = (ttlS, hour) => ceilDiv(BigInt(ttlS) * hour, 3600n);
 const usd = (nano) => `$${(Number(ceilDiv(nano, 10_000_000n)) / 100).toFixed(2)}`;
 /** What a person reads when a priced desktop cannot start now (GET /me/desk-hosts): such a desktop waits, never runs unpaid. */
 const CLOSED = 'Desktops on OpenVibe\'s machines cannot be paid for right now, so none starts there. Your own machines still work.';
-const UNREAD = 'OpenVibe could not read the price of a desktop on its machines just now, so none starts there yet. Try again shortly.';
+const UNREAD = 'OpenVibe could not read the price of a desktop on its machines just now, so it cannot say one starts there yet. Try again shortly.';
 const FROZEN = 'Paying at OpenVibe is paused just now, so no desktop starts on its machines until it resumes. Your own machines still work.';
 /** A price a person may approve: integer nano-USD an hour. */
 const validHour = (v) => typeof v === 'string' && NANO.test(v);
@@ -200,26 +200,11 @@ function createDesktopBilling({ config, db, fetchImpl = globalThis.fetch, now = 
         return 0n;
     }
 
-    /**
-     * The person's hour price for a desktop on OpenVibe's machines, as Billing's price book has it now. Billing stores the
-     * person's price-lock day the first time it is asked, so only a start (hold) asks first; a look (quote) asks only once
-     * Run's own record shows Billing has stored it. → { hour: BigInt } | { free } (paying is not open to them yet)
-     * | { failed: code }
-     */
-    async function priceOf(owner, then = 'the desktop waits') {
-        let book;
-        try { book = await call('GET', `/internal/credits/prices/${encodeURIComponent(bare(owner))}`); }
-        catch (e) { if (e.code === 'billing.not_enabled') return { free: true }; warn(`the price was not read (${e.code}); ${then}`); return { failed: e.code || 'billing.error' }; }
-        const price = ((book && Array.isArray(book.prices)) ? book.prices : []).find((p) => p && p.item === ITEM && p.kind === 'unit_price_nano' && p.unit === 'hour');
-        if (!price || !NANO.test(String(price.value))) { warn(`Billing's price book has no ${ITEM}`); return { failed: 'billing.price_missing' }; }
-        return { hour: big(price.value) };
-    }
-
     /** Today's public computer.hour (GET /api/v1/prices), which stores nothing: the most an hour costs anyone. */
     async function publicHour() {
         let book;
         try { book = await call('GET', '/api/v1/prices'); }
-        catch (e) { warn(`the public price book was not read (${e.code}); no priced desktop is offered`); return { failed: e.code || 'billing.error' }; }
+        catch (e) { warn(`the public price book was not read (${e.code}); a priced desktop is not shown as open`); return { failed: e.code || 'billing.error' }; }
         const price = ((book && Array.isArray(book.current)) ? book.current : []).find((p) => p && p.item === ITEM && p.kind === 'unit_price_nano' && p.unit === 'hour');
         if (!price || !NANO.test(String(price.value))) { warn(`Billing's public price book has no ${ITEM}`); return { failed: 'billing.price_missing' }; }
         return { hour: big(price.value) };
@@ -227,36 +212,36 @@ function createDesktopBilling({ config, db, fetchImpl = globalThis.fetch, now = 
 
     /**
      * What a desktop on OpenVibe's machines would ask of this person now, for GET /me/desk-hosts. Nothing is written,
-     * at Billing either: the person's own price (GET /internal/credits/prices/<usr_…>) stores their price-lock day the
-     * first time it is asked, so it is asked only when Run already holds a quote of theirs (billing_hour_nano on one
-     * of their sessions: written only after Billing answered that read, so Billing has stored their day, and Run sends
-     * no joined_at that could move it). Then the price is theirs, locked price included (exact). Before that, it is
-     * today's public price (GET /api/v1/prices), the most it can be: a lock only lowers it (not exact). Billing's
-     * freeze (GET /api/health) matters only to a price above 0: a free desktop takes no hold.
-     * → { hour_nano, exact, open, detail }
+     * at Billing either, so the person's own price is never read here: Billing's only reader of it
+     * (GET /internal/credits/prices/<usr_…>) stores their price-lock day when none is stored, and a quote Run kept from
+     * an earlier start is no proof one still is (an erased account loses it, and a lock taken outside Run leaves no
+     * quote here). What is read is today's public price (GET /api/v1/prices), the most a person can pay: a lock only
+     * lowers it, and a start while paying is not open to them yet is free (Billing says that only to a hold). So a price
+     * above 0 is never `exact`; 0 is, as nobody pays less. Billing's freeze (GET /api/health) matters only to a price
+     * above 0: a free desktop takes no hold.
+     * → { hour_nano, exact, open, hide, detail }
      *   hour_nano  integer nano-USD an hour as a string, or null when the price could not be read
-     *   exact      whether hour_nano is the person's own price at Billing, not the public bound
-     *   open       whether a start there can go ahead now: false while Billing is frozen or unread and the price is
-     *              above 0, or when the price itself was not read
-     * Either way a start while paying is not open to the person yet is free: Billing says that only to a hold.
+     *   exact      whether hour_nano is what the person pays: only when it is 0
+     *   open       whether a priced start there can go ahead now: false while Billing is frozen, unread or unset
+     *   hide       a priced start there surely waits (Billing frozen, or not set up), so such hosts are not offered; an
+     *              unread price or freeze is not known to stop one, so those hosts stay listed, with open false
      */
-    async function quote(owner) {
-        if (!on) return { hour_nano: '0', exact: true, open: true, detail: null };
-        if (!enabled) return { hour_nano: null, exact: false, open: false, detail: CLOSED };
-        const known = Boolean(owner) && Boolean(await db.maybe('SELECT 1 AS one FROM run_sessions WHERE owner = $1 AND billing_hour_nano IS NOT NULL LIMIT 1', [owner]));
+    async function quote() {
+        if (!on) return { hour_nano: '0', exact: true, open: true, hide: false, detail: null };
+        if (!enabled) return { hour_nano: null, exact: false, open: false, hide: true, detail: CLOSED };
         const [health, p] = await Promise.all([
-            call('GET', '/api/health').catch((e) => { warn(`Billing's freeze was not read (${e.code}); no priced desktop is offered`); return null; }),
-            known ? priceOf(owner, 'no priced desktop is offered') : publicHour(),
+            call('GET', '/api/health').catch((e) => { warn(`Billing's freeze was not read (${e.code}); a priced desktop is not shown as open`); return null; }),
+            publicHour(),
         ]);
-        if (p.failed) return { hour_nano: null, exact: false, open: false, detail: UNREAD };
-        const hour = p.free ? 0n : p.hour;
-        if (hour === 0n) return { hour_nano: '0', exact: true, open: true, detail: null };   // nobody pays less than nothing
+        if (p.failed) return { hour_nano: null, exact: false, open: false, hide: false, detail: UNREAD };
+        if (p.hour === 0n) return { hour_nano: '0', exact: true, open: true, hide: false, detail: null };   // nobody pays less than nothing
+        const hour = String(p.hour);
         if (!health || typeof health.frozen !== 'boolean') {
-            if (health) warn('Billing\'s health did not say whether it is frozen; no priced desktop is offered');
-            return { hour_nano: String(hour), exact: known, open: false, detail: UNREAD };
+            if (health) warn('Billing\'s health did not say whether it is frozen; a priced desktop is not shown as open');
+            return { hour_nano: hour, exact: false, open: false, hide: false, detail: UNREAD };
         }
-        if (health.frozen) return { hour_nano: String(hour), exact: known, open: false, detail: FROZEN };
-        return { hour_nano: String(hour), exact: known, open: true, detail: null };
+        if (health.frozen) return { hour_nano: hour, exact: false, open: false, hide: true, detail: FROZEN };
+        return { hour_nano: hour, exact: false, open: true, hide: false, detail: null };
     }
 
     /** Before a desk on OpenVibe's machines is leased → { ok } | { wait } | { skip } (not approved) | { end: reason }. */
@@ -275,10 +260,12 @@ function createDesktopBilling({ config, db, fetchImpl = globalThis.fetch, now = 
         if (cur.billing_state == null) {
             if (cur.billing_max_hour_nano == null) return { skip: true };
             const approved = big(cur.billing_max_hour_nano);
-            const p = await priceOf(cur.owner);
-            if (p.free) return { ok: true };
-            if (p.failed) return { wait: true };
-            const hour = p.hour;
+            let book;
+            try { book = await call('GET', `/internal/credits/prices/${encodeURIComponent(bare(cur.owner))}`); }
+            catch (e) { if (e.code === 'billing.not_enabled') return { ok: true }; warn(`the price was not read (${e.code}); the desktop waits`); return { wait: true }; }
+            const price = ((book && Array.isArray(book.prices)) ? book.prices : []).find((p) => p && p.item === ITEM && p.kind === 'unit_price_nano' && p.unit === 'hour');
+            if (!price || !NANO.test(String(price.value))) { warn(`Billing's price book has no ${ITEM}`); return { wait: true }; }
+            const hour = big(price.value);
             if (hour === 0n) return { ok: true };
             if (hour > approved) return { end: `A desktop on OpenVibe's machines now costs ${usd(hour)} an hour, more than the ${usd(approved)} you approved. Nothing was held or charged; approve the new price to start one.` };
             const max = holdNano(cur.ttl_s, hour);

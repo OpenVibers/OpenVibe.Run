@@ -12,9 +12,9 @@ const HOST = {
         class: { enum: ['own', 'official', 'shared'] },
         machine: { type: 'string', pattern: '^dev_[0-9A-HJKMNP-TV-Z]{26}$', description: 'Your own machines only: the id POST /api/v1/sessions takes as `machine`.' },
         free: { type: 'boolean', description: 'Whether it has room for one more of this kind now.' },
-        hour_nano: { type: 'string', pattern: '^[0-9]{1,18}$', description: 'The most an hour costs you there, in whole nano-USD: the unit of POST /api/v1/sessions?approved_hour_nano=. On OpenVibe\'s machines it is your own price (the lower of today\'s and the one on your price-lock day) once Billing keeps your price-lock day, and today\'s price before that, which is the most yours can be (see exact). A start while paying is not open to you yet is free. "0" is free.' },
-        exact: { type: 'boolean', description: 'Whether hour_nano is your own price, not today\'s public price as the most it can be: your own is read only once Billing keeps your price-lock day (after your first priced start), because the first read of it sets that day.' },
-        price: { type: 'string', description: 'The same price in words, e.g. "up to $0.10 an hour" or "free".' },
+        hour_nano: { type: ['string', 'null'], pattern: '^[0-9]{1,18}$', description: 'The most an hour costs you there, in whole nano-USD: the unit of POST /api/v1/sessions?approved_hour_nano=. On OpenVibe\'s machines it is today\'s public price, the most yours can be: your own (the lower of today\'s and the one on your price-lock day) is read only by a start, because Billing stores your price-lock day when it is first read, and a start while paying is not open to you yet is free. "0" is free. null when Billing\'s price could not be read just now (payments.open is then false).' },
+        exact: { type: 'boolean', description: 'Whether hour_nano is what you pay, not the most it can be: true only when it is "0".' },
+        price: { type: 'string', description: 'The same price in words, e.g. "up to $0.10 an hour", "free" or "price not known just now".' },
     },
 };
 
@@ -27,8 +27,8 @@ const PATHS = {
                 + '/api/v1/sessions (your own machines lending that kind, official hosts, community hosts only if you chose them), each with '
                 + 'its hour price, and whether a priced start can be paid now. Your own sign-in, or a first-party service holding '
                 + 'run.session.create and naming you in X-OV-Subject; a service naming nobody gets 403. Reading holds and changes nothing, '
-                + 'at Billing neither: your own price only once Billing keeps your price-lock day (its first read sets that day), the public price book before that. '
-                + 'A free desktop is listed while Billing is frozen: it takes no hold.',
+                + 'at Billing neither: the public price book, never your own price (Billing stores your price-lock day when it is first read). '
+                + 'A priced host is left out only while Billing is frozen or not set up; a free desktop is listed then too: it takes no hold.',
             tags: ['run.session'],
             'x-openvibe-capabilities': ['run.session.create'],
             security: [{ openvibeToken: ['run.session.create'] }],
@@ -42,7 +42,7 @@ const PATHS = {
                             kind: { enum: ['browser', 'desktop'] },
                             hosts: { type: 'array', items: HOST },
                             payments: { type: 'object', additionalProperties: false, required: ['open', 'detail'], properties: {
-                                open: { type: 'boolean', description: 'Whether a start on a machine that charges you can go ahead now: false while Billing is frozen or could not be read, unless the price is 0 (nothing is held).' },
+                                open: { type: 'boolean', description: 'Whether a start on a machine that charges you can go ahead now: false while Billing is frozen, not set up or could not be read, unless the price is 0 (nothing is held).' },
                                 detail: { type: ['string', 'null'], description: 'Why not, as Run would say it; null when open.' },
                             } },
                         },

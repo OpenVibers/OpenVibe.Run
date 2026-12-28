@@ -27,7 +27,8 @@ const CY = ids.newId('user');
 const CY_BOX = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2H';    // Cy's, lending both kinds, named "Cy box"
 const CY_TWIN = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2J';   // Cy's, browser desks only, named "cy  BOX": the same name
 const NEWCOMER = ids.newId('user');                  // no machine, never priced at Billing before
-const DOT = ids.newId('user');                       // no machine; priced before (a start), locked at 4¢
+const DOT = ids.newId('user');                       // no machine; priced before (a start, a quote kept here), then erased at Billing
+const EVE = ids.newId('user');                       // no machine; locked at 4¢ at Billing by another service, never here
 const HOUR = '100000000';                            // 10¢ an hour, in nano-USD
 
 /** Bot's GET /desk-hosts as Bot builds it: own machines only for their owner; a kind only where it is lent. */
@@ -182,11 +183,13 @@ const names = (r) => r.json.hosts.map((h) => h.name);
         } finally { billing.state.frozen = false; }
     });
 
-    await check('a Billing health that does not say whether it is frozen is no answer: no priced host, never "open"', async () => {
+    await check('a Billing health that does not say whether it is frozen is no answer: the priced host stays listed, never "open"', async () => {
         billing.state.health = { ok: true, service: 'billing' };
         try {
             const r = await read(t, 'desktop', as(t, ADA));
-            assert.deepStrictEqual(r.json.hosts.map((h) => h.class), ['own']);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.deepStrictEqual(r.json.hosts.filter((h) => h.class === 'official'), [{ name: 'OpenVibe machine', class: 'official', free: true, hour_nano: HOUR, exact: false, price: 'up to $0.10 an hour' }],
+                'a freeze not read is not a freeze known: the machine is not hidden as if it were');
             assert.strictEqual(r.json.payments.open, false);
             assert.match(r.json.payments.detail, /could not read the price/);
         } finally { billing.state.health = null; }
@@ -204,31 +207,44 @@ const names = (r) => r.json.hosts.map((h) => h.name);
         assert.deepStrictEqual(ok.json.hosts.filter((h) => h.class === 'own'), [], 'both lists read: "Cy box" shares its name with a browser-only machine, so it is not offered');
     });
 
-    await check('Billing not answering: the priced host is left out and payments say why', async () => {
+    await check('Billing not answering: the priced host stays listed without a price, never "open", and payments say why', async () => {
         billing.state.down = true;
         try {
             const r = await read(t, 'desktop', as(t, ADA));
-            assert.deepStrictEqual(r.json.hosts.map((h) => h.class), ['own']);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.deepStrictEqual(r.json.hosts.map((h) => h.class), ['own', 'official'], 'a price not read does not make the machine vanish');
+            assert.deepStrictEqual(r.json.hosts[1], { name: 'OpenVibe machine', class: 'official', free: true, hour_nano: null, exact: false, price: 'price not known just now' });
             assert.strictEqual(r.json.payments.open, false);
             assert.match(r.json.payments.detail, /could not read the price/);
         } finally { billing.state.down = false; }
     });
-    await check('a person Billing already keeps a price-lock day for sees their own price (4¢), read without a write; a newcomer still gets today\'s as the most', async () => {
-        // DOT started a priced desktop before: Run wrote its quote (billing_hour_nano) only after Billing answered their
-        // price, so Billing keeps their lock day, and reading it again stores nothing.
-        billing.locks.add(DOT);
-        billing.locked.set(DOT, '40000000');
+    await check('a quote Run kept is no proof Billing keeps the lock: after an erasure at Billing a look recreates nothing and asks no person\'s price', async () => {
+        // DOT started a priced desktop before, so Run kept its quote (billing_hour_nano); then DOT's account data was
+        // erased at Billing, which deletes price_locks (OpenVibe.Billing server/account-data.js), and not Run's row.
         await t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, billing_state, billing_hour_nano, billing_hold_nano)
             VALUES ($1, $2, 'desktop', 'ended', 1280, 800, 3600, 900, 'before', $3, $3, 'released', 40000000, 40000000)`, [`ses_${ids.newId('user').slice(4)}`, `user:${DOT}`, Date.now() - 86_400_000]);
+        billing.locks.delete(DOT);
         billing.calls.length = 0;
-        const [dot, fresh] = await Promise.all([read(t, 'desktop', as(t, DOT)), read(t, 'desktop', as(t, NEWCOMER))]);
+        const [dot, svc] = await Promise.all([read(t, 'desktop', as(t, DOT)), read(t, 'desktop', { cap: ['run.session.create'], sub: 'svc:computer', headers: { 'X-OV-Subject': DOT } })]);
         assert.strictEqual(dot.status, 200, dot.text);
-        assert.deepStrictEqual(dot.json.hosts, [{ name: 'OpenVibe machine', class: 'official', free: true, hour_nano: '40000000', exact: true, price: 'up to $0.04 an hour' }], 'their locked price, not today\'s 10¢');
-        assert.deepStrictEqual(fresh.json.hosts.map((h) => [h.hour_nano, h.exact]), [[HOUR, false]], 'never priced: the public bound, and it says so');
-        assert.deepStrictEqual(billing.calls.filter((c) => c[1].startsWith('/internal/')).map((c) => c.join(' ')), [`GET /internal/credits/prices/${DOT}`], 'only the person whose lock Billing keeps is asked their own price');
-        assert.deepStrictEqual([...billing.locks], [DOT], 'no lock day stored for anyone new');
-        const svc = await read(t, 'desktop', { cap: ['run.session.create'], sub: 'svc:computer', headers: { 'X-OV-Subject': DOT } });
+        assert.deepStrictEqual(billing.calls.filter((c) => c[1].startsWith('/internal/')), [], 'Billing\'s personal price reader (which stores a lock) is never called by a look');
+        assert.deepStrictEqual([...billing.locks], [], 'no erased price-lock day is recreated');
+        assert.deepStrictEqual(dot.json.hosts, [{ name: 'OpenVibe machine', class: 'official', free: true, hour_nano: HOUR, exact: false, price: 'up to $0.10 an hour' }], 'today\'s price, the most DOT can pay');
         assert.deepStrictEqual(svc.json, dot.json, 'the same for a service acting for them');
+    });
+
+    await check('a price above 0 is never called exact: a lock taken outside Run, or paying not open to the person, can only make it less', async () => {
+        // EVE's lock (4¢) was set by another service; Billing does not say to a reader who is outside its rollout (only
+        // a hold answers billing.not_enabled, and that start is free). Either way 10¢ is the most, not what they pay.
+        billing.locks.add(EVE);
+        billing.locked.set(EVE, '40000000');
+        billing.calls.length = 0;
+        for (const who of [EVE, DOT, ADA]) {
+            const r = await read(t, 'desktop', as(t, who));
+            assert.deepStrictEqual(r.json.hosts.filter((h) => h.class === 'official').map((h) => [h.hour_nano, h.exact, h.price]), [[HOUR, false, 'up to $0.10 an hour']], who);
+        }
+        assert.deepStrictEqual(billing.calls.filter((c) => c[1].startsWith('/internal/')), [], 'no person\'s own price read');
+        assert.deepStrictEqual([...billing.locks], [EVE], 'EVE\'s lock is left as it was');
     });
 
     await check('a desktop that costs nothing today still starts while Billing is frozen (no hold), so it is listed free', async () => {

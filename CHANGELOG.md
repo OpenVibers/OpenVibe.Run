@@ -17,12 +17,13 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 - Which machines would lend you a desk, and for how much: `GET /api/v1/me/desk-hosts?kind=browser|desktop` lists the
   hosts a new session of that kind would go to now (your own machines lending it, official hosts, community hosts if
   you chose them), each with its name, class, room yes or no and the most an hour costs you there (`hour_nano`, the
-  unit of `approved_hour_nano`, and in words; `exact` when it is your own price), plus whether Billing takes a priced
-  desktop's hold now (not while it is frozen; a free desktop needs none and stays listed). Your sign-in or a service
+  unit of `approved_hour_nano`, and in words; `exact` only when it is 0), plus whether Billing takes a priced
+  desktop's hold now (not while it is frozen; a free desktop needs none and stays listed; a price Run could not read
+  leaves the host listed with `hour_nano: null`, not open). Your sign-in or a service
   acting for you with `run.session.create`; a service naming nobody is 403; Bot not answering either of its lists is
-  503, a 404 or a reply without a host list is 502. Read only, at Billing too: your own price (a locked one included)
-  only once Run holds a quote of yours, so Billing already keeps your price-lock day; before that the public price book,
-  never your own price, whose first read sets that day. Nothing names another person's machine. Local OpenAPI entry until openvibe-contracts has the route.
+  503, a 404 or a reply without a host list is 502. Read only, at Billing too: the public price book, the most you can pay,
+  never your own price, whose read stores your price-lock day (a quote Run kept is no proof Billing still has one: an
+  erased account loses it). Nothing names another person's machine. Local OpenAPI entry until openvibe-contracts has the route.
 - Contributor terms offer only your own machines (follow-up of plan new 339): `PUT /api/v1/me/contributor` with
   `enabled: true` checks each listed machine against Network's internal list of user-owned machines, the list job
   placement reads, read afresh. A machine that is not yours is 422 `run.contributor.not_your_machine`, naming the
