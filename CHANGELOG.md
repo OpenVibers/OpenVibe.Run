@@ -4,6 +4,14 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ## Unreleased
 
+### Fixed
+
+- Job polling rotates through bounded queued and active batches so older unplaceable or running jobs cannot hide
+  later jobs. Output cursors, delivered cancels and consecutive missing-job counts survive between pages.
+- Large job-output bursts are split into complete Unicode-safe stream events instead of losing everything after
+  65,536 characters. A reconnect cursor ahead of a restarted or reclaimed stream replays its retained events,
+  including the seeded state and terminal end.
+
 ### Added
 
 - Contributor terms offer only your own machines (follow-up of plan new 339): `PUT /api/v1/me/contributor` with

@@ -369,6 +369,17 @@ async function checks(t) {
         assert.strictEqual(await behind.waitForClose(5000), true);
     });
 
+    await check('a reconnect cursor ahead of a reclaimed ring still receives the terminal state and end', async () => {
+        const job = await t.submit();
+        await t.call('POST', `/api/v1/jobs/${job.id}/cancel`, cap(['run.job.cancel'], job.project_id, 'svc:builder'));
+        t.stream.prune();
+        const resumed = await t.openStream(job.id, { headers: { 'Last-Event-ID': '999' } });
+        assert.strictEqual(resumed.status, 200, resumed.text);
+        assert.strictEqual(await resumed.waitForClose(5000), true);
+        assert.deepStrictEqual(resumed.events.map((e) => e.event), ['state', 'end']);
+        assert.ok(resumed.events.every((e) => e.data.state === 'cancelled'));
+    });
+
     await check('run.job.admin reads another project\'s job and lists every project', async () => {
         const mine = await t.call('POST', '/api/v1/jobs', { body: t.request(), ...cap(['run.job.submit'], projectA, 'svc:builder') });
         const admin = cap(['run.job.read', 'run.job.admin']);
