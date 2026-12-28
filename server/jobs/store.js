@@ -219,10 +219,21 @@ function list(db, projectId, { state = null, limit = 50, cursor = null } = {}) {
  */
 
 /** Jobs still waiting for a node, oldest first: what the poller places and sends. A job held for its start is not one yet. */
-const waiting = (db, limit) => db.many(`SELECT * FROM run_jobs WHERE state = 'queued' AND held_by_wait IS NULL ORDER BY created_at, id LIMIT $1`, [limit]);
+const waiting = (db, limit, after = null) => dispatchPage(db, "state = 'queued' AND held_by_wait IS NULL", limit, after);
 
 /** Jobs a node may hold — placed or running — oldest first: what the poller mirrors from Bot. */
-const active = (db, limit) => db.many(`SELECT * FROM run_jobs WHERE state IN ('placed', 'running') ORDER BY created_at, id LIMIT $1`, [limit]);
+const active = (db, limit, after = null) => dispatchPage(db, "state IN ('placed', 'running')", limit, after);
+
+/** Advance past the previous batch, including rows created in the same millisecond. */
+function dispatchPage(db, where, limit, after) {
+    return db.many(`SELECT * FROM run_jobs WHERE ${where}${after ? ' AND (created_at, id) > ($2::bigint, $3::text)' : ''}
+        ORDER BY created_at, id LIMIT $1`, after ? [limit, after.created_at, after.id] : [limit]);
+}
+
+/** Prune process-local bookkeeping without loading every open job's args or treating an unpolled page as ended. */
+const trackedOpen = (db, ids) => ids.length ? db.many(
+    `SELECT id, job->'cancel_requested' AS cancel_requested FROM run_jobs
+     WHERE id = ANY($1::text[]) AND state IN ('queued', 'placed', 'running')`, [ids]) : Promise.resolve([]);
 
 /**
  * Jobs whose lifetime ran out and that have not ended, oldest first: the sweeper. The lifetime counts from the job's
@@ -414,5 +425,5 @@ module.exports = {
     // The store surface the API and the dispatcher bridge (plan T14 step 6) use.
     put, mint, byKey, get, getMany, getOwn, list, adminList, cancel, requeue, mirror, settle, toJob, readResult, frameOf,
     // The poller's reads (waiting → placed → active → ended).
-    waiting, active, dueTtl,
+    waiting, active, trackedOpen, dueTtl,
 };

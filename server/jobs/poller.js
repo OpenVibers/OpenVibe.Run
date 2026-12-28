@@ -84,6 +84,8 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
     let timer = null;
     let busy = false;
     let inflight = null;   // the tick in progress, so a caller can wait for it instead of skipping
+    let waitingAfter = null;
+    let activeAfter = null;
 
     const note = (id, state, extra = {}) => ({ job_id: id, state, ...extra });
 
@@ -626,6 +628,15 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         return out.filter(Boolean);
     }
 
+    /** Bounded rotating pages: an unplaceable or long-running oldest batch must not starve newer jobs. */
+    async function nextBatch(read, after) {
+        const limit = config.dispatch.maxPerTick;
+        let rows = await read(db, limit, after);
+        if (!rows.length && after) rows = await read(db, limit);
+        const last = rows[rows.length - 1];
+        return { rows, after: rows.length === limit ? { created_at: last.created_at, id: last.id } : null };
+    }
+
     /** One poll: the sweep, then placement, then the mirror. Never two ticks at once. */
     async function tick() {
         if (!anyEnabled()) return [];
@@ -641,17 +652,18 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
             // each in its own transaction, so this same tick places them.
             if (startWaits) await startWaits.sweep();
             const at = now();
-            const waitingRows = await store.waiting(db, config.dispatch.maxPerTick);
-            for (const row of waitingRows) answers.push(await one(row, () => placeOne(row, at)));
-            const activeRows = await store.active(db, config.dispatch.maxPerTick);
-            const stillCancelling = new Set();
-            for (const row of activeRows) {
-                if (cancelling(row)) stillCancelling.add(row.id);
-                answers.push(await one(row, () => mirrorOne(row, at)));
-            }
-            // What this process remembers is only about the jobs in flight: a job that ended (or left both
-            // sets) is forgotten here, so the maps stay bounded by the work that is actually open.
-            const live = new Set([...waitingRows, ...activeRows].map((r) => r.id));
+            const waitingPage = await nextBatch(store.waiting, waitingAfter);
+            waitingAfter = waitingPage.after;
+            for (const row of waitingPage.rows) answers.push(await one(row, () => placeOne(row, at)));
+            const activePage = await nextBatch(store.active, activeAfter);
+            activeAfter = activePage.after;
+            for (const row of activePage.rows) answers.push(await one(row, () => mirrorOne(row, at)));
+            // Retain cursors, consecutive 404 counts and delivered cancels across pages. Only ended/deleted
+            // jobs are forgotten; select small lifecycle fields rather than loading all their args again.
+            const remembered = [...new Set([...cancelSent, ...unknown.keys(), ...cursors.keys(), ...warned.keys(), ...noOffer, ...unconfirmed])];
+            const open = await store.trackedOpen(db, remembered);
+            const live = new Set(open.map((r) => r.id));
+            const stillCancelling = new Set(open.filter((r) => r.cancel_requested === true).map((r) => r.id));
             // A provider send Run could not confirm, for a job that has since ended without a placement (cancelled
             // while queued, or its ttl ran out): the provider may hold it, so it is asked to stop.
             for (const id of [...unconfirmed]) {
@@ -666,6 +678,7 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
             for (const key of [...unknown.keys()]) if (!live.has(key)) unknown.delete(key);
             for (const key of [...cursors.keys()]) if (!live.has(key)) cursors.delete(key);
             for (const key of [...warned.keys()]) if (!live.has(key)) warned.delete(key);
+            for (const id of [...noOffer]) if (!live.has(id)) noOffer.delete(id);
         } catch (e) {
             stat.errors++;
             stat.last_error = e.message;
