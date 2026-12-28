@@ -13,6 +13,7 @@ const http = require('http');
 const { ids } = require('openvibe-contracts');
 const { boot, check, done } = require('./helpers/app');
 const { DeskError, createDeskClient } = require('../server/sessions/desks');
+const { createDesktopBilling } = require('../server/sessions/billing');
 
 const ADA = ids.newId('user');
 const BO = ids.newId('user');
@@ -29,7 +30,9 @@ const CY_TWIN = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2J';   // Cy's, browser desks only,
 const NEWCOMER = ids.newId('user');                  // no machine, never priced at Billing before
 const DOT = ids.newId('user');                       // no machine; priced before (a start, a quote kept here), then erased at Billing
 const EVE = ids.newId('user');                       // no machine; locked at 4¢ at Billing by another service, never here
+const ZED = ids.newId('user');                       // no machine; locked at 0 at Billing: a start of theirs is free
 const HOUR = '100000000';                            // 10¢ an hour, in nano-USD
+const FROZEN = 'Paying at OpenVibe is paused just now, so it holds nothing: a desktop on its machines that costs you anything waits until it resumes, and one that is free to you still starts. Your own machines still work.';
 
 /** Bot's GET /desk-hosts as Bot builds it: own machines only for their owner; a kind only where it is lent. */
 function fakeDesks() {
@@ -172,13 +175,14 @@ const names = (r) => r.json.hosts.map((h) => h.name);
         assert.deepStrictEqual(a.json.hosts.map((h) => h.class), ['official'], 'no machine of their own: the official one');
     });
 
-    await check('Billing frozen: it still serves prices but refuses holds, so no priced host is offered and payments say it is paused', async () => {
+    await check('Billing frozen: it still serves prices but refuses holds, so the priced host stays listed at the public ceiling, not open, and payments say holds are paused', async () => {
         billing.state.frozen = true;
         try {
             const r = await read(t, 'desktop', as(t, ADA));
             assert.strictEqual(r.status, 200, r.text);
-            assert.deepStrictEqual(r.json.hosts.map((h) => h.class), ['own']);
-            assert.deepStrictEqual(r.json.payments, { open: false, detail: 'Paying at OpenVibe is paused just now, so no desktop starts on its machines until it resumes. Your own machines still work.' });
+            assert.deepStrictEqual(r.json.hosts.map((h) => h.class), ['own', 'official'], 'a start whose own price is 0 still goes ahead while frozen, so the machine is not hidden');
+            assert.deepStrictEqual(r.json.hosts[1], { name: 'OpenVibe machine', class: 'official', free: true, hour_nano: HOUR, exact: false, price: 'up to $0.10 an hour' });
+            assert.deepStrictEqual(r.json.payments, { open: false, detail: FROZEN });
             assert.strictEqual(r.json.hosts[0].price, 'free');
         } finally { billing.state.frozen = false; }
     });
@@ -257,8 +261,34 @@ const names = (r) => r.json.hosts.map((h) => h.name);
             assert.deepStrictEqual(r.json.payments, { open: true, detail: null }, 'nothing to hold: the freeze does not stop it');
             billing.state.hour = HOUR;
             const priced = await read(t, 'desktop', as(t, ADA));
-            assert.deepStrictEqual(priced.json.hosts.map((h) => h.class), ['own'], 'priced again: hidden while frozen');
+            assert.deepStrictEqual(priced.json.hosts.map((h) => [h.class, h.price]), [['own', 'free'], ['official', 'up to $0.10 an hour']], 'priced again: listed at the ceiling while frozen');
+            assert.deepStrictEqual(priced.json.payments, { open: false, detail: FROZEN });
         } finally { billing.state.hour = HOUR; billing.state.frozen = false; }
+    });
+
+    await check('frozen, with a public 10¢: the real start path runs a person locked at 0 free with no hold, and that person\'s look lists the host it lands on', async () => {
+        // The start's own money step (server/sessions/billing.js hold()) on rows a start writes: ZED approved 10¢ and
+        // is locked at 0 at Billing; ADA approved 10¢ and has no lock. Billing is frozen: it serves prices, refuses holds.
+        billing.locked.set(ZED, '0');
+        billing.state.frozen = true;
+        const money = createDesktopBilling({ config: t.config, db: t.db, log: { warn() {} } });
+        const row = async (who) => {
+            const id = `ses_${ids.newId('user').slice(4)}`;
+            await t.db.query(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, billing_max_hour_nano)
+                VALUES ($1, $2, 'desktop', 'placing', 1280, 800, 3600, 900, 'frozen', $3, $3, $4)`, [id, `user:${who}`, Date.now(), HOUR]);
+            return { id };
+        };
+        try {
+            const look = await read(t, 'desktop', as(t, ZED));
+            assert.strictEqual(look.status, 200, look.text);
+            assert.deepStrictEqual(look.json.hosts, [{ name: 'OpenVibe machine', class: 'official', free: true, hour_nano: HOUR, exact: false, price: 'up to $0.10 an hour' }], 'the look cannot read ZED\'s own price, so it shows the ceiling, and does not hide the host ZED starts on');
+            assert.deepStrictEqual(look.json.payments, { open: false, detail: FROZEN });
+            billing.calls.length = 0;
+            assert.deepStrictEqual(await money.hold(await row(ZED)), { ok: true }, 'locked at 0: the start goes ahead');
+            assert.ok(!billing.calls.some((c) => c[0] === 'POST'), 'and takes no hold');
+            assert.deepStrictEqual(await money.hold(await row(ADA)), { wait: true }, 'a start that costs something waits while holds are paused');
+            assert.deepStrictEqual(billing.calls.filter((c) => c[0] === 'POST').map((c) => c[1]), ['/internal/credits/holds'], 'Billing refused the hold it was asked for');
+        } finally { billing.state.frozen = false; billing.locked.delete(ZED); }
     });
     await t.close();
 

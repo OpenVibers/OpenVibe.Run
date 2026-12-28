@@ -195,7 +195,8 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   own, community only if you chose it, your own machine only under a name none of your others shares (both of Bot's
   lists are read strictly; one Bot does not give is 503, and a 404, a reply without a host list or an entry Run cannot
   read is 502, never "no twin" nor "no machines"), and a machine that charges unless a start there surely waits (Billing
-  frozen or not set up; one whose price is 0 takes no hold and stays listed; one whose price or freeze Run could not
+  not set up; while Billing is frozen it stays listed with `payments.open` false, as holds are paused and a start free
+  to you still goes ahead; one whose price is 0 takes no hold and stays listed; one whose price or freeze Run could not
   read stays listed, not open). Each has `name`, `class` (`own`, `official`, `shared`), `free` (room now, yes or no), `hour_nano`
   (the most an hour costs you, in the unit of `approved_hour_nano`: on OpenVibe's machines today's public price, the most
   yours can be, as a locked price only lowers it and a start while paying is not open to you yet is free; `null` when

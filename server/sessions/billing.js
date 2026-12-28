@@ -68,7 +68,7 @@ const usd = (nano) => `$${(Number(ceilDiv(nano, 10_000_000n)) / 100).toFixed(2)}
 /** What a person reads when a priced desktop cannot start now (GET /me/desk-hosts): such a desktop waits, never runs unpaid. */
 const CLOSED = 'Desktops on OpenVibe\'s machines cannot be paid for right now, so none starts there. Your own machines still work.';
 const UNREAD = 'OpenVibe could not read the price of a desktop on its machines just now, so it cannot say one starts there yet. Try again shortly.';
-const FROZEN = 'Paying at OpenVibe is paused just now, so no desktop starts on its machines until it resumes. Your own machines still work.';
+const FROZEN = 'Paying at OpenVibe is paused just now, so it holds nothing: a desktop on its machines that costs you anything waits until it resumes, and one that is free to you still starts. Your own machines still work.';
 /** A price a person may approve: integer nano-USD an hour. */
 const validHour = (v) => typeof v === 'string' && NANO.test(v);
 
@@ -218,13 +218,16 @@ function createDesktopBilling({ config, db, fetchImpl = globalThis.fetch, now = 
      * quote here). What is read is today's public price (GET /api/v1/prices), the most a person can pay: a lock only
      * lowers it, and a start while paying is not open to them yet is free (Billing says that only to a hold). So a price
      * above 0 is never `exact`; 0 is, as nobody pays less. Billing's freeze (GET /api/health) matters only to a price
-     * above 0: a free desktop takes no hold.
+     * above 0: a free desktop takes no hold. A freeze does not hide a priced host either: Billing still serves the
+     * person's own price while frozen, and a start whose own price is 0 (a lock at 0) or that Billing answers
+     * billing.not_enabled goes ahead with no hold (hold()), and this look cannot tell which person that is.
      * → { hour_nano, exact, open, hide, detail }
      *   hour_nano  integer nano-USD an hour as a string, or null when the price could not be read
      *   exact      whether hour_nano is what the person pays: only when it is 0
      *   open       whether a priced start there can go ahead now: false while Billing is frozen, unread or unset
-     *   hide       a priced start there surely waits (Billing frozen, or not set up), so such hosts are not offered; an
-     *              unread price or freeze is not known to stop one, so those hosts stay listed, with open false
+     *   hide       a start there surely waits whatever the person's own price (Billing on but not set up: hold()
+     *              waits before reading any price), so such hosts are not offered; frozen, an unread price or an
+     *              unread freeze is not known to stop one, so those hosts stay listed, with open false
      */
     async function quote() {
         if (!on) return { hour_nano: '0', exact: true, open: true, hide: false, detail: null };
@@ -240,7 +243,7 @@ function createDesktopBilling({ config, db, fetchImpl = globalThis.fetch, now = 
             if (health) warn('Billing\'s health did not say whether it is frozen; a priced desktop is not shown as open');
             return { hour_nano: hour, exact: false, open: false, hide: false, detail: UNREAD };
         }
-        if (health.frozen) return { hour_nano: hour, exact: false, open: false, hide: true, detail: FROZEN };
+        if (health.frozen) return { hour_nano: hour, exact: false, open: false, hide: false, detail: FROZEN };
         return { hour_nano: hour, exact: false, open: true, hide: false, detail: null };
     }
 

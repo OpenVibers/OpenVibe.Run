@@ -28,7 +28,7 @@ const PATHS = {
                 + 'its hour price, and whether a priced start can be paid now. Your own sign-in, or a first-party service holding '
                 + 'run.session.create and naming you in X-OV-Subject; a service naming nobody gets 403. Reading holds and changes nothing, '
                 + 'at Billing neither: the public price book, never your own price (Billing stores your price-lock day when it is first read). '
-                + 'A priced host is left out only while Billing is frozen or not set up; a free desktop is listed then too: it takes no hold.',
+                + 'A priced host is left out only while Billing is not set up; while Billing is frozen it is listed with payments.open false (holds are paused, and a start free to you still goes ahead).',
             tags: ['run.session'],
             'x-openvibe-capabilities': ['run.session.create'],
             security: [{ openvibeToken: ['run.session.create'] }],

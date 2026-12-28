@@ -873,8 +873,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     // The hosts a new session of `kind` from this person would go to now, by place()'s own rules: Bot's list for them,
     // online, sandboxed unless their own, not held by an unsettled rental, community only for a person who chose it, an
     // own machine only under a name none of their others shares (both of Bot's lists read, or no answer), and a
-    // machine that charges unless a start there surely waits (billing quote: Billing frozen or not set up; a free one
-    // needs no hold). Its price is today's public one, the most the person can pay (never exact above 0: their own is
+    // machine that charges unless a start there surely waits (billing quote: Billing on but not set up; frozen, it is
+    // listed not open, as a person whose own price is 0 still starts with no hold; a free one needs no hold). Its price is today's public one, the most the person can pay (never exact above 0: their own is
     // read only by a start, as its first read stores their price-lock day); one not read is listed unpriced, not open.
     // Reads only: no lease, no hold, no row, and nothing written at Billing. Nothing names another person's machine
     // (no id, no address, no owner, nothing about its other users): only the person's own machines carry their id and
@@ -905,7 +905,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const out = [];
         for (const h of hosts) {
             const charged = money.charged({ kind }, h);
-            // A priced start surely waits while Billing is frozen or not set up; a free one (hour 0) takes no hold.
+            // A priced start surely waits only while Billing is not set up; a free one (hour 0) takes no hold.
             if (charged && pay.hour_nano !== '0' && pay.hide) continue;
             const hour = charged ? pay.hour_nano : '0';
             const cls = CLASS[h.trust];
