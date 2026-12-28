@@ -97,7 +97,8 @@ Jobs: `POST /api/v1/jobs` (201/200 idempotent), `GET /jobs/:id`, `GET /jobs`, `P
 `POST /jobs/:id/stream/ticket`, `GET /jobs/:id/stream?ticket=…` (SSE; Bearer with `run.job.stream` also allowed),
 `GET /admin/jobs`. Creation workflows: `POST /api/v1/workflows/:id/runs` (a person's filled-in form → one Writer run;
 off unless `RUN_WORKFLOW_STARTS=on`, [server/plays/start.js](server/plays/start.js)). Sessions: `POST /api/v1/sessions`, `GET /sessions`, `GET /sessions/:id`,
-`POST /sessions/:id/commands`, `POST /sessions/:id/end`. Compute (operator, signed-in user in
+`POST /sessions/:id/commands`, `POST /sessions/:id/end`, `GET /me/desk-hosts?kind=` (the hosts a start would use and
+their hour price, read only; local OpenAPI entry in [server/api/openapi-local.js](server/api/openapi-local.js)). Compute (operator, signed-in user in
 `RUN_COMPUTE_OPERATORS`/owner, same-origin writes): `/api/v1/compute`, `/compute/pools/:pool/quotes`,
 `POST /compute/pools/:pool/strategy`, `POST /compute/rentals/:id/bind`. Machine: `/api/health`, `/api/ready`,
 `/release.json`, `/metrics` (direct loopback only).

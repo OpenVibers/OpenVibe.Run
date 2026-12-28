@@ -11,7 +11,7 @@
  * holds only: a hold already taken is kept alive, settled or released with the switch off too.
  *
  *   createDesktopBilling({ config, db, fetchImpl, now, log }) → { on, enabled, reachable, note, charged(row, host),
- *       hold(row), keepDue(lapse), settle(row), settleDue() }
+ *       hold(row), quote(owner), keepDue(lapse), settle(row), settleDue() }
  *
  * CONSENT. The person approves the most an hour they pay when they ask for the desktop (POST /sessions
  * ?approved_hour_nano=, their own token; kept in billing_max_hour_nano). Without it no desktop is placed on a machine
@@ -65,6 +65,9 @@ const bare = (owner) => String(owner).replace(/^user:/, '');
 const holdNano = (ttlS, hour) => ceilDiv(BigInt(ttlS) * hour, 3600n);
 /** "$0.10": an amount for people, rounded up to the cent. */
 const usd = (nano) => `$${(Number(ceilDiv(nano, 10_000_000n)) / 100).toFixed(2)}`;
+/** What a person reads when a priced desktop cannot start now (GET /me/desk-hosts): such a desktop waits, never runs unpaid. */
+const CLOSED = 'Desktops on OpenVibe\'s machines cannot be paid for right now, so none starts there. Your own machines still work.';
+const UNREAD = 'OpenVibe could not read the price of a desktop on its machines just now, so none starts there yet. Try again shortly.';
 /** A price a person may approve: integer nano-USD an hour. */
 const validHour = (v) => typeof v === 'string' && NANO.test(v);
 
@@ -196,6 +199,33 @@ function createDesktopBilling({ config, db, fetchImpl = globalThis.fetch, now = 
         return 0n;
     }
 
+    /**
+     * The person's hour price for a desktop on OpenVibe's machines, as Billing's price book has it now (a GET: nothing
+     * held, nothing written). → { hour: BigInt } | { free } (paying is not open to them yet) | { failed: code }
+     */
+    async function priceOf(owner) {
+        let book;
+        try { book = await call('GET', `/internal/credits/prices/${encodeURIComponent(bare(owner))}`); }
+        catch (e) { if (e.code === 'billing.not_enabled') return { free: true }; warn(`the price was not read (${e.code}); the desktop waits`); return { failed: e.code || 'billing.error' }; }
+        const price = ((book && Array.isArray(book.prices)) ? book.prices : []).find((p) => p && p.item === ITEM && p.kind === 'unit_price_nano' && p.unit === 'hour');
+        if (!price || !NANO.test(String(price.value))) { warn(`Billing's price book has no ${ITEM}`); return { failed: 'billing.price_missing' }; }
+        return { hour: big(price.value) };
+    }
+
+    /**
+     * What a desktop on OpenVibe's machines would ask of this person now, for GET /me/desk-hosts: the hour price in
+     * the unit POST /sessions?approved_hour_nano= takes (null when it cannot be known now), and whether a priced start
+     * can go through, with the sentence Run gives when it cannot. Reads only: no quote, no hold, no row.
+     */
+    async function quote(owner) {
+        if (!on) return { hour_nano: '0', open: true, detail: null };
+        if (!enabled) return { hour_nano: null, open: false, detail: CLOSED };
+        const p = await priceOf(owner);
+        if (p.free) return { hour_nano: '0', open: true, detail: null };
+        if (p.failed) return { hour_nano: null, open: false, detail: UNREAD };
+        return { hour_nano: String(p.hour), open: true, detail: null };
+    }
+
     /** Before a desk on OpenVibe's machines is leased → { ok } | { wait } | { skip } (not approved) | { end: reason }. */
     async function hold(row) {
         if (!enabled) { warn(note); return { wait: true }; }
@@ -212,12 +242,10 @@ function createDesktopBilling({ config, db, fetchImpl = globalThis.fetch, now = 
         if (cur.billing_state == null) {
             if (cur.billing_max_hour_nano == null) return { skip: true };
             const approved = big(cur.billing_max_hour_nano);
-            let book;
-            try { book = await call('GET', `/internal/credits/prices/${encodeURIComponent(bare(cur.owner))}`); }
-            catch (e) { if (e.code === 'billing.not_enabled') return { ok: true }; warn(`the price was not read (${e.code}); the desktop waits`); return { wait: true }; }
-            const price = ((book && Array.isArray(book.prices)) ? book.prices : []).find((p) => p && p.item === ITEM && p.kind === 'unit_price_nano' && p.unit === 'hour');
-            if (!price || !NANO.test(String(price.value))) { warn(`Billing's price book has no ${ITEM}`); return { wait: true }; }
-            const hour = big(price.value);
+            const p = await priceOf(cur.owner);
+            if (p.free) return { ok: true };
+            if (p.failed) return { wait: true };
+            const hour = p.hour;
             if (hour === 0n) return { ok: true };
             if (hour > approved) return { end: `A desktop on OpenVibe's machines now costs ${usd(hour)} an hour, more than the ${usd(approved)} you approved. Nothing was held or charged; approve the new price to start one.` };
             const max = holdNano(cur.ttl_s, hour);
@@ -317,7 +345,7 @@ function createDesktopBilling({ config, db, fetchImpl = globalThis.fetch, now = 
         return rows.length;
     }
 
-    return { on: Boolean(on), enabled, reachable, note, charged: (row, host) => Boolean(on) && row.kind === 'desktop' && host.trust === 'first-party', hold, keepDue, settle, settleDue };
+    return { on: Boolean(on), enabled, reachable, note, charged: (row, host) => Boolean(on) && row.kind === 'desktop' && host.trust === 'first-party', hold, quote, keepDue, settle, settleDue };
 }
 
-module.exports = { createDesktopBilling, settleBody, holdBody, holdNano, validHour, RATE_VERSION, CAPABILITIES };
+module.exports = { createDesktopBilling, settleBody, holdBody, holdNano, validHour, usd, RATE_VERSION, CAPABILITIES };
