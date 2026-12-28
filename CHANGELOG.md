@@ -8,8 +8,10 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 - When a person deletes their account, their queued jobs end `cancelled` in the erasure and lose their arguments,
   input refs included, so none is sent after they are gone; a start wait holding one ends too, and each writes its
-  `run.job.cancelled` (and the agent step's end) and ends its stream. A job submitted for them in the hour after,
-  under a delegation Run cached before the erasure, is refused instead of queued under their id. Their open sessions
+  `run.job.cancelled` (and the agent step's end) and ends its stream. A job submitted for them in the two hours after,
+  under a delegation Run cached before the erasure, is refused instead of queued under their id, and so is a session
+  opened for them (with the sign-in they had before, or by a service naming them); a queued job the poller had read
+  before the erasure is checked again right before its send, and not sent. Their open sessions
   and desktops end in the erasure, so none is placed, extended, metered or saved afterwards; a desktop whose money
   Billing has not settled yet, or whose desk is still being closed, keeps only its row's money and desk record, so its
   minutes are charged and its hold given back, and the deleted accounts' sweep removes that row once both are done.

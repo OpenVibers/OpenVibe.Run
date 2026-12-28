@@ -76,10 +76,10 @@ const body = (args = ARGS) => ({
         assert.deepStrictEqual((await job(ids.bo)).job.args, ARGS, "someone else's job is untouched");
         assert.strictEqual((await job(ids.bo)).requester, `user:${B}`);
 
-        // For an hour the person's id is refused outright (server/jobs/erased-subjects.js), then a repeat of an erased
+        // For two hours the person's id is refused outright (server/jobs/erased-subjects.js), then a repeat of an erased
         // job's key finds nothing left to compare it to, so it is not answered as the first job.
         await assert.rejects(mint(A, 'k-ended'), (e) => e.status === 403 && e.code === 'project.not_delegated', 'refused while the erasure is fresh');
-        await require('../server/jobs/erased-subjects').prune(db, Date.now() + 3600_000 + 1);
+        await require('../server/jobs/erased-subjects').prune(db, Date.now() + require('../server/jobs/erased-subjects').KEEP_MS + 1);
         await assert.rejects(mint(A, 'k-ended'), (e) => e.status === 409 && e.code === 'run.idempotency.conflict', 'a repeat is a conflict');
         const empty = store.mint(db, body({}), { projectId: PROJECT, requester: `user:${A}`, idempotencyKey: 'k-ended', now });
         await assert.rejects(empty, (e) => e.status === 409, 'even one with no arguments, which the emptied row would match');

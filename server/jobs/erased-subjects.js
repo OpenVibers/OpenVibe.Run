@@ -1,7 +1,7 @@
 'use strict';
 /**
- * The people whose account was erased in the last hour (run_erased_subjects, migrations/0053): a job is never queued
- * for one of them.
+ * The people whose account was erased in the last two hours (run_erased_subjects, migrations/0053): a job is never
+ * queued, and a session never opened, for one of them.
  *
  * A delegated submit (a first-party service acting for a person, server/api/auth.js) rests on Network's answer that
  * the person is a member of the project, which Run caches for a minute (server/network.js). A submit that read that
@@ -11,10 +11,15 @@
  * takes the same lock shared and reads the mark first: a submit that got the lock first committed before the erasure
  * read the person's jobs, so the erasure cancels and tombstones it; one that waited sees the mark and is refused.
  *
- * A mark lives an hour, many times the cached answer's minute; the deleted accounts' sweep removes older ones
- * (server/jobs/args-end.js start(), server/account-data.js sweepErased()).
+ * A session is opened with the person's own sign-in, which Run verifies by itself (server/api/auth.js): Network's access
+ * token lives an hour, and Run takes one up to 30 s past its expiry (openvibe-sdk verifyUserToken clockSkewSec). So
+ * the session create checks the same mark (server/sessions/service.js createAdmitted()).
+ *
+ * A mark lives two hours: longer than any token Run would still take from the person (an hour and 30 s), and many
+ * times the cached answer's minute. The deleted accounts' sweep removes older ones (server/jobs/args-end.js start(),
+ * server/account-data.js sweepErased()).
  */
-const KEEP_MS = 3600_000;
+const KEEP_MS = 2 * 3600_000;
 const PERSON = /^user:usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 const key = (form) => `run-erased:${form}`;
@@ -42,7 +47,7 @@ async function erased(t, requester) {
     return Boolean(await t.maybe('SELECT 1 AS one FROM run_erased_subjects WHERE subject = $1', [requester]));
 }
 
-/** The marks older than an hour go. → rows */
+/** The marks older than KEEP_MS go. → rows */
 const prune = (db, now = Date.now()) => db.exec('DELETE FROM run_erased_subjects WHERE erased_at <= $1', [now - KEEP_MS]);
 
 module.exports = { lock, mark, erased, prune, KEEP_MS };

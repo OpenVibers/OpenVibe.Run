@@ -23,7 +23,8 @@
  *   sent: it ends cancelled now (server/jobs/store.js cancelQueuedOf()), so it is never sent after the person is gone,
  *   and its arguments go with the ended ones; its run.job.cancelled (and the person's agent step) is written in the
  *   same transaction and its stream told once it committed, as the cancel route does. A job submitted for the person
- *   under a delegation Run cached before the erasure is refused for an hour after it (server/jobs/erased-subjects.js).
+ *   under a delegation Run cached before the erasure, and a session opened for them with a sign-in they had before it,
+ *   are refused for two hours after it (server/jobs/erased-subjects.js).
  * - the races they started (run_races.requester, server/races/): the race holds their prompt, so the export carries
  *   it and deletion removes the race; its child jobs are their jobs above.
  *
@@ -120,7 +121,7 @@ async function extraErase(t, subjects, counts, { account = true, now = Date.now(
 /**
  * The deleted accounts' sweep (server/jobs/args-end.js start()): a session row an erasure kept goes once Billing has
  * settled or released its money and its desk is closed (or given up on: an operator closes it from Bot), and the
- * erased-account marks older than an hour go. → { sessions, marks }
+ * erased-account marks older than two hours go. → { sessions, marks }
  */
 async function sweepErased(db, { now = Date.now() } = {}) {
     const sessions = await db.exec(`DELETE FROM run_sessions WHERE erased_at IS NOT NULL AND ${ERASABLE}`);

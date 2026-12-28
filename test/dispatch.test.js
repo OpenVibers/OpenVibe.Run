@@ -780,6 +780,31 @@ async function main() {
             assert.strictEqual((await t.outboxRows('run.job.started', job.id)).length, 0);
         });
 
+        await check("a queued job that ended while the poll sent the jobs before it is never sent: an erased account's job keeps its args off the node", async () => {
+            t.setOffers([offer()]);
+            const project = PROJECT();
+            const ada = ids.newId('user');
+            const first = await submit({}, { project });
+            const hers = await submit({ args: { prompt: 'what Ada asked' } }, { project });
+            // Set-up: the second job is Ada's own (a service submitted it for her).
+            await t.db.exec('UPDATE run_jobs SET requester = $2 WHERE id = $1', [hers.id, `user:${ada}`]);
+            const { events, stream, outbox } = t.app.locals;
+            const erasure = require('../server/account-data').create({ db: t.db, log: { log() {}, warn() {}, error() {} }, events, stream, outbox });
+            // Ada's account is erased while Bot takes the job before hers, in the same page of the poll.
+            bot.mode.onDispatch = async (doc) => {
+                if (doc.job.id !== first.id) return;
+                bot.mode.onDispatch = null;
+                await erasure.erase([ada]);
+            };
+            const answers = await t.dispatch.poll();
+            bot.mode.onDispatch = null;
+            assert.strictEqual(answers.find((a) => a.job_id === first.id).state, 'placed', 'set-up: the first job was sent');
+            assert.ok(!bot.jobs.has(hers.id), 'the erased person\'s job never reached Bot');
+            assert.strictEqual(bot.callsOf('POST', '/api/v1/jobs').filter((c) => c.body && c.body.job && c.body.job.id === hers.id).length, 0, 'nor their prompt');
+            const row = await t.db.maybe('SELECT state, node_id FROM run_jobs WHERE id = $1', [hers.id]);
+            assert.deepStrictEqual([row.state, row.node_id], ['cancelled', null], 'it stays cancelled, placed nowhere');
+        });
+
         await check('Bot losing a job it was sent: the job fails after a bounded number of polls', async () => {
             t.setOffers([offer()]);
             const project = PROJECT();

@@ -296,6 +296,12 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
             return note(row.id, 'queued', { reason: 'input.check_unavailable' });
         }
         if (gone) return fail(row, at, 'run.job.input_gone', inputRefs.goneDetail(gone));
+        // The row was read with the whole page, before the jobs ahead of it were sent and before the offers and the
+        // input store answered: a cancel, the ttl sweep or the person's account erasure (which also removed the args
+        // the frame above still carries) may have ended it since. Such a job is never sent. The check after the send
+        // below still covers an end that lands while the frame is in flight.
+        const current = await store.get(db, row.id);
+        if (!current || current.state !== 'queued') return note(row.id, current ? current.state : 'gone', { reason: 'ended_before_send' });
         // Run's own clock at the send: where a provider job's observed duration starts.
         const sentAt = toProvider ? now() : at;
         let sent;

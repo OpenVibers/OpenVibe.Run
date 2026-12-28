@@ -238,8 +238,9 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   `args` (what the person sent, input refs included) do not: an ended job loses all of them, short ones too, in the
   erasure itself. A queued job was never sent: the erasure ends it `cancelled` (a start wait holding it ends too), with
   its `run.job.cancelled`, the agent step's end and the stream's `end`, and its `args` go with the ended ones, so it is
-  never sent after the person is gone. A job submitted for the person in the hour after the erasure (under a delegation
-  Run cached before it) is `403 project.not_delegated` (`server/jobs/erased-subjects.js`). One placed or running keeps them,
+  never sent after the person is gone. A job submitted for the person in the two hours after the erasure (under a delegation
+  Run cached before it) is `403 project.not_delegated`, and a session opened for them then (with a sign-in they had
+  before, or by a service naming them) is `403 run.session.account_deleted` (`server/jobs/erased-subjects.js`). One placed or running keeps them,
   since a node may need them, and loses them on the first sweep after it ends (every 10 minutes,
   `server/jobs/args-end.js`; jobs tombstoned earlier are found the same way). `args_ended` is then `"erased"`, and a
   repeat of the job's idempotency key is `409 run.idempotency.conflict`.

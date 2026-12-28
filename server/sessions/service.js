@@ -30,6 +30,7 @@ const { createDrain } = require('../drain');
 const { parseOrigins } = require('./origins');
 const curtain = require('./curtain');
 const usage = require('../jobs/usage');
+const erasedSubjects = require('../jobs/erased-subjects');
 const { TABLE: EVENTS_TABLE, ACTOR } = require('../events/outbox');
 
 const TRUST_ORDER = ['user-owned', 'first-party', 'partner', 'community'];
@@ -258,6 +259,11 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         let out;
         try {
             out = await db.tx(async (t) => {
+                // A person whose account was erased in the last hour gets no new session: their sign-in Network signed
+                // before the deletion is still within its lifetime, and a service naming them is not checked with
+                // Network at all. The mark's shared lock is held until this row commits, so an erasure either ends the
+                // row written here (endOpenOf) or runs first and this insert is refused (server/jobs/erased-subjects.js).
+                if (await erasedSubjects.erased(t, owner)) throw new SessionError(403, 'run.session.account_deleted', 'the person this session is for has deleted their account');
                 const made = await store.insert(t, row);
                 // While Run drains (server/drain.js) a new session is refused here, in the transaction that wrote its row and
                 // after the insert settled, so a drain that began while anything above awaited rolls the row back. A key

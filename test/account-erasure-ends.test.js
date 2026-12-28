@@ -250,10 +250,39 @@ function fakeDesks() {
             assert.strictEqual(Number(await t.db.value('SELECT count(*) FROM run_jobs WHERE requester = $1', [`user:${ada}`])), 0, 'no job names the person');
             const his = await t.call('POST', '/api/v1/jobs', { ...as2(bo), body: t.request(), key: 'k-bo' });
             assert.strictEqual(his.status, 201, `someone else still submits: ${his.text}`);
-            // The mark is gone an hour later, with the cached answer long expired.
+            // The mark is gone two hours later, with the cached answer and the person's last token long expired.
             assert.ok(await t.db.maybe('SELECT 1 AS one FROM run_erased_subjects WHERE subject = $1', [`user:${ada}`]));
             await sweepErased(t.db, { now: now() + erasedSubjects.KEEP_MS + 1 });
-            assert.strictEqual(await t.db.maybe('SELECT 1 AS one FROM run_erased_subjects WHERE subject = $1', [`user:${ada}`]), null, 'an hour-old mark is removed');
+            assert.strictEqual(await t.db.maybe('SELECT 1 AS one FROM run_erased_subjects WHERE subject = $1', [`user:${ada}`]), null, 'a mark older than KEEP_MS is removed');
+        });
+
+        await check('no session opens for an erased person: not with their sign-in still valid, nor by a service naming them', async () => {
+            const ada = ids.newId('user');
+            const bo = ids.newId('user');
+            // The access token Network signed for Ada a moment before her account was deleted.
+            const hers = as(ada);
+            await accountData().erase([ada]);
+            const leasesBefore = desks.asked.filter((a) => a[0] === 'lease').length;
+            const holdsBefore = billing.calls.filter((c) => c.path === '/internal/credits/holds').length;
+            // That token is still within its lifetime.
+            const own = await t.call('POST', `/api/v1/sessions?approved_hour_nano=${HOUR}`, { ...hers, body: { kind: 'desktop', ttl_s: 1800 } });
+            assert.deepStrictEqual([own.status, own.json && own.json.code], [403, 'run.session.account_deleted'], own.text);
+            const svc = await t.call('POST', '/api/v1/sessions', { token: t.network.signService({ sub: 'svc:actor', cap: ['run.session.create'] }), headers: { 'X-OV-Subject': ada }, body: { kind: 'browser' } });
+            assert.deepStrictEqual([svc.status, svc.json && svc.json.code], [403, 'run.session.account_deleted'], svc.text);
+            await sessions.tick();
+            assert.strictEqual(Number(await t.db.value('SELECT count(*) FROM run_sessions WHERE owner = $1', [`user:${ada}`])), 0, 'no row names the person');
+            assert.strictEqual(desks.asked.filter((a) => a[0] === 'lease').length, leasesBefore, 'no desk is leased for them');
+            assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, holdsBefore, 'nothing is held from their account');
+            // Network's access token lives an hour and Run accepts one 30 s past its expiry (openvibe-sdk verifyUserToken
+            // clockSkewSec): a token signed a moment before the erasure is still taken an hour and 30 s after it, so its
+            // mark is still there when the sweep runs then.
+            await sweepErased(t.db, { now: now() + 3600_000 + 30_000 + 1_000 });
+            const late = await t.call('POST', '/api/v1/sessions', { ...hers, body: { kind: 'browser' } });
+            assert.deepStrictEqual([late.status, late.json && late.json.code], [403, 'run.session.account_deleted'], `refused while their last token is still taken: ${late.text}`);
+            const his = await t.call('POST', `/api/v1/sessions?approved_hour_nano=${HOUR}`, { ...as(bo), body: { kind: 'desktop', ttl_s: 1800 } });
+            assert.strictEqual(his.status, 201, `someone else still opens one: ${his.text}`);
+            await sessions.tick();
+            await sessions.finish(await sessions.get(his.json.id), 'ended', 'done');
         });
     } finally {
         await sessions.stop();

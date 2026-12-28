@@ -125,7 +125,7 @@ function normalize(body, { projectId, requester, via = null, idempotencyKey, now
 
 /**
  * Insert a new job. The same (project_id, idempotency_key) already there returns that row, created:false. A job for a
- * person whose account was erased in the last hour is refused (403 project.not_delegated): a delegation Run had cached
+ * person whose account was erased in the last two hours is refused (403 project.not_delegated): a delegation Run had cached
  * before the erasure says nothing about a person who is gone (server/jobs/erased-subjects.js). Called in the
  * submit's transaction, so the mark's lock is held until the row commits.
  */
