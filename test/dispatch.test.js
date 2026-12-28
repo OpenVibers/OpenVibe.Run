@@ -472,6 +472,26 @@ async function main() {
             assert.strictEqual(await s.waitForClose(5000), true);
         });
 
+        await check('a Bot output burst larger than one stream event is delivered once in full', async () => {
+            const job = await submit();
+            const s = await t.openStream(job.id);
+            await t.dispatch.poll();
+            bot.start(job.id);
+            const burst = 'x'.repeat(65535) + '😀' + 'y'.repeat(134463) + 'burst-end\n';
+            bot.stdout(job.id, burst);
+            await t.dispatch.poll();
+            await s.waitFor((e) => e.event === 'output' && e.data.chunk.endsWith('burst-end\n'));
+            const output = () => s.events.filter((e) => e.event === 'output').map((e) => e.data.chunk).join('');
+            assert.strictEqual(output().length, burst.length);
+            assert.strictEqual(output(), burst);
+            await t.dispatch.poll();
+            bot.exit(job.id, { reason: 'exited', code: 0, wallMs: 1000 });
+            await t.dispatch.poll();
+            await s.waitFor((e) => e.event === 'end');
+            assert.strictEqual(output(), burst, 'advancing the Bot ring cursor must neither lose nor repeat output');
+            assert.strictEqual(await s.waitForClose(5000), true);
+        });
+
         await check('a class the node does not advertise fails the job run.job.worker_failed', async () => {
             // The offer advertises worker:function (a stale report); the device Bot knows advertises code.
             t.setOffers([offer({ offer_id: 'off_stale' })]);

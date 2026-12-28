@@ -260,7 +260,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     // longer lent to the person) leaves the lease on the machine. The session still ends host_lost, so its time stops,
     // but its desk is kept for the bounded cleanup lane until that desk's close is confirmed.
     const hostUnreachable = (e) => Boolean(e) && e.name === 'DeskError' && e.status === 404;
+    // Sessions whose running desk this process is closing now (Stop, its time, a hold it could not keep): from the close
+    // until that end is written, a probe finds the lease gone because of the close, not because the machine lost it, and
+    // the close writes how the session ended. → null then, as for a session already ended.
+    const closing = new Set();
     function hostLost(row, { unreachable = false, expectedLease = null } = {}) {
+        if (closing.has(row.id)) return Promise.resolve(null);
         return finish(row, 'host_lost', unreachable ? 'its machine can no longer be reached' : 'its machine no longer holds the desk',
             { release: false, keepDesk: unreachable, expectedLease });
     }
@@ -270,6 +275,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!row || row.state === 'ended') return row;
         if (expectedPlacement && (!samePlacement(row, expectedPlacement) || row.state !== expectedPlacement.state)) return row;
         const running = row.state === 'running';
+        const closes = release && running && row.machine && row.desk && desks.enabled && !closing.has(row.id);
+        if (closes) closing.add(row.id);
+        try { return await closeAndEnd(row, reason, detail, { release, save, retryRelease, keepDesk, expectedLease, expectedPlacement, running }); }
+        finally { if (closes) closing.delete(row.id); }
+    }
+    async function closeAndEnd(row, reason, detail, { release, save, retryRelease, keepDesk, expectedLease, expectedPlacement, running }) {
         let closeFailed = false;
         if (release && running && row.machine && row.desk && desks.enabled) {
             if (row.actor_id && save) {
