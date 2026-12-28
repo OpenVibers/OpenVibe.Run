@@ -41,6 +41,7 @@ const { fail, iso, isJobId } = require('../util');
 const store = require('../jobs/store');
 const { createDrain } = require('../drain');
 const inputRefs = require('../jobs/input-refs');
+const startWaits = require('../jobs/start-waits');
 
 // The six capabilities this router enforces, one per route above (contracts/manifests/capabilities).
 const CAP = {
@@ -54,16 +55,21 @@ const CAP = {
 const IDEMPOTENCY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const STATES = ['queued', 'placed', 'running', 'succeeded', 'failed', 'cancelled', 'expired'];
 
-/** POST /jobs: validate a run.job-create-request@1 body, or answer 400 with the contract's own errors. */
-function validCreate(body) {
+/**
+ * POST /jobs: validate a run.job-create-request@1 body, or answer 400 with the contract's own errors. starts_at (plan 377)
+ * is read by Run before the pinned contract, which does not have it yet (server/jobs/start-waits.js contractPart).
+ */
+function validCreate(body, { startWaits: enabled = false } = {}) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) fail(400, 'run.invalid_request', 'the body must be a JSON object (run.job-create-request@1)');
-    const v = contracts.validate('run.job-create-request@1', body);
-    if (!v.valid) {
+    const { rest, errors: startErrors } = startWaits.contractPart(body, { enabled });
+    const v = contracts.validate('run.job-create-request@1', rest);
+    const errors = [...startErrors, ...(v.valid ? [] : v.errors)];
+    if (errors.length) {
         const err = new Error('the body does not match run.job-create-request@1');
         err.status = 400;
         err.code = 'run.invalid_request';
-        err.detail = v.errors.map((e) => `${e.path} ${e.message}`).join('; ').slice(0, 1000);
-        err.extra = { errors: v.errors.slice(0, 20) };
+        err.detail = errors.map((e) => `${e.path} ${e.message}`).join('; ').slice(0, 1000);
+        err.extra = { errors: errors.slice(0, 20) };
         throw err;
     }
     return body;
@@ -145,8 +151,10 @@ function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inpu
     // ── POST /jobs — run.job.submit ────────────────────────────────────────────
     r.post('/jobs', guard('run.job.submit'), wrap(async (req, res) => {
         const { project: projectId, requester, via } = apiAuth.requireProject(req, { delegated: true });
-        const body = validCreate(req.body);
+        const body = validCreate(req.body, { startWaits: config.dispatch.startWaits });
         checkLimits(body, config.limits);
+        // The earliest start (plan 377): held in a time wait until then, refused while the sweep that ends it is off.
+        const startsMs = startWaits.startOf(body, now(), { enabled: config.dispatch.startWaits });
         // A pinned machine (Codes C9c): the job is refused now when it is not connected, never placed on another one.
         if (body.node) {
             let pin;
@@ -158,6 +166,7 @@ function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inpu
         const key = idempotencyKey(req, body);
         const refs = inputRefs.recordOf(body.args, { projectId, requester, via });
         const at = now();
+        startWaits.checkInputs(startsMs, refs, at);
         // While Run drains for an update (server/drain.js) a new job is refused and its row rolled back; a repeat of a job
         // already admitted (the same key and body) still answers that job, and the same key with other work is still 409.
         const out = await drain.admit(() => db.tx(async (t) => {
@@ -175,7 +184,7 @@ function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inpu
                     if (gone) fail(422, 'run.input_gone', inputRefs.goneDetail(gone));
                 }
             }
-            const made = await store.mint(t, body, { projectId, requester, via, idempotencyKey: key, now: at, inputRefs: refs });
+            const made = await store.mint(t, body, { projectId, requester, via, idempotencyKey: key, now: at, inputRefs: refs, startsMs });
             // The queued event is written in the same transaction as the row (never for an idempotent repeat:
             // the row key run:<job id>:queued is already taken, and that replay is the row that exists).
             if (made.created) await events.queued(t, made.row, { traceparent: req.ov && req.ov.traceparent });

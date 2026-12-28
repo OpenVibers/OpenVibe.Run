@@ -217,11 +217,13 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   `GET /jobs/:id/stream?ticket=…` replays what is kept (the last 1 MiB) and follows; a service that can send a header
   opens the same stream with a Bearer token holding `run.job.stream` for the job's project (the manifest allows
   both). `Last-Event-ID` resumes after the last `seq` seen; an ended job replays what is kept and closes with
-  `type: 'end'`. Reconnecting never re-runs a job. The `output` events are the node's `job_stdout` chunks as Bot
+  `type: 'end'`. Reconnecting never re-runs a job. Large output bursts are split into events of at most 65,536
+  UTF-16 code units without splitting a Unicode character. The `output` events carry the node's `job_stdout` as Bot
   holds them (best effort: a chunk lost with the node's link is never resent, and a gap Bot dropped is dropped here
   rather than streamed twice). The ring is this process's memory (reclaimed once it ended or went idle, and rebuilt from the job's row when
-  a stream opens again), so `seq` is this process's counter: a resume across a restart gets the current state rather
-  than a gap, and output is best effort either way.
+  a stream opens again), so `seq` is this process's counter. A cursor ahead of this ring replays its retained events
+  (including the state/end seeded from the job row). Equal or lower cursors resume normally; numeric IDs alone cannot
+  distinguish every cross-process reconnect. Output replay remains best effort.
 - **The `job` record.** `run_jobs.job` holds the `platform.job@1` body Run will send (id, class, artifact, args,
   ttl_ms, limits, net, inputs) plus the fields `platform.job@1` has no place for and `0001_jobs.sql` has no column
   for: `requirements` (required by `run.job-read-result@1` and by placement), `placed_at` (`timings.placed_at`) and
@@ -361,7 +363,7 @@ run that kind now (our own and shared nodes first, then the pools' providers' li
 Vast, RunPod, GPU.ai), cheapest first, with the pick and why any route cannot run.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.512.0
-- openvibe-sdk: v0.258.0
-- openvibe-shared: v4.542.0
+- openvibe-contracts: v0.515.0
+- openvibe-sdk: v0.261.0
+- openvibe-shared: v4.556.0
 <!-- versions:end -->
