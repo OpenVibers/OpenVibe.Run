@@ -73,6 +73,10 @@ function readExport(data) {
     if (!Array.isArray(data.cookies) || data.cookies.length > MAX_COOKIES || !data.cookies.every(cookieOk) || !storageOk(data.origins)) return null;
     const omitted = originList(data.omitted_origins), pending = originList(data.pending_origins);
     if (!omitted || !pending) return null;
+    // An origin both returned and named as not returned contradicts itself: neither its returned value nor the earlier
+    // saved one can be trusted to be the latest, so the export is refused before anything is written.
+    const returned = new Set(data.origins.map(r => originOf(r.origin)));
+    if ([...omitted, ...pending].some(o => returned.has(o))) return null;
     return { cookies: data.cookies, origins: data.origins, partial: [...new Set([...omitted, ...pending])].sort() };
 }
 
@@ -110,8 +114,10 @@ function report(exportComplete, kept, dropped) {
 // What a saved copy keeps that no computer restores, when nothing was just saved.
 const retained = (saved) => report(true, { storage: [], tabs: tabRows(saved).map(r => r.origin) }, { storage: [], tabs: [] });
 
-// The part of a saved copy a computer is given: Link's wire profile, never tab data.
-const wireProfile = (saved) => ({ cookies: saved.cookies, origins: saved.origins });
+// The part of a saved copy a computer is given: the copy as saved, without tab data. Everything else goes as it was,
+// so a copy saved before this module that names origins its computer did not return (omitted_origins /
+// pending_origins) is still offered as incomplete, and Link still refuses to open it rather than open it as if whole.
+const wireProfile = (saved) => { const { session_origins: _tabs, ...wire } = saved; return wire; };
 
 // Every site a saved copy holds something for, tab data included, so each can be seen and signed out of.
 function sitesOf(p) {

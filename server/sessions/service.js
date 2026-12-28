@@ -444,6 +444,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const v = contracts.validate('run.session-control-request@1', cmd);
         if (!v.valid) throw new SessionError(422, 'run.session.invalid', `invalid command: ${(v.errors && v.errors[0] && v.errors[0].message) || 'bad value'}`.slice(0, 300));
         if (cmd.kind === 'browser' && ['active_origin', 'blind_fill'].includes(cmd.value && cmd.value.action)) throw new SessionError(403, 'run.fill.internal_action', 'this browser action is available only through the blind sign-in flow');
+        // Saved sign-ins move only through the owner's profile routes (save, sites, sign-out) and the desk's open. Bot
+        // carries profile_* for Run on any leased desk, so through this route a guest or an AI holding control would
+        // receive the owner's live cookies and site storage, or replace them: refused for every caller.
+        if (cmd.kind === 'browser' && /^profile_/.test(String(cmd.value && cmd.value.action))) throw new SessionError(403, 'run.profile.internal_action', 'Saved sign-ins are reached only through the owner\'s saved sign-in routes.');
         if (cmd.kind === 'browser' && Object.hasOwn(cmd.value, 'origins')) throw new SessionError(422, 'run.session.invalid', 'The task origins were fixed when the session was created.');
         if (cmd.kind === 'browser' && row.kind === 'desktop') throw new SessionError(422, 'run.session.kind_mismatch', 'a desktop is used with screen and input: its browser is a window on it');
         const id = cmd.id || `c-${now().toString(36)}`;
