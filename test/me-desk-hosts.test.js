@@ -290,6 +290,25 @@ const names = (r) => r.json.hosts.map((h) => h.name);
             assert.deepStrictEqual(billing.calls.filter((c) => c[0] === 'POST').map((c) => c[1]), ['/internal/credits/holds'], 'Billing refused the hold it was asked for');
         } finally { billing.state.frozen = false; billing.locked.delete(ZED); }
     });
+
+    await check('one person reading again and again, or many times at once, costs Bot each list once per few seconds: every desk call of Run shares one limit at Bot', async () => {
+        // Bot counts all of Run's desk calls (lists, leases, lease checks) against svc:run (bot.desk_session, 600 a
+        // minute, 6000 an hour). Uncached, 240 looks a minute from one address were 480 of them, and every other
+        // person's placement and lease checks were refused once the hour's 6000 were gone.
+        t.clock.offset += 10_000;
+        const bo = () => desks.calls.filter((c) => c[0] === 'hosts' && c[1] === BO).length;
+        const before = bo();
+        const burst = await Promise.all(Array.from({ length: 20 }, () => read(t, 'desktop', as(t, BO))));
+        for (const r of burst) assert.strictEqual(r.status, 200, r.text);
+        for (let i = 0; i < 20; i++) assert.strictEqual((await read(t, 'desktop', as(t, BO))).status, 200);
+        assert.strictEqual(bo() - before, 2, 'this kind\'s list and the other kind\'s, once each for 40 looks');
+        assert.deepStrictEqual(burst[19].json, burst[0].json);
+        const ada = await read(t, 'desktop', as(t, ADA));
+        assert.ok(!ada.text.includes(BO_PC) && ada.json.hosts.some((h) => h.machine === ADA_DESKTOPS_ON), 'one person\'s lists never answer another\'s look');
+        t.clock.offset += 5_000;
+        await read(t, 'desktop', as(t, BO));
+        assert.strictEqual(bo() - before, 4, 'read again once the few seconds are over');
+    });
     await t.close();
 
     // On, but without Billing's address: no desktop starts on OpenVibe's machines (server/sessions/billing.js).
@@ -337,8 +356,10 @@ const names = (r) => r.json.hosts.map((h) => h.name);
         const twin = await read(real, 'desktop', as(real, CY));
         assert.deepStrictEqual([twin.status, twin.json.hosts], [200, []], 'both lists read: the twin name is caught, as a start would');
         bot.replies[`${CY}:browser`] = { hosts: [] };
+        real.clock.offset += 5_000;   // a list read in full is used again for a few seconds, as placement's is
         const alone = await read(real, 'desktop', as(real, CY));
         assert.deepStrictEqual(alone.json.hosts.map((h) => h.machine), [CY_BOX], 'no twin: offered');
+        real.clock.offset += 5_000;
         for (const mode of ['missing', 'nolist']) {
             bot.replies[`${CY}:desktop`] = mode;
             const r = await read(real, 'desktop', as(real, CY));

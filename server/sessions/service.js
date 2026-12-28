@@ -78,6 +78,8 @@ function sharedName(hosts, machine) {
 const otherKind = (kind) => (kind === 'desktop' ? 'browser' : 'desktop');
 // The request waits this long at most for Bot's lists; past it, placement makes the same check before any lease.
 const MACHINE_CHECK_MS = 3000;
+// How long one read of a person's desk-host list from Bot is used again (placement and GET /me/desk-hosts alike).
+const HOST_CACHE_MS = 5000;
 const AMBIGUOUS = (name) => `Two of your machines are named "${name}". Rename one in OpenVibe.Link, then ask again.`;
 
 /**
@@ -820,7 +822,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     async function hostsFor(subject, kind = 'browser') {
         const key = `${kind}:${subject}`;
         const c = hostCache.get(key);
-        if (c && now() - c.at < 5000) return c.hosts;
+        if (c && now() - c.at < HOST_CACHE_MS) return c.hosts;
         const hosts = await desks.hosts(subject, kind);
         hostCache.set(key, { at: now(), hosts });
         if (hostCache.size > 500) hostCache.clear();
@@ -885,9 +887,26 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     const CLASS = { 'user-owned': 'own', 'first-party': 'official', community: 'shared' };
     const RANK = { own: 0, official: 1, shared: 2 };
     const NAMES = { official: 'OpenVibe machine', shared: 'Community computer' };
+    // Bot counts every desk call of Run (lists, leases, lease checks, for everyone) against one limit for svc:run, so a
+    // look costs Bot what placement's own lists do: each of a person's lists is read once per HOST_CACHE_MS, and looks
+    // at the same time share that one read. Only a list read in full is kept; a failed read is asked again next time.
+    const strictLists = new Map();   // `${kind}:${subject}` → { at, pending, hosts: Promise }
+    function strictHosts(subject, kind) {
+        const key = `${kind}:${subject}`;
+        const c = strictLists.get(key);
+        if (c && (c.pending || now() - c.at < HOST_CACHE_MS)) return c.hosts;
+        const entry = { at: now(), pending: true, hosts: null };
+        entry.hosts = desks.hosts(subject, kind, { strict: true }).then(
+            (list) => { entry.pending = false; entry.at = now(); return list; },
+            (e) => { if (strictLists.get(key) === entry) strictLists.delete(key); throw e; });
+        strictLists.delete(key);
+        strictLists.set(key, entry);
+        if (strictLists.size > 500) strictLists.delete(strictLists.keys().next().value);
+        return entry.hosts;
+    }
     async function deskHosts(owner, kind = 'browser') {
         const subject = bare(owner);
-        const read = (k) => desks.hosts(subject, k, { strict: true });
+        const read = (k) => strictHosts(subject, k);
         const listed = await read(kind);
         let hosts = listed.filter((h) => h && h.online === true && typeof h.machine_id === 'string' && CLASS[h.trust]
             && (h.trust === 'user-owned' || h.shared === true) && (!Array.isArray(h.kinds) || h.kinds.includes(kind)));

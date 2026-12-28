@@ -24,6 +24,8 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   503, a 404 or a reply without a host list is 502. Read only, at Billing too: the public price book, the most you can pay,
   never your own price, whose read stores your price-lock day (a quote Run kept is no proof Billing still has one: an
   erased account loses it). Nothing names another person's machine. Local OpenAPI entry until openvibe-contracts has the route.
+  Each of a person's two Bot lists is read at most once per 5 s, looks at the same moment sharing one read (all of Run's
+  desk calls share one limit at Bot, so uncached looks from one person could use it up for everyone); a failed read is not kept.
 - Contributor terms offer only your own machines (follow-up of plan new 339): `PUT /api/v1/me/contributor` with
   `enabled: true` checks each listed machine against Network's internal list of user-owned machines, the list job
   placement reads, read afresh. A machine that is not yours is 422 `run.contributor.not_your_machine`, naming the
