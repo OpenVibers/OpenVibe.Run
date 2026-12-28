@@ -12,6 +12,7 @@ const assert = require('assert');
 const http = require('http');
 const { ids } = require('openvibe-contracts');
 const { boot, check, done } = require('./helpers/app');
+const { DeskError } = require('../server/sessions/desks');
 
 const ADA = ids.newId('user');
 const BO = ids.newId('user');
@@ -22,6 +23,10 @@ const COMMUNITY = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2D';
 const BARE = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2E';      // first-party but not sandboxed: never used for anyone
 const OFFLINE = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2F';
 const BO_PC = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2G';     // Bo's own, not lent to anyone
+const CY = ids.newId('user');
+const CY_BOX = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2H';    // Cy's, lending both kinds, named "Cy box"
+const CY_TWIN = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2J';   // Cy's, browser desks only, named "cy  BOX": the same name
+const NEWCOMER = ids.newId('user');                  // no machine, never priced at Billing before
 const HOUR = '100000000';                            // 10¢ an hour, in nano-USD
 
 /** Bot's GET /desk-hosts as Bot builds it: own machines only for their owner; a kind only where it is lent. */
@@ -31,15 +36,19 @@ function fakeDesks() {
         { owner: ADA, entry: { machine_id: ADA_DESKTOPS_ON, trust: 'user-owned', shared: false, online: true, free: 1, kinds: ['browser', 'desktop'], name: 'Ada laptop' } },
         { owner: ADA, entry: { machine_id: ADA_DESKTOPS_OFF, trust: 'user-owned', shared: false, online: true, free: 2, kinds: ['browser'], name: 'Ada tower' } },
         { owner: BO, entry: { machine_id: BO_PC, trust: 'user-owned', shared: false, online: true, free: 2, kinds: ['browser', 'desktop'], name: 'Bo secret box' } },
+        { owner: CY, entry: { machine_id: CY_BOX, trust: 'user-owned', shared: false, online: true, free: 1, kinds: ['browser', 'desktop'], name: 'Cy box' } },
+        { owner: CY, entry: { machine_id: CY_TWIN, trust: 'user-owned', shared: false, online: true, free: 1, kinds: ['browser'], name: 'cy  BOX' } },
         { entry: { machine_id: OFFICIAL, trust: 'first-party', shared: true, online: true, free: 3, kinds: ['browser', 'desktop'], limits: { owner: BO } } },
         { entry: { machine_id: COMMUNITY, trust: 'community', shared: true, online: true, free: 0, kinds: ['browser', 'desktop'], limits: null } },
         { entry: { machine_id: BARE, trust: 'first-party', shared: false, online: true, free: 4, kinds: ['browser', 'desktop'] } },
         { entry: { machine_id: OFFLINE, trust: 'first-party', shared: true, online: false, free: 0, kinds: ['browser', 'desktop'] } },
     ];
+    const state = { failing: null };   // a kind whose list Bot does not give (as desks.js throws when Bot does not answer)
     return {
-        enabled: true, note: 'a fake Bot', calls,
+        enabled: true, note: 'a fake Bot', calls, state,
         async hosts(subject, kind = 'browser') {
             calls.push(['hosts', subject, kind]);
+            if (state.failing === kind) throw new DeskError(503, 'run.session.bot_unavailable', 'Bot did not answer (a test)', { retryable: true });
             return machines.filter((m) => (!m.owner || m.owner === subject) && m.entry.kinds.includes(kind)).map((m) => ({ ...m.entry }));
         },
         async lease() { calls.push(['lease']); throw new Error('a read never leases'); },
@@ -50,18 +59,32 @@ function fakeDesks() {
     };
 }
 
+/**
+ * OpenVibe.Billing as it answers (server/api/internal.js, server/api/v1.js, server/app.js, server/ops/price-book.js):
+ * a person's price (/internal/credits/prices/<usr_…>) stores their price-lock day the first time it is read
+ * (forSubject → lockOf) and is served while frozen; a hold is refused while frozen (notFrozen, 503 billing.frozen);
+ * the public price book (/api/v1/prices) and /api/health (`frozen`) write nothing. `down`: Billing does not answer.
+ */
 function fakeBilling() {
     const calls = [];
-    const state = { down: false };
+    const locks = new Set();
+    const state = { down: false, frozen: false, health: null };
+    const book = [{ item: 'computer.hour', kind: 'unit_price_nano', unit: 'hour', value: HOUR, effective_from: '2026-12-01T00:00:00.000Z', note: '' }];
     const server = http.createServer((req, res) => {
         calls.push([req.method, req.url]);
         const send = (status, doc) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(doc)); };
-        if (state.down) return send(503, { code: 'billing.frozen' });
-        const m = /^\/internal\/credits\/prices\/(usr_[0-9A-Z]+)$/.exec(req.url);
-        if (req.method === 'GET' && m) return send(200, { subject: m[1], prices: [{ item: 'computer.hour', kind: 'unit_price_nano', unit: 'hour', value: HOUR }] });
+        if (state.down) return send(503, { code: 'billing.unavailable' });
+        if (req.method === 'GET' && req.url === '/api/health') return send(200, state.health || { ok: true, service: 'billing', frozen: state.frozen });
+        if (req.method === 'GET' && req.url === '/api/v1/prices') return send(200, { rule: 'the lower one', current: book, history: { 'computer.hour': book }, promotions: [] });
+        const m = /^\/internal\/credits\/prices\/(usr_[0-9A-Za-z]+)$/.exec(req.url);
+        if (req.method === 'GET' && m) {
+            locks.add(m[1]);
+            return send(200, { subject: m[1], locked_at: '2026-12-28T00:00:00.000Z', prices: book.map((p) => ({ ...p, today: p.value, locked: false })), membership: null });
+        }
+        if (req.method === 'POST' && req.url === '/internal/credits/holds' && state.frozen) return send(503, { code: 'billing.frozen' });
         send(404, { code: 'not_found' });
     });
-    return { calls, state, server };
+    return { calls, locks, state, server };
 }
 
 const as = (t, subject) => ({ token: t.network.signUser({ subject }) });
@@ -84,14 +107,14 @@ const names = (r) => r.json.hosts.map((h) => h.name);
         assert.deepStrictEqual(browsers.json.hosts.filter((h) => h.class === 'own').map((h) => h.machine).sort(), [ADA_DESKTOPS_ON, ADA_DESKTOPS_OFF].sort(), 'both lend it browser desks');
     });
 
-    await check('an official host is listed with the hour price Billing would ask this person, in approved_hour_nano units and in words', async () => {
+    await check('an official host is listed with the most an hour costs (today\'s price book), in approved_hour_nano units and in words', async () => {
         billing.calls.length = 0;
         const r = await read(t, 'desktop', as(t, ADA));
         const official = r.json.hosts.filter((h) => h.class === 'official');
-        assert.deepStrictEqual(official, [{ name: 'OpenVibe machine', class: 'official', free: true, hour_nano: HOUR, price: '$0.10 an hour' }], 'one: the unsandboxed and the offline ones a start would never use are left out');
+        assert.deepStrictEqual(official, [{ name: 'OpenVibe machine', class: 'official', free: true, hour_nano: HOUR, price: 'up to $0.10 an hour' }], 'one: the unsandboxed and the offline ones a start would never use are left out; "up to": a lower locked price, or a free start outside the credits rollout, is what is charged');
         assert.deepStrictEqual(r.json.payments, { open: true, detail: null });
         assert.deepStrictEqual(r.json.kind, 'desktop');
-        assert.deepStrictEqual(billing.calls, [['GET', `/internal/credits/prices/${ADA}`]], 'a price read and nothing else: no quote, no hold');
+        assert.deepStrictEqual(billing.calls.map((c) => c.join(' ')).sort(), ['GET /api/health', 'GET /api/v1/prices'], 'the public price book and the freeze, nothing else: no person\'s price, no quote, no hold');
         const browser = await read(t, 'browser', as(t, ADA));
         assert.deepStrictEqual(browser.json.hosts.filter((h) => h.class === 'official').map((h) => h.price), ['free'], 'a browser desk is not charged by the desktop billing');
         assert.strictEqual(await t.db.value('SELECT count(*)::int FROM run_sessions'), 0, 'reading writes no session');
@@ -134,6 +157,48 @@ const names = (r) => r.json.hosts.map((h) => h.name);
         assert.deepStrictEqual(op['x-openvibe-capabilities'], ['run.session.create']);
         assert.deepStrictEqual(op.parameters[0].schema.enum, ['browser', 'desktop']);
         assert.ok(doc.paths['/api/v1/sessions'], 'the contracts\' own paths are kept');
+    });
+
+    await check('a look never touches the person\'s billing record: no price-lock day is stored, with machines or none, read twice at once', async () => {
+        billing.calls.length = 0;
+        const [a, b, c] = await Promise.all([read(t, 'desktop', as(t, NEWCOMER)), read(t, 'desktop', as(t, NEWCOMER)), read(t, 'desktop', as(t, ADA))]);
+        for (const r of [a, b, c]) assert.strictEqual(r.status, 200, r.text);
+        assert.deepStrictEqual([...billing.locks], [], 'Billing stored no price lock for anyone');
+        assert.ok(!billing.calls.some((x) => x[1].startsWith('/internal/')), 'no internal Billing route at all');
+        assert.deepStrictEqual(a.json.hosts.map((h) => h.class), ['official'], 'no machine of their own: the official one');
+    });
+
+    await check('Billing frozen: it still serves prices but refuses holds, so no priced host is offered and payments say it is paused', async () => {
+        billing.state.frozen = true;
+        try {
+            const r = await read(t, 'desktop', as(t, ADA));
+            assert.strictEqual(r.status, 200, r.text);
+            assert.deepStrictEqual(r.json.hosts.map((h) => h.class), ['own']);
+            assert.deepStrictEqual(r.json.payments, { open: false, detail: 'Paying at OpenVibe is paused just now, so no desktop starts on its machines until it resumes. Your own machines still work.' });
+            assert.strictEqual(r.json.hosts[0].price, 'free');
+        } finally { billing.state.frozen = false; }
+    });
+
+    await check('a Billing health that does not say whether it is frozen is no answer: no priced host, never "open"', async () => {
+        billing.state.health = { ok: true, service: 'billing' };
+        try {
+            const r = await read(t, 'desktop', as(t, ADA));
+            assert.deepStrictEqual(r.json.hosts.map((h) => h.class), ['own']);
+            assert.strictEqual(r.json.payments.open, false);
+            assert.match(r.json.payments.detail, /could not read the price/);
+        } finally { billing.state.health = null; }
+    });
+
+    await check('Bot not giving the other kind\'s list: 503 to try again, never an own machine whose twin name it could not check', async () => {
+        desks.state.failing = 'browser';
+        try {
+            const r = await read(t, 'desktop', as(t, CY));
+            assert.deepStrictEqual([r.status, r.json && r.json.code], [503, 'run.session.bot_unavailable'], r.text);
+            assert.ok(!r.text.includes(CY_BOX) && !r.text.includes('Cy box'));
+        } finally { desks.state.failing = null; }
+        const ok = await read(t, 'desktop', as(t, CY));
+        assert.strictEqual(ok.status, 200, ok.text);
+        assert.deepStrictEqual(ok.json.hosts.filter((h) => h.class === 'own'), [], 'both lists read: "Cy box" shares its name with a browser-only machine, so it is not offered');
     });
 
     await check('Billing not answering: the priced host is left out and payments say why', async () => {

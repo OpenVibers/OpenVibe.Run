@@ -16,10 +16,11 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 - Which machines would lend you a desk, and for how much: `GET /api/v1/me/desk-hosts?kind=browser|desktop` lists the
   hosts a new session of that kind would go to now (your own machines lending it, official hosts, community hosts if
-  you chose them), each with its name, class, room yes or no and the hour price the desktop billing would ask of you
-  (`hour_nano`, the unit of `approved_hour_nano`, and in words), plus whether a priced desktop can be paid now. Your
-  sign-in or a service acting for you with `run.session.create`; a service naming nobody is 403. Read only; nothing
-  names another person's machine. Local OpenAPI entry until openvibe-contracts has the route.
+  you chose them), each with its name, class, room yes or no and the most an hour costs you there (`hour_nano`, the
+  unit of `approved_hour_nano`, and in words), plus whether Billing takes a priced desktop's hold now (not while it is
+  frozen). Your sign-in or a service acting for you with `run.session.create`; a service naming nobody is 403; Bot not
+  giving either of its lists is 503. Read only, at Billing too: the public price book, never the person's own price,
+  whose first read sets their price-lock day. Nothing names another person's machine. Local OpenAPI entry until openvibe-contracts has the route.
 - Contributor terms offer only your own machines (follow-up of plan new 339): `PUT /api/v1/me/contributor` with
   `enabled: true` checks each listed machine against Network's internal list of user-owned machines, the list job
   placement reads, read afresh. A machine that is not yours is 422 `run.contributor.not_your_machine`, naming the
