@@ -278,6 +278,22 @@ async function cancel(db, id, projectId, at) {
 }
 
 /**
+ * Inside the account erasure's transaction (server/account-data.js): the queued jobs of these requesters end
+ * `cancelled`, as cancel() ends one, and a start wait holding one ends with it. A queued job was never sent anywhere,
+ * so nothing is left to send after the person is gone; a poller that read the row before this moved it finds it no
+ * longer queued when it records the send, and asks the worker to stop it (server/jobs/poller.js placeOne()).
+ * → rows ended
+ */
+async function cancelQueuedOf(t, requesters, at) {
+    const rows = await t.many(
+        `UPDATE run_jobs SET state = 'cancelled', updated_at = $2, finished_ms = $2
+         WHERE requester = ANY($1::text[]) AND state = 'queued' RETURNING *`,
+        [requesters, at]);
+    for (const row of rows) await startWaits.endHold(t, row, at);
+    return rows.length;
+}
+
+/**
  * Put a placed job back in the queue after its worker refused it before it started (not_ready, shutting_down):
  * placement, timings, meter and placed_at are cleared, so the row reads as queued again. Only a row that never
  * started, read no usage and has no cancel pending moves. → the row, or null.
@@ -423,7 +439,7 @@ function readResult(row) {
 
 module.exports = {
     // The store surface the API and the dispatcher bridge (plan T14 step 6) use.
-    put, mint, byKey, get, getMany, getOwn, list, adminList, cancel, requeue, mirror, settle, toJob, readResult, frameOf,
+    put, mint, byKey, get, getMany, getOwn, list, adminList, cancel, cancelQueuedOf, requeue, mirror, settle, toJob, readResult, frameOf,
     // The poller's reads (waiting → placed → active → ended).
     waiting, active, trackedOpen, dueTtl,
 };

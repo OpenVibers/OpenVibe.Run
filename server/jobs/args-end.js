@@ -21,9 +21,10 @@
  * soon as they have ended, however old they are: what a person sent (a prompt, a clip, a page's text) leaves with them,
  * and a hash of a short text would only be a guessable copy of it. args_ended is then the string ERASED, and a repeat
  * of such a job's idempotency key is a conflict (server/jobs/store.js mint()), because nothing is left to compare it to.
- * The erasure does it at once for the jobs that have ended; one that has not keeps its arguments, since a node may still
- * need them, and eraseDeleted() takes them on the first tick after it ends. Rows tombstoned before this was written are
- * found the same way.
+ * The erasure does it at once for the jobs that have ended, and for the queued ones, which it ends cancelled first
+ * (server/jobs/store.js cancelQueuedOf()): never sent, they are never sent after the person is gone. A placed or
+ * running one keeps its arguments, since a node may still need them, and eraseDeleted() takes them on the first tick
+ * after it ends. Rows tombstoned before this was written are found the same way.
  */
 const { createHash } = require('crypto');
 const { looksLikeRef } = require('./input-refs');

@@ -23,6 +23,7 @@
  * deletion: it is the money record.
  */
 const crypto = require('crypto');
+const accountData = require('../account-data');
 
 const SCOPES = {
     view: ['session_id', 'subject'], session: ['session_id'], task: ['task_id'], workspace: ['actor_id'], agent: ['actor_id'], all: [],
@@ -33,7 +34,7 @@ const FORMS = {
 };
 const DELETED = 'deleted by its person';
 // The row may go: the session has ended, Bot no longer holds its desk, and Billing has settled (or never had) its money.
-const ERASABLE = "state = 'ended' AND desk_cleanup_after IS NULL AND (billing_state IS NULL OR billing_state NOT IN ('quoted', 'held'))";
+const ERASABLE = `state = 'ended' AND desk_cleanup_after IS NULL AND ${accountData.SETTLED}`;
 
 class DeletionError extends Error {
     constructor(status, code, detail) { super(detail); this.status = status; this.code = code; this.detail = detail; }
@@ -57,7 +58,7 @@ function parse(body) {
 function createDeletion({ db, sessions, now = () => Date.now() }) {
     // The account erase for `all` leaves run_sessions alone: this module erases the sessions it has stopped itself, and
     // keeps the ones whose desk may still be on its machine (or that opened while it ran) until they are stopped.
-    const erasing = require('../account-data').create({ db, keep: ['run_sessions'] });
+    const erasing = accountData.create({ db, keep: ['run_sessions'] });
 
     function record(scope, target) {
         const erased = {};

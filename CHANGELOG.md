@@ -6,6 +6,10 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Fixed
 
+- When a person deletes their account, their queued jobs end `cancelled` in the erasure and lose their arguments,
+  input refs included, so none is sent after they are gone; a start wait holding one ends too. A desktop whose money
+  Billing has not settled yet stays on record, so its minutes are charged and its hold given back; the account
+  deletion now keeps it as scoped deletion's `all` already did.
 - Job polling rotates through bounded queued and active batches so older unplaceable or running jobs cannot hide
   later jobs. Output cursors, delivered cancels and consecutive missing-job counts survive between pages.
 - Large job-output bursts are split into complete Unicode-safe stream events instead of losing everything after

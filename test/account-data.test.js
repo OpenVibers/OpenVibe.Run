@@ -1,7 +1,8 @@
 'use strict';
 /**
  * ADR-033: Run's part of an account export and deletion. A person's open browser sessions are exported (their
- * settings and timing, never a ticket) and deleted; someone else's stay. The guard fails when a new table with a
+ * settings and timing, never a ticket) and deleted; someone else's stay. A desktop whose money Billing has not settled
+ * yet (quoted or held) stays, so its minutes are still charged and its hold given back; a settled one goes. The guard fails when a new table with a
  * person column is neither covered nor exempted with a reason.
  *
  * The consumer's route is checked too: POST /internal/events answers the delivery (a bad signature is refused),
@@ -37,11 +38,15 @@ const B = 'usr_01JZ0000000000000000000BBB';
             await d.db.exec(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, width, height, ttl_s, idle_s, created_at)
                 VALUES ($1, $2, $3, 'browser', 'browser', 1280, 720, 900, 60, 1)`, [snapId, sessId, `user:${subject}`]);
         }
+        // Ada's desktops: one Billing still has to settle (held), one whose hold was never confirmed (quoted), one settled.
+        for (const [name, state] of [['held', 'held'], ['quoted', 'quoted'], ['paid', 'settled']]) {
+            await d.db.exec(`INSERT INTO run_sessions (id, owner, kind, state, width, height, ttl_s, idle_s, request_digest, created_at, updated_at, billing_state)
+                VALUES ($1, $2, 'desktop', 'ended', 1280, 720, 900, 60, 'digest', 2, 2, $3)`, [`ses_ada_${name}`, `user:${A}`, state]);
+        }
         const part = await accountData.exportPart(A);
         const file = part.files.find((f) => f.name === 'sessions.json');
         assert.ok(file, 'sessions.json is in the part');
-        assert.strictEqual(file.content.length, 1);
-        assert.strictEqual(file.content[0].id, 'ses_ada');
+        assert.deepStrictEqual(file.content.map((r) => r.id).sort(), ['ses_ada', 'ses_ada_held', 'ses_ada_paid', 'ses_ada_quoted']);
         const contributor = part.files.find((f) => f.name === 'contributor-terms.json');
         assert.ok(contributor, 'contributor-terms.json is in the part');
         assert.strictEqual(contributor.content.length, 1);
@@ -58,12 +63,15 @@ const B = 'usr_01JZ0000000000000000000BBB';
         assert.deepStrictEqual(snaps.content.map((r) => r.id), ['snap_ada'], 'only their own snapshots are exported');
 
         const counts = await accountData.erase([A]);
-        assert.strictEqual(counts.erased.run_sessions, 1);
+        assert.strictEqual(counts.erased.run_sessions, 2, `the session and the settled desktop: ${JSON.stringify(counts)}`);
+        assert.strictEqual(counts.retained.run_sessions, 2, 'the two desktops Billing has not settled are kept');
         assert.strictEqual(counts.erased.run_session_snapshots, 1, 'their snapshots are erased with the account');
         assert.strictEqual(Number(await d.db.value('SELECT count(*) FROM run_session_snapshots WHERE owner = $1', [`user:${B}`])), 1, "Bo's snapshots stay");
         assert.strictEqual(counts.erased.run_contributor_choices, 1, 'contributor terms are erased with the account');
         const left = (await d.db.many('SELECT owner FROM run_sessions')).map((r) => r.owner);
-        assert.deepStrictEqual(left, [`user:${B}`], 'only Bo\'s session is left');
+        assert.deepStrictEqual((await d.db.many('SELECT id, owner, billing_state FROM run_sessions WHERE owner = $1 ORDER BY id', [`user:${A}`])).map((r) => [r.id, r.billing_state]),
+            [['ses_ada_held', 'held'], ['ses_ada_quoted', 'quoted']], 'what Billing still settles from stays, as it was');
+        assert.deepStrictEqual(left.filter((o) => o !== `user:${A}`), [`user:${B}`], 'and Bo\'s session');
         assert.strictEqual(await d.db.value('SELECT requester FROM run_jobs WHERE id = $1', ['job_01JZ0000000000000000000ADA']), 'user:deleted', 'the job stays, without its requester');
         assert.strictEqual(await d.db.value('SELECT requester FROM run_jobs WHERE id = $1', ['job_01JZ0000000000000000000BQB']), `user:${B}`, 'Bo\'s job is untouched');
         assert.strictEqual(counts.retained.run_jobs_tombstoned, 1);
