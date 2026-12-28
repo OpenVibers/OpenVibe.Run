@@ -98,7 +98,7 @@ Jobs: `POST /api/v1/jobs` (201/200 idempotent), `GET /jobs/:id`, `GET /jobs`, `P
 `GET /admin/jobs`. Creation workflows: `POST /api/v1/workflows/:id/runs` (a person's filled-in form → one Writer run;
 off unless `RUN_WORKFLOW_STARTS=on`, [server/plays/start.js](server/plays/start.js)). Sessions: `POST /api/v1/sessions`, `GET /sessions`, `GET /sessions/:id`,
 `POST /sessions/:id/commands`, `POST /sessions/:id/end`, `GET /me/desk-hosts?kind=` (the hosts a start would use and
-the most an hour costs, read only and never the person's own Billing price, whose first read sets their price-lock day; local OpenAPI entry in [server/api/openapi-local.js](server/api/openapi-local.js)). Compute (operator, signed-in user in
+the most an hour costs, read only: the person's own Billing price only once a quote of theirs on a Run session shows Billing keeps their price-lock day (its first read sets it), the public price before that (`exact: false`); Bot's lists read strictly (a 404 or no list is 502); local OpenAPI entry in [server/api/openapi-local.js](server/api/openapi-local.js)). Compute (operator, signed-in user in
 `RUN_COMPUTE_OPERATORS`/owner, same-origin writes): `/api/v1/compute`, `/compute/pools/:pool/quotes`,
 `POST /compute/pools/:pool/strategy`, `POST /compute/rentals/:id/bind`. Machine: `/api/health`, `/api/ready`,
 `/release.json`, `/metrics` (direct loopback only).

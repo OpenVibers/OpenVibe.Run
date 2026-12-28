@@ -193,14 +193,18 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   `run.session.create` that names them in `X-OV-Subject` (a service naming nobody gets 403 `run.desk_hosts.person_only`).
   It lists the hosts a new session of that kind would go to now, by placement's own rules: online, sandboxed unless your
   own, community only if you chose it, your own machine only under a name none of your others shares (both of Bot's
-  lists are read; one Bot does not give is 503, never "no twin"), and a machine that charges only while Billing takes
-  holds (not frozen). Each has `name`, `class` (`own`, `official`, `shared`), `free` (room now, yes or no), `hour_nano`
-  (the most an hour costs you, in the unit of `approved_hour_nano`: today's price on OpenVibe's machines, where a lower
-  locked price, or a free start while paying is not open to you yet, is what is charged; `"0"` on your own machines)
+  lists are read strictly; one Bot does not give is 503, and a 404, a reply without a host list or an entry Run cannot
+  read is 502, never "no twin" nor "no machines"), and a machine that charges only while Billing takes holds (not
+  frozen; one whose price is 0 takes no hold and stays listed). Each has `name`, `class` (`own`, `official`, `shared`), `free` (room now, yes or no), `hour_nano`
+  (the most an hour costs you, in the unit of `approved_hour_nano`: on OpenVibe's machines your own price once Billing
+  keeps your price-lock day, else today's price, the most yours can be; a free start while paying is not open to you
+  yet is still free; `"0"` on your own machines), `exact` (whether `hour_nano` is your own price, not that bound)
   and `price` in words ("up to $0.10 an hour"); your own machines also carry their `machine` id. Nothing names another
   person's machine. `payments` is `{ open, detail }`: whether Billing takes a priced desktop's hold now, and why not.
-  It reads Billing's public price book and its freeze, never the person's own price (whose first read stores their
-  price-lock day): no quote, no hold, no row, nothing written at Billing. The OpenAPI entry is local
+  It reads Billing's freeze and the person's own price only when one of their sessions already carries a quote
+  (`billing_hour_nano`, written only after Billing answered that read, so Billing keeps their price-lock day and the read
+  stores nothing; Run sends no `joined_at`); otherwise the public price book, never the person's own price (whose first
+  read stores their price-lock day): no quote, no hold, no row, nothing written at Billing. The OpenAPI entry is local
   ([server/api/openapi-local.js](server/api/openapi-local.js)) until openvibe-contracts describes the route.
 - **Events.** `run.session.started` and `run.session.ended`, in the transaction that records each.
 - **Scoped deletion** (`server/sessions/deletion.js`, off unless `RUN_SCOPED_DELETION=1`). The person picks one

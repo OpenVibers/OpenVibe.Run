@@ -873,37 +873,45 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     // The hosts a new session of `kind` from this person would go to now, by place()'s own rules: Bot's list for them,
     // online, sandboxed unless their own, not held by an unsettled rental, community only for a person who chose it, an
     // own machine only under a name none of their others shares (both of Bot's lists read, or no answer), and a
-    // machine that charges only while Billing takes holds, at the most it can cost (today's price: a person's locked
-    // price is lower, and one paying is not open to yet starts free). Reads only: no lease, no hold, no row, and
-    // nothing at Billing (never the person's own price, whose first read stores their price-lock day). Nothing names another person's machine (no id, no address,
-    // no owner, nothing about its other users): only the person's own machines carry their id and their own name.
+    // machine that charges only while a start there can go ahead (billing quote: the person's own price when Billing
+    // already keeps their price-lock day, else today's public price, the most it can be; a free one needs no hold).
+    // Reads only: no lease, no hold, no row, and nothing written at Billing. Nothing names another person's machine
+    // (no id, no address, no owner, nothing about its other users): only the person's own machines carry their id and
+    // their own name.
+    // Both of Bot's lists are read strictly and not from the placement cache: a 404, a reply without a host list or an
+    // entry Run cannot read is a failed read (502), never "no machines", which would offer an own machine whose twin
+    // name was never checked (a start then refuses it) or hide them all.
     const CLASS = { 'user-owned': 'own', 'first-party': 'official', community: 'shared' };
     const RANK = { own: 0, official: 1, shared: 2 };
     const NAMES = { official: 'OpenVibe machine', shared: 'Community computer' };
     async function deskHosts(owner, kind = 'browser') {
         const subject = bare(owner);
-        const listed = await hostsFor(subject, kind);
+        const read = (k) => desks.hosts(subject, k, { strict: true });
+        const listed = await read(kind);
         let hosts = listed.filter((h) => h && h.online === true && typeof h.machine_id === 'string' && CLASS[h.trust]
             && (h.trust === 'user-owned' || h.shared === true) && (!Array.isArray(h.kinds) || h.kinds.includes(kind)));
         if (hosts.some((h) => h.trust === 'user-owned')) {
             // The other kind's list is needed to know a name is not shared: one Bot did not give is no answer, never an
-            // empty list (placement would wait, then refuse the duplicate), so the read fails as Bot's own does (503).
-            const all = [].concat(listed, (await hostsFor(subject, otherKind(kind))) || []);
+            // empty list (placement would wait, then refuse the duplicate), so the read fails as Bot's own does.
+            const all = [].concat(listed, await read(otherKind(kind)));
             hosts = hosts.filter((h) => h.trust !== 'user-owned' || !sharedName(all, h.machine_id));
         }
         if (broker) hosts = await broker.available(hosts);
         if (!await placementChoices.allowsCommunity(subject)) hosts = hosts.filter((h) => h.trust !== 'community');
-        const pay = kind === 'desktop' && typeof money.quote === 'function' ? await money.quote() : { hour_nano: '0', open: true, detail: null };
+        const free = { hour_nano: '0', exact: true, open: true, detail: null };
+        const pay = kind === 'desktop' && typeof money.quote === 'function' ? await money.quote(owner) : free;
         const { usd } = require('./billing');
         const out = [];
         for (const h of hosts) {
             const charged = money.charged({ kind }, h);
-            if (charged && !pay.open) continue;
+            // A priced start waits while Billing takes no hold; a free one (hour 0) takes none and starts.
+            if (charged && (pay.hour_nano == null || (pay.hour_nano !== '0' && !pay.open))) continue;
             const hour = charged ? pay.hour_nano : '0';
             const cls = CLASS[h.trust];
             const name = cls === 'own' && typeof h.name === 'string' ? shownName(h.name) : '';
             out.push({ name: name || NAMES[cls] || 'Your computer', class: cls, ...(cls === 'own' ? { machine: h.machine_id } : {}),
-                free: Number(h.free) > 0, hour_nano: hour, price: hour === '0' ? 'free' : `up to ${usd(BigInt(hour))} an hour` });
+                free: Number(h.free) > 0, hour_nano: hour, exact: charged ? pay.exact : true,
+                price: hour === '0' ? 'free' : `up to ${usd(BigInt(hour))} an hour` });
         }
         out.sort((a, b) => (RANK[a.class] - RANK[b.class]) || (Number(b.free) - Number(a.free)));
         return { kind, hosts: out, payments: { open: pay.open, detail: pay.detail } };
