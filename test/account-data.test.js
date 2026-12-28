@@ -68,10 +68,12 @@ const B = 'usr_01JZ0000000000000000000BBB';
         assert.strictEqual(counts.erased.run_session_snapshots, 1, 'their snapshots are erased with the account');
         assert.strictEqual(Number(await d.db.value('SELECT count(*) FROM run_session_snapshots WHERE owner = $1', [`user:${B}`])), 1, "Bo's snapshots stay");
         assert.strictEqual(counts.erased.run_contributor_choices, 1, 'contributor terms are erased with the account');
-        const left = (await d.db.many('SELECT owner FROM run_sessions')).map((r) => r.owner);
-        assert.deepStrictEqual((await d.db.many('SELECT id, owner, billing_state FROM run_sessions WHERE owner = $1 ORDER BY id', [`user:${A}`])).map((r) => [r.id, r.billing_state]),
-            [['ses_ada_held', 'held'], ['ses_ada_quoted', 'quoted']], 'what Billing still settles from stays, as it was');
-        assert.deepStrictEqual(left.filter((o) => o !== `user:${A}`), [`user:${B}`], 'and Bo\'s session');
+        // What Billing still settles from stays, its money as it was. The held one is settled or released by its hold id
+        // alone, so it leads to no one any more; the quoted one's hold ask still names the person (holdBody()).
+        assert.deepStrictEqual((await d.db.many("SELECT id, owner, billing_state FROM run_sessions WHERE id LIKE 'ses_ada%' ORDER BY id")).map((r) => [r.id, r.owner, r.billing_state]),
+            [['ses_ada_held', 'user:deleted', 'held'], ['ses_ada_quoted', `user:${A}`, 'quoted']], 'what Billing still settles from stays, as it was');
+        const left = (await d.db.many("SELECT owner FROM run_sessions WHERE id NOT LIKE 'ses_ada%'")).map((r) => r.owner);
+        assert.deepStrictEqual(left, [`user:${B}`], 'and Bo\'s session');
         assert.strictEqual(await d.db.value('SELECT requester FROM run_jobs WHERE id = $1', ['job_01JZ0000000000000000000ADA']), 'user:deleted', 'the job stays, without its requester');
         assert.strictEqual(await d.db.value('SELECT requester FROM run_jobs WHERE id = $1', ['job_01JZ0000000000000000000BQB']), `user:${B}`, 'Bo\'s job is untouched');
         assert.strictEqual(counts.retained.run_jobs_tombstoned, 1);
