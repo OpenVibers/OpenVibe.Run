@@ -4,8 +4,52 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ## Unreleased
 
+### Fixed
+
+- When a person deletes their account, their queued jobs end `cancelled` in the erasure and lose their arguments,
+  input refs included, so none is sent after they are gone; a start wait holding one ends too, and each writes its
+  `run.job.cancelled` (and the agent step's end) and ends its stream. A job submitted for them in the two hours after,
+  under a delegation Run cached before the erasure, is refused instead of queued under their id, and so is a session
+  opened for them (with the sign-in they had before, or by a service naming them); a queued job the poller had read
+  before the erasure is checked again right before its send, and not sent. Their open sessions
+  and desktops end in the erasure, so none is placed, extended, metered or saved afterwards; a desktop whose money
+  Billing has not settled yet, or whose desk is still being closed, keeps only its row's money and desk record, so its
+  minutes are charged and its hold given back, and the deleted accounts' sweep removes that row once both are done;
+  one whose settle Billing left unresolved keeps its row and Billing's answer for good, and a row kept only for its
+  money names no one. A placed job of theirs that its node refuses is not queued again for another node, but ends
+  cancelled; a job of theirs placed or running at the erasure now mirrors its start and ends with its event (its
+  requester reads `system:deleted`), and the project's job list stays readable. No sign-in of theirs is saved after the
+  erasure, not by a save that was under way, nor by a sign-out with their old sign-in; and no snapshot of a session row
+  the erasure kept is taken (404), nor kept from a capture that was under way.
+- Job polling rotates through bounded queued and active batches so older unplaceable or running jobs cannot hide
+  later jobs. Output cursors, delivered cancels and consecutive missing-job counts survive between pages.
+- Large job-output bursts are split into complete Unicode-safe stream events instead of losing everything after
+  65,536 characters. A reconnect cursor ahead of a restarted or reclaimed stream replays its retained events,
+  including the seeded state and terminal end.
+
 ### Added
 
+- Which machines would lend you a desk, and for how much: `GET /api/v1/me/desk-hosts?kind=browser|desktop` lists the
+  hosts a new session of that kind would go to now (your own machines lending it, official hosts, community hosts if
+  you chose them), each with its name, class, room yes or no and the most an hour costs you there (`hour_nano`, the
+  unit of `approved_hour_nano`, and in words; `exact` only when it is 0), plus whether Billing takes a priced
+  desktop's hold now (not while it is frozen, when the host stays listed as not open, since a start free to you still goes ahead; a free desktop needs none; a price Run could not read
+  leaves the host listed with `hour_nano: null`, not open). Your sign-in or a service
+  acting for you with `run.session.create`; a service naming nobody is 403; Bot not answering either of its lists is
+  503, a 404 or a reply without a host list is 502. Read only, at Billing too: the public price book, the most you can pay,
+  never your own price, whose read stores your price-lock day (a quote Run kept is no proof Billing still has one: an
+  erased account loses it). Nothing names another person's machine. Local OpenAPI entry until openvibe-contracts has the route.
+  Each of a person's two Bot lists is read at most once per 5 s, looks at the same moment sharing one read (all of Run's
+  desk calls share one limit at Bot, so uncached looks from one person could use it up for everyone); a failed read is not kept.
+- A person's own creation workflows (plan new 337): `POST /api/v1/workflows/submissions` takes `{ play, blueprint,
+  destination }` from a person (a first-party service acting for them), runs the same `review()` OpenVibe's Blog post
+  workflow passes, and answers its result: 201 with `review` when it passes, 422 `run.workflow_review_failed` with
+  `review.errors` when it does not (nothing kept). Both documents must name the person as author (422
+  `run.workflow_not_yours`), Run's own ids are taken (409), and a play version never changes (the same again is 200,
+  other documents 409). `GET /api/v1/workflows/submissions` lists the person's own that pass review today, through the
+  same project and service only, a page at a time (`?cursor=`, `next_cursor`: a page reads at most 200 kept rows and
+  its cursor leads past those that fail review, so no older one that passes is out of reach); nothing is public. Off unless `RUN_WORKFLOW_SUBMISSIONS=on`; exported and erased with
+  the account (migration 0053).
 - Contributor terms offer only your own machines (follow-up of plan new 339): `PUT /api/v1/me/contributor` with
   `enabled: true` checks each listed machine against Network's internal list of user-owned machines, the list job
   placement reads, read afresh. A machine that is not yours is 422 `run.contributor.not_your_machine`, naming the
@@ -14,6 +58,17 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   when a newer save landed (an "off") is 409 `run.contributor.changed`, so the "off" stays; the same document sent
   twice at once is one save. `inForce(subject)` gives the terms an enforcer may use: only the machines the person owns
   now, terms saved before this check included, and off when none is left. Nothing reads the terms yet.
+- Jobs that wait for their start (plan 377, off by default): with `RUN_JOB_START_WAITS=on`, a create naming `starts_at`
+  (at most 7 days ahead) holds the job queued in an openvibe-sdk/events time wait on the new `event_waits` table
+  (migration 0050, `waitsSchema()`), made in the create's own transaction; the wait's `onEnd` releases the job in the
+  wait's transaction and the poller places it. Its `ttl_ms` counts from the start. A held job is neither placed nor
+  counted as compute demand. Cancelling it ends its wait. Any start still ahead holds the job, however near, and a start
+  finer than a millisecond is read rounded up, so a job is never placed before its start. A job whose inputs are in the
+  2 h input store may not wait for a later start at all (422 `run.job.starts_after_inputs`): the store says only whether
+  the bytes are there, not how long they stay. Off, `starts_at` is 422 `run.job.starts_at_off`, and jobs held
+  while it was on are still released at their start. The released `run.job-create-request@1` (1.0.0) has no
+  `starts_at` and refuses extras, so Run reads `starts_at` itself before the contract, in 1.1.0's own form
+  (OpenVibe.Contracts #596; any other form is 400), and the contract checks the rest; remove that with the pin to 1.1.0.
 - `scripts/backfill-args-end.js`: a one-off for jobs created before 2026-12-22 13:00 UTC, which the sweep of ended
   jobs' long arguments never takes, so their stream sound (~54 GB) stays. A dry run by default (counts the old ended
   rows still due); `--apply` removes their long texts through the sweep's own statement (`sweep({ before })`), keeping
@@ -31,6 +86,15 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   30 s (migrations 0035, 0036). The submit's check and insert and the sweep's last look for a live job naming the
   bytes and their removal hold one lock per ref, so a job is never accepted on bytes another job's end is removing.
   Without one, refs pass through unchecked.
+- A start route for creation workflows (plan new 337), off unless `RUN_WORKFLOW_STARTS=on`:
+  `POST /api/v1/workflows/:id/runs` takes a person's filled-in form (`{ inputs, model? }`, through a service acting
+  for them) and starts one run of the Writer role as a `linux` job. openvibe-sdk/agents/blueprint `compile()` fills the
+  form with no install, so every tool asks first and the money budget is the SDK's one-time cap, of which the Writer
+  gets its share. A field sent as null, an object or a list is 422, never a run on the words "null". The
+  Idempotency-Key is permanent, as on `POST /jobs`, and is at most 109 characters here (it is kept as
+  `workflow:<id>:<key>`), checked before anything is stored. While Run drains for an update (`RUN_DRAIN_FILE`) a
+  new start is 503 `run.draining` and writes nothing, as on the other producers; a repeat still answers its run. When
+  starts are on and a machine can take the job, the `/workflows` card shows the start call.
 - A creation workflow next to the race (plan new 337): `blog-post`, an `agents.play@1` whose writer role runs the
   `agents.blueprint@1` `bp_run-blog-post@1` (its form: blog, topic, length; a medium-size model; the Blog MCP tools
   `blog_feed` and `blog_draft`, each asking first), a reviewer on another model family that checks the notes against a
@@ -116,6 +180,10 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Changed
 
+- A session Run is closing itself (Stop, its time, a Billing hold it could not keep) no longer ends as `host_lost`
+  when a lease check, a still or a command runs while the desk is being closed: that probe finds the lease gone because
+  of the close, and the close now writes how the session ended. Main's `sessions-desktop-billing` test failed on this
+  race under PostgreSQL.
 - Deleting an account now removes the arguments of the person's jobs, not only their name on them: an ended job
   loses every argument (short ones too, so no guessable hash is kept) in the erasure; a queued or running one keeps
   them until it ends, then the 10-minute sweep removes them, as it does for jobs tombstoned before this change

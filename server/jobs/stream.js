@@ -19,8 +19,9 @@
  * or has been idle for IDLE_MS. Nothing is lost by dropping one — `seed(row)` rebuilds it from the job's own
  * row, so a stream opened later replays the state the job is in (and its `end`, when it ended). It also means
  * a seq is this process's (a restart or a second worker starts the job's stream counter again): a client
- * that resumes with an id from another process's ring gets the current state rather than a gap, and output
- * is best effort anyway. The dispatcher bridge (plan T14 step 6) is what would make replay durable.
+ * that resumes with an id ahead of this ring replays its retained events, including any seeded state/end.
+ * Equal or lower ids still resume normally: a numeric seq cannot identify every cross-process reconnect.
+ * Output replay is best effort; durable replay would need a persisted cursor or stream generation.
  *
  * Nothing here touches the database or the network: the API and the dispatcher bridge are its only callers.
  */
@@ -75,7 +76,20 @@ function createJobStream({ config, now = () => Date.now(), log = console }) {
         return [first];
     }
 
-    const output = (jobId, chunk, at) => emit(jobId, { type: 'output', chunk: String(chunk).slice(0, 65536) }, at);
+    /** Preserve the whole received burst in contract-sized events, without splitting a Unicode character. */
+    function output(jobId, chunk, at) {
+        const text = String(chunk);
+        let offset = 0;
+        let event;
+        do {
+            let end = Math.min(offset + 65536, text.length);
+            if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]) && /[\uDC00-\uDFFF]/.test(text[end])) end--;
+            event = emit(jobId, { type: 'output', chunk: text.slice(offset, end) }, at);
+            if (!event) return null;
+            offset = end;
+        } while (offset < text.length);
+        return event;
+    }
 
     /**
      * A stream opened on a job this process holds no ring for (a restart, another process created the job,
@@ -100,8 +114,11 @@ function createJobStream({ config, now = () => Date.now(), log = console }) {
         // place, so nothing that is being followed can be dropped.
         const ring = ringOf(jobId);
         ring.touched = now();
+        // Counters are process-local. A client ahead of this ring has reconnected after reclamation or
+        // a restart: replay what this process has, including the seeded state and terminal end.
+        const after = lastEventId > ring.seq ? 0 : lastEventId;
         const sub = (e) => { try { onEvent(e); } catch (err) { log.warn(`[Run] stream subscriber failed: ${err && err.message}`); } };
-        for (const e of ring.events) if (e.seq > lastEventId) sub(e);
+        for (const e of ring.events) if (e.seq > after) sub(e);
         // An ended job: the replay above was the whole answer (the caller closes the response).
         if (ring.ended) return { ended: true, unsubscribe() {} };
         ring.subscribers.add(sub);

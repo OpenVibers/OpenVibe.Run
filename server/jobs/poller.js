@@ -60,7 +60,7 @@ const RUN_STATE_OF = { queued: 'placed', running: 'running', succeeded: 'succeed
  * is ever routed to it); `usageRelay` is kicked after readings commit. Every dependency is injected; nothing here
  * starts at module load.
  */
-function createPoller({ config, db, store, events, stream, bot, provider = null, usageRelay = null, placement, outcomes = null, inputs = null, now = () => Date.now(), log = console } = {}) {
+function createPoller({ config, db, store, events, stream, bot, provider = null, usageRelay = null, placement, outcomes = null, inputs = null, startWaits = null, now = () => Date.now(), log = console } = {}) {
     const cancelSent = new Set();   // job ids whose job_cancel reached Bot in this process
     const unknown = new Map();      // job id → consecutive polls Bot answered 404 for
     const cursors = new Map();      // job id → how much of Bot's stdout ring Run has streamed
@@ -84,6 +84,8 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
     let timer = null;
     let busy = false;
     let inflight = null;   // the tick in progress, so a caller can wait for it instead of skipping
+    let waitingAfter = null;
+    let activeAfter = null;
 
     const note = (id, state, extra = {}) => ({ job_id: id, state, ...extra });
 
@@ -142,6 +144,10 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         }
         return row;
     }
+
+    /** A job whose person's account was erased and that no node runs: it ends cancelled, with its event. */
+    const endForGone = (row, at) => end(row, at, { state: 'cancelled', exit: row.node_id ? 'cancelled' : null })
+        .then((s) => note(row.id, s.row ? s.row.state : 'gone', { changed: s.changed, reason: 'account_erased' }));
 
     const fail = (row, at, errorCode, detail) => end(row, at, { state: 'failed', errorCode, errorDetail: detail ? String(detail).slice(0, 1024) : null })
         .then((s) => note(row.id, 'failed', { changed: s.changed, error: errorCode }));
@@ -294,6 +300,15 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
             return note(row.id, 'queued', { reason: 'input.check_unavailable' });
         }
         if (gone) return fail(row, at, 'run.job.input_gone', inputRefs.goneDetail(gone));
+        // The row was read with the whole page, before the jobs ahead of it were sent and before the offers and the
+        // input store answered: a cancel, the ttl sweep or the person's account erasure (which also removed the args
+        // the frame above still carries) may have ended it since. Such a job is never sent. The check after the send
+        // below still covers an end that lands while the frame is in flight.
+        const current = await store.get(db, row.id);
+        if (!current || current.state !== 'queued') return note(row.id, current ? current.state : 'gone', { reason: 'ended_before_send' });
+        // A queued job whose person's account was erased: the erasure ends those cancelled, but one the release before
+        // it tombstoned and left queued is still here. It is never sent for a person who is gone.
+        if (current.requester === store.DELETED) return endForGone(current, at);
         // Run's own clock at the send: where a provider job's observed duration starts.
         const sentAt = toProvider ? now() : at;
         let sent;
@@ -465,6 +480,10 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
                 stream.state(row.id, 'queued', at);
                 return note(row.id, 'queued', { requeued: true, fault: b.fault_code });
             }
+            // requeue() never queues a job whose person's account was erased, read in its own statement (the erasure
+            // may have tombstoned it after this page was read): no node ran it, so it ends cancelled, sent nowhere else.
+            const current = await store.get(db, row.id);
+            if (current && current.requester === store.DELETED && !END_STATES.has(current.state)) return endForGone(current, at);
         }
 
         if (moved && END_STATES.has(moved)) {
@@ -626,6 +645,15 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         return out.filter(Boolean);
     }
 
+    /** Bounded rotating pages: an unplaceable or long-running oldest batch must not starve newer jobs. */
+    async function nextBatch(read, after) {
+        const limit = config.dispatch.maxPerTick;
+        let rows = await read(db, limit, after);
+        if (!rows.length && after) rows = await read(db, limit);
+        const last = rows[rows.length - 1];
+        return { rows, after: rows.length === limit ? { created_at: last.created_at, id: last.id } : null };
+    }
+
     /** One poll: the sweep, then placement, then the mirror. Never two ticks at once. */
     async function tick() {
         if (!anyEnabled()) return [];
@@ -637,18 +665,22 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         try {
             stat.ticks++;
             answers.push(...await sweep());
+            // Jobs held for their start (server/jobs/start-waits.js, off by default): the waits due release their jobs,
+            // each in its own transaction, so this same tick places them.
+            if (startWaits) await startWaits.sweep();
             const at = now();
-            const waitingRows = await store.waiting(db, config.dispatch.maxPerTick);
-            for (const row of waitingRows) answers.push(await one(row, () => placeOne(row, at)));
-            const activeRows = await store.active(db, config.dispatch.maxPerTick);
-            const stillCancelling = new Set();
-            for (const row of activeRows) {
-                if (cancelling(row)) stillCancelling.add(row.id);
-                answers.push(await one(row, () => mirrorOne(row, at)));
-            }
-            // What this process remembers is only about the jobs in flight: a job that ended (or left both
-            // sets) is forgotten here, so the maps stay bounded by the work that is actually open.
-            const live = new Set([...waitingRows, ...activeRows].map((r) => r.id));
+            const waitingPage = await nextBatch(store.waiting, waitingAfter);
+            waitingAfter = waitingPage.after;
+            for (const row of waitingPage.rows) answers.push(await one(row, () => placeOne(row, at)));
+            const activePage = await nextBatch(store.active, activeAfter);
+            activeAfter = activePage.after;
+            for (const row of activePage.rows) answers.push(await one(row, () => mirrorOne(row, at)));
+            // Retain cursors, consecutive 404 counts and delivered cancels across pages. Only ended/deleted
+            // jobs are forgotten; select small lifecycle fields rather than loading all their args again.
+            const remembered = [...new Set([...cancelSent, ...unknown.keys(), ...cursors.keys(), ...warned.keys(), ...noOffer, ...unconfirmed])];
+            const open = await store.trackedOpen(db, remembered);
+            const live = new Set(open.map((r) => r.id));
+            const stillCancelling = new Set(open.filter((r) => r.cancel_requested === true).map((r) => r.id));
             // A provider send Run could not confirm, for a job that has since ended without a placement (cancelled
             // while queued, or its ttl ran out): the provider may hold it, so it is asked to stop.
             for (const id of [...unconfirmed]) {
@@ -663,6 +695,7 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
             for (const key of [...unknown.keys()]) if (!live.has(key)) unknown.delete(key);
             for (const key of [...cursors.keys()]) if (!live.has(key)) cursors.delete(key);
             for (const key of [...warned.keys()]) if (!live.has(key)) warned.delete(key);
+            for (const id of [...noOffer]) if (!live.has(id)) noOffer.delete(id);
         } catch (e) {
             stat.errors++;
             stat.last_error = e.message;

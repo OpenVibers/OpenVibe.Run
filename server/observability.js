@@ -84,13 +84,15 @@ function registerRunGauges(registry, { db, stream = null, now = () => Date.now()
                 const next = await Promise.race([
                     db.one(sql`WITH job_counts AS (
                         SELECT class,
-                            count(*) FILTER (WHERE state = 'queued') AS waiting,
+                            count(*) FILTER (WHERE state = 'queued') AS queued,
+                            -- A job held for its start (jobs/start-waits.js) is not waiting for a node until released.
+                            count(*) FILTER (WHERE state = 'queued' AND held_by_wait IS NULL) AS waiting,
                             count(*) FILTER (WHERE state IN ('placed', 'running')) AS active,
                             count(*) FILTER (WHERE state IN ('succeeded', 'failed', 'cancelled', 'expired')) AS ended,
                             count(*) FILTER (WHERE state = 'expired' AND node_id IS NULL AND started_ms IS NULL) AS expired_unplaced
                         FROM run_jobs GROUP BY class
                     )
-                    SELECT COALESCE(sum(waiting), 0)::int AS queued,
+                    SELECT COALESCE(sum(queued), 0)::int AS queued,
                         COALESCE(sum(active), 0)::int AS active,
                         COALESCE(sum(ended), 0)::int AS ended,
                         COALESCE(jsonb_agg(jsonb_build_object('class', class, 'waiting', waiting,

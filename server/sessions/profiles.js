@@ -1,6 +1,7 @@
 'use strict';
 const crypto = require('crypto');
 const { createStreamTickets } = require('../jobs/ticket');
+const erasedSubjects = require('../jobs/erased-subjects');
 const error = (status, message) => Object.assign(new Error(message), { status, code: 'run.profile.unavailable' });
 const LIMIT = 47000;
 const originKey = (value) => { try { const u = new URL(String(value)); return /^https?:$/.test(u.protocol) ? u.origin : null; } catch { return null; } };
@@ -9,6 +10,9 @@ const core = (p) => ({ cookies: Array.isArray(p.cookies) ? p.cookies : [], origi
 // Whether a saved copy carries any session state (stores, or sites whose stores a save could not read).
 const SESSION_FIELDS = ['session_origins', 'omitted_origins', 'pending_origins'];
 const carriesSession = (p) => SESSION_FIELDS.some(f => Array.isArray(p[f]) && p[f].length);
+// A person whose account was erased (server/jobs/erased-subjects.js): nothing of theirs is saved again, not by a save
+// that read their session before the erasure, nor by a sign-out with a sign-in Run still takes.
+const gone = () => Object.assign(new Error('the person these sign-ins are for has deleted their account'), { status: 403, code: 'run.session.account_deleted' });
 function createProfiles({ config, db, now = Date.now, log = console }) {
     const tickets = createStreamTickets({ config, log, now });
     tickets.start();
@@ -44,6 +48,9 @@ function createProfiles({ config, db, now = Date.now, log = console }) {
     }
     async function hold(owner, actor, session, { session_storage = false, origins = [] } = {}) {
         const held = { session, session_storage: Boolean(session_storage), origins: [...new Set(origins.map(originKey).filter(Boolean))].sort() };
+        // Like write(): the restore that reports this answered after any earlier check, and this insert would
+        // otherwise leave a row (the held site names) for an owner whose account was erased meanwhile.
+        if (await erasedSubjects.erased(db, owner)) throw gone();
         await db.exec(`INSERT INTO run_actor_profiles(owner,actor_id,held,updated_at) VALUES($1,$2,$3,$4)
             ON CONFLICT(owner,actor_id) DO UPDATE SET held=EXCLUDED.held`, [owner, actor, sealWith(aad(owner, actor, 'held'), held, Infinity), now()]);
         return held;
@@ -92,6 +99,8 @@ function createProfiles({ config, db, now = Date.now, log = console }) {
             value = rest;
             dropped.push(field);
         }
+        // Read again right before the write: the answer it saves came from the machine after lock() looked.
+        if (await erasedSubjects.erased(db, owner)) throw gone();
         await db.exec(`INSERT INTO run_actor_profiles(owner,actor_id,sealed,updated_at) VALUES($1,$2,$3,$4)
             ON CONFLICT(owner,actor_id) DO UPDATE SET sealed=EXCLUDED.sealed,updated_at=EXCLUDED.updated_at`, [owner, actor, seal(owner, actor, value), now()]);
         if (omittedSessionOrigins || dropped.length) log.warn(`[profiles] omitted session storage for ${omittedSessionOrigins} origin(s)${dropped.length ? ` and dropped ${dropped.join(', ')}` : ''}: saved sign-ins exceeded the size limit`);
@@ -118,8 +127,12 @@ function createProfiles({ config, db, now = Date.now, log = console }) {
         const held = await readHeld(owner, actor);
         if (held && Array.isArray(held.origins) && held.origins.some(o => !kept(o))) await hold(owner, actor, held.session, { ...held, origins: held.origins.filter(kept) });
     }
+    // The mark's lock is taken shared first and held until this transaction ends, the machine's answer included: an
+    // erasure of the owner (server/account-data.js) waits for a save already under way and then removes what it wrote,
+    // and one that runs first leaves its mark, so nothing, not even an empty row, is written for the owner after it.
     async function lock(owner, actor, fn) {
         return db.tx(async t => {
+            if (await erasedSubjects.erased(t, owner)) throw gone();
             await t.exec('INSERT INTO run_actor_profiles(owner,actor_id,updated_at) VALUES($1,$2,$3) ON CONFLICT DO NOTHING', [owner, actor, now()]);
             await t.one('SELECT actor_id FROM run_actor_profiles WHERE owner=$1 AND actor_id=$2 FOR UPDATE', [owner, actor]);
             return fn(t);

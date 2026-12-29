@@ -146,6 +146,9 @@ function loadConfig(env = process.env) {
             unknownPolls: Math.max(1, int(env.RUN_DISPATCH_UNKNOWN_POLLS, 5)),
             // Jobs one tick places and mirrors; the next tick takes the rest.
             maxPerTick: Math.max(1, int(env.RUN_DISPATCH_MAX_PER_TICK, 200)),
+            // Jobs that wait for their start time (plan 377, server/jobs/start-waits.js): RUN_JOB_START_WAITS=on
+            // lets a create name starts_at. Off by default: starts_at is 422 (jobs held while it was on are still released).
+            startWaits: env.RUN_JOB_START_WAITS === 'on',
             // Worker slots per machine and class kept for interactive, realtime and critical jobs (live captions)
             // while background and bulk ones (CI checks) wait queued. 0, the default, keeps none.
             interactiveReserve: Math.max(0, int(env.RUN_INTERACTIVE_RESERVE_SLOTS, 0)),
@@ -196,6 +199,15 @@ function loadConfig(env = process.env) {
         races: {
             entrants: String(env.RUN_RACE_ENTRANTS || '').split(',').map((s) => s.trim()).filter(Boolean),
             hashKey: env.RUN_RACE_HASH_KEY || env.OV_OAUTH_CLIENT_SECRET || 'run-race-development-key',
+        },
+
+        // Creation workflows (plan new 337). starts (server/plays/start.js): POST /api/v1/workflows/:id/runs starts one, and
+        // the /workflows card shows its start call, only when RUN_WORKFLOW_STARTS is on. submissions
+        // (server/plays/submissions.js): POST /api/v1/workflows/submissions reviews a person's own and keeps it when it
+        // passes, GET lists the person's own, only when RUN_WORKFLOW_SUBMISSIONS is on. Both off by default.
+        workflows: {
+            starts: bool(env.RUN_WORKFLOW_STARTS),
+            submissions: bool(env.RUN_WORKFLOW_SUBMISSIONS),
         },
 
         // The external managed-browser provider (plan T14 R4a, server/dispatch/browser-provider.js): class browser

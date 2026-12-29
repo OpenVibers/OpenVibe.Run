@@ -23,15 +23,16 @@ async function heldColumn(db) {
 }
 
 (async () => {
-    await check('every migration has a number of its own, and the held migration is numbered after main\'s 0049', async () => {
+    await check('every migration has a number of its own, and the held migration is numbered after main\'s 0054', async () => {
         const ids = files.map((f) => (/^(\d{4,})_/.exec(f) || [])[1]);
         assert.ok(ids.every(Boolean), 'every file is NNNN_name.sql');
         const twice = ids.filter((id, i) => ids.indexOf(id) !== i);
         assert.deepEqual(twice, [], `numbers used twice: ${twice.join(', ')}`);
         assert.equal(HELD.length, 1, 'one actor_profile_held migration');
-        // Production has applied main's 0049_snapshot_session_fk; a number at or below it would be refused at boot.
-        assert.ok(num(HELD[0]) > 49, `${HELD[0]} comes after 0049_snapshot_session_fk`);
-        assert.ok(BELOW.some((f) => f === '0049_snapshot_session_fk.sql'), 'main\'s 0049 is numbered below it');
+        // Production has applied main's 0054_account_erasure_rows (and 0051_compute_release_attempts, which took this
+        // migration's earlier number); a number at or below it would be refused at boot.
+        assert.ok(num(HELD[0]) > 54, `${HELD[0]} comes after 0054_account_erasure_rows`);
+        for (const f of ['0051_compute_release_attempts.sql', '0054_account_erasure_rows.sql']) assert.ok(BELOW.includes(f), `main's ${f} is numbered below it`);
     });
 
     await check('upgrade: a database at every migration below it takes the held migration first', async () => {

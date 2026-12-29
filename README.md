@@ -150,6 +150,7 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
 | `POST /api/v1/sessions/:id/commands`    | `run.session.control` | `run.session-control-request@1` (screen, input, browser) → `run.session-control-result@1` |
 | `POST /api/v1/sessions/:id/end`         | `run.session.control` | → `run.session@1`, ended |
 | `POST /api/v1/deletions`                | `run.session.control` | `{ scope, … }` → a completion record; off unless `RUN_SCOPED_DELETION=1` |
+| `GET /api/v1/me/desk-hosts?kind=browser\|desktop` | `run.session.create` | the machines that would take a new session of that kind from you now, with each one's hour price, and whether paying is open (below) |
 
 - **Placement.** The request's own `machine`, or nowhere. Otherwise the hosts Bot lists for the person: online with
   room, in the trust classes the requirements allow (first-party, then community, by default; user-owned only when
@@ -188,6 +189,25 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   15 min). The switch governs new holds only. Not enough Vibes ends it `failed` with the reason; Billing unreachable
   keeps it `placing`; paying not open to the person yet runs it free. Your own machine and community hosts are not
   charged here. [server/sessions/billing.js](server/sessions/billing.js).
+- **Before a start: `GET /api/v1/me/desk-hosts`.** The person's own sign-in, or a first-party service holding
+  `run.session.create` that names them in `X-OV-Subject` (a service naming nobody gets 403 `run.desk_hosts.person_only`).
+  It lists the hosts a new session of that kind would go to now, by placement's own rules: online, sandboxed unless your
+  own, community only if you chose it, your own machine only under a name none of your others shares (both of Bot's
+  lists are read strictly; one Bot does not give is 503, and a 404, a reply without a host list or an entry Run cannot
+  read is 502, never "no twin" nor "no machines"), and a machine that charges unless a start there surely waits (Billing
+  not set up; while Billing is frozen it stays listed with `payments.open` false, as holds are paused and a start free
+  to you still goes ahead; one whose price is 0 takes no hold and stays listed; one whose price or freeze Run could not
+  read stays listed, not open). Each has `name`, `class` (`own`, `official`, `shared`), `free` (room now, yes or no), `hour_nano`
+  (the most an hour costs you, in the unit of `approved_hour_nano`: on OpenVibe's machines today's public price, the most
+  yours can be, as a locked price only lowers it and a start while paying is not open to you yet is free; `null` when
+  it could not be read; `"0"` on your own machines), `exact` (whether `hour_nano` is what you pay: only `"0"` is)
+  and `price` in words ("up to $0.10 an hour"); your own machines also carry their `machine` id. Nothing names another
+  person's machine. `payments` is `{ open, detail }`: whether Billing takes a priced desktop's hold now, and why not.
+  It reads Billing's freeze and public price book only, never the person's own price: Billing's reader of it stores
+  their price-lock day when none is stored, and a quote Run kept from an earlier start is no proof one still is (an
+  erased account loses it). Only a start reads it, with the person's consent to the most an hour (`approved_hour_nano`).
+  No quote, no hold, no row, nothing written at Billing. The OpenAPI entry is local
+  ([server/api/openapi-local.js](server/api/openapi-local.js)) until openvibe-contracts describes the route.
 - **Events.** `run.session.started` and `run.session.ended`, in the transaction that records each.
 - **Scoped deletion** (`server/sessions/deletion.js`, off unless `RUN_SCOPED_DELETION=1`). The person picks one
   scope: `view` (one person's share of one session), `session`, `task`, `workspace` (one agent's saved sign-ins),
@@ -217,11 +237,13 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   `GET /jobs/:id/stream?ticket=…` replays what is kept (the last 1 MiB) and follows; a service that can send a header
   opens the same stream with a Bearer token holding `run.job.stream` for the job's project (the manifest allows
   both). `Last-Event-ID` resumes after the last `seq` seen; an ended job replays what is kept and closes with
-  `type: 'end'`. Reconnecting never re-runs a job. The `output` events are the node's `job_stdout` chunks as Bot
+  `type: 'end'`. Reconnecting never re-runs a job. Large output bursts are split into events of at most 65,536
+  UTF-16 code units without splitting a Unicode character. The `output` events carry the node's `job_stdout` as Bot
   holds them (best effort: a chunk lost with the node's link is never resent, and a gap Bot dropped is dropped here
   rather than streamed twice). The ring is this process's memory (reclaimed once it ended or went idle, and rebuilt from the job's row when
-  a stream opens again), so `seq` is this process's counter: a resume across a restart gets the current state rather
-  than a gap, and output is best effort either way.
+  a stream opens again), so `seq` is this process's counter. A cursor ahead of this ring replays its retained events
+  (including the state/end seeded from the job row). Equal or lower cursors resume normally; numeric IDs alone cannot
+  distinguish every cross-process reconnect. Output replay remains best effort.
 - **The `job` record.** `run_jobs.job` holds the `platform.job@1` body Run will send (id, class, artifact, args,
   ttl_ms, limits, net, inputs) plus the fields `platform.job@1` has no place for and `0001_jobs.sql` has no column
   for: `requirements` (required by `run.job-read-result@1` and by placement), `placed_at` (`timings.placed_at`) and
@@ -233,10 +255,28 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   one-off `node scripts/backfill-args-end.js` (a dry run that counts them) and `--apply` (removes them with the same
   statement, 50 rows at a time, safe to stop and run again) are for the operator to run by hand.
 - **A deleted account's jobs.** The job stays as the project's record, with the requester `user:deleted`, but its
-  `args` (what the person sent) do not: an ended job loses all of them, short ones too, in the erasure itself; one still
-  queued or running keeps them, since a node may need them, and loses them on the first sweep after it ends (every
-  10 minutes, `server/jobs/args-end.js`; jobs tombstoned earlier are found the same way). `args_ended` is then
-  `"erased"`, and a repeat of the job's idempotency key is `409 run.idempotency.conflict`.
+  `args` (what the person sent, input refs included) do not: an ended job loses all of them, short ones too, in the
+  erasure itself. A queued job was never sent: the erasure ends it `cancelled` (a start wait holding it ends too), with
+  its `run.job.cancelled`, the agent step's end and the stream's `end`, and its `args` go with the ended ones, so it is
+  never sent after the person is gone. A job submitted for the person in the two hours after the erasure (under a delegation
+  Run cached before it) is `403 project.not_delegated`, and a session opened for them then (with a sign-in they had
+  before, or by a service naming them) is `403 run.session.account_deleted` (`server/jobs/erased-subjects.js`). One placed or running keeps them,
+  since a node may need them, and loses them on the first sweep after it ends (every 10 minutes,
+  `server/jobs/args-end.js`; jobs tombstoned earlier are found the same way). `args_ended` is then `"erased"`, and a
+  repeat of the job's idempotency key is `409 run.idempotency.conflict`. A placed one its node refuses before it
+  starts (`not_ready`, `shutting_down`) is not queued again for another node: it ends `cancelled`, as does a queued one
+  an earlier release tombstoned and left queued. Its reads and its `run.job.*` events show the requester as
+  `{ type: system, id: deleted }`, never a person.
+- **A deleted account's sessions and desktops.** Every open one ends in the erasure, without saving its sign-ins, so
+  nothing is placed, started, extended, metered or saved for the person afterwards; a desk on a machine is closed by
+  the desk cleanup lane. The rows are erased, except a desktop whose money Billing has not settled yet (`billing_state`
+  quoted or held) or whose desk Bot may still hold: that row keeps only what settling and closing need (its timeline,
+  fill requests and shares go), so the minutes it ran are charged and the rest of the hold given back
+  (`server/sessions/billing.js` settles from it), and the deleted accounts' sweep removes it once both are done. Once
+  its desk is closed and its hold is not one to ask for again (not quoted), its owner becomes `user:deleted`. A desktop
+  whose settle Billing left `unresolved` keeps its row, with Billing's answer, for good, owned by no one. Scoped deletion
+  keeps the same rows (an unresolved one counted under `retained`). No sign-in is saved for the person after the
+  erasure: a save under way when it started is removed with it, and a later one is `403 run.session.account_deleted`.
 - **Cancelling.** A **queued** job was never sent anywhere: cancelled at once (`exit` stays null, usage stays 0). A
   **placed or running** job may be on a node this instant, so it is marked `cancel_requested`, Bot is asked for its
   `job_cancel` (once per job — Bot repeats it on every reconnect until the job ends — and the poller retries the
@@ -255,6 +295,22 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   is retried, never a reason to fail a job. With `RUN_INTERACTIVE_RESERVE_SLOTS` (0, off, by default) a background or bulk job
   leaves that many of a machine's free worker slots to interactive, realtime and critical jobs and waits queued
   instead; a machine Run knows only one slot of is never held back from anyone.
+
+## A person's own creation workflows
+
+Off unless `RUN_WORKFLOW_SUBMISSIONS=on` (else 404 `run.workflow_submissions_closed`). A person, through a first-party
+service (`X-OV-Subject` + `X-OV-Project`), sends their own play, blueprint and destination and gets back the same
+`review()` (server/plays/create.js) that lists OpenVibe's own; Run keeps the ones that pass, for that person, project
+and service only (server/plays/submissions.js, `run_workflow_submissions`).
+
+| Method and path                      | Capability       | Request → answer |
+|--------------------------------------|------------------|------------------|
+| `POST /api/v1/workflows/submissions` | `run.job.submit` | `{ play, blueprint, destination }` → 201 `{ created, review, workflow }`, 200 the same again; 422 `run.workflow_review_failed` with `review` |
+| `GET /api/v1/workflows/submissions`  | `run.job.read`   | `?cursor=` → `{ workflows, next_cursor }`: a page of the person's own, newest first, each reviewed again, only those that pass today; a page reads at most 200 kept rows, so one past rows that fail may list fewer or none, and `next_cursor` (null at the end) still leads on |
+
+Both documents name the person as author (422 `run.workflow_not_yours`); the ids of Run's own plays and blueprints are
+taken (409 `run.workflow_id_taken`); a play version never changes (other documents under it: 409
+`run.workflow_version_taken`); a workflow is at most 64 KiB (413). They are not on `/workflows` or `GET /api/v1/plays`.
 
 ## Races (the Arena on the one engine)
 
@@ -288,6 +344,29 @@ are validated in `server/races/service.js`; the `bench.match@1` the judgement re
 - **The matchmaker.** Bench has no matchmaker endpoint yet (checked 2026-11-13). `matchmaker: true` picks two entrants
   of different model families at random from `RUN_RACE_ENTRANTS`; unset, it answers `422
   run.race_matchmaker_unavailable` and names the setting.
+
+## Creation workflows
+
+A creation workflow (`server/plays/create.js`, e.g. `blog-post`) is listed only once it passes `review()`. A person
+starts one by filling in its blueprint's form. That starts one run of the role that runs the blueprint (the Writer),
+in that role's first step, as a `linux` job (`server/plays/start.js`). **Off unless `RUN_WORKFLOW_STARTS=on`**; until
+then the route answers `404 run.workflow_not_open` and the `/workflows` card shows no start call.
+
+| Method and path                      | Capability       | Request → answer |
+|--------------------------------------|------------------|------------------|
+| `POST /api/v1/workflows/:id/runs`    | `run.job.submit` | `{ inputs: { …the form }, model?: agents.run-start@1 model }` → 201 `{ created, job, workflow: { play, version, role, phase, blueprint } }` (200 for a repeat) |
+
+- **Who.** A person, through a first-party service (`X-OV-Subject` + `X-OV-Project`); a service for itself is `403
+  run.workflow_person_required`. An id that is not a listed creation workflow is `404 run.workflow_not_found`.
+- **The form and the run.** openvibe-sdk/agents/blueprint `compile()` fills the form (a missing, unknown or wrong
+  field, or one sent as null, an object or a list, is `422 run.invalid_input` with each field's `at` and `why`). It compiles the blueprint with no install, so
+  every tool asks first and the money budget is the SDK's cap for a one-time run. The Writer gets its `budget.split`
+  share of that cap, and the job's wall time is that share's seconds. The args carry the `agents.run-start@1` start,
+  the loop, the dispatch need and the destination tool. A model the person picks wins over the blueprint's pick.
+- **Twice.** The `Idempotency-Key` header is permanent, as on `POST /jobs`: a repeat (even two at once) answers the
+  first run, and other inputs under the same key are `409 run.idempotency.conflict`. Run keeps it as
+  `workflow:<id>:<key>`, so a key is at most 128 characters less that prefix (109 for `blog-post`); a longer one is
+  `422 run.invalid_input` before anything is stored.
 
 ## Tests
 
@@ -334,8 +413,8 @@ until Run has a product surface; the vhost below is installed then.
 - `/api/health` and `/api/ready` are for the loopback caller; `/metrics` refuses anything that arrived through a
   proxy.
 - **Drain before an update** (off unless `RUN_DRAIN_FILE` is set, e.g. `/var/lib/openvibe/run/drain`): while that
-  file exists, `POST /api/v1/sessions`, `/jobs` and `/races` answer 503 `run.draining` with `Retry-After: 60` and the
-  checks tick queues no Run job (its check jobs wait and are queued after the drain). A repeat of a job or session
+  file exists, `POST /api/v1/sessions`, `/jobs`, `/races` and `/workflows/:id/runs` answer 503 `run.draining` with
+  `Retry-After: 60` and the checks tick queues no Run job (its check jobs wait and are queued after the drain). A repeat of a job or session
   already admitted, with the same idempotency key and body, still answers it (200), so a client that lost the first
   answer finds its work. Open sessions and placed jobs carry on (commands, saving sign-ins, end, cancel), so a
   person's desk and saved state are untouched. `/api/health` says `draining: true` at once and `drained: true` only
@@ -361,7 +440,7 @@ run that kind now (our own and shared nodes first, then the pools' providers' li
 Vast, RunPod, GPU.ai), cheapest first, with the pick and why any route cannot run.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.512.0
-- openvibe-sdk: v0.258.0
-- openvibe-shared: v4.542.0
+- openvibe-contracts: v0.520.0
+- openvibe-sdk: v0.263.0
+- openvibe-shared: v4.574.0
 <!-- versions:end -->

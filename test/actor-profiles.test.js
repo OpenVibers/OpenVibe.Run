@@ -5,6 +5,8 @@ const { boot, check, done } = require('./helpers/app');
 (async () => {
     const machine = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2A';
     const browsers = new Map();
+    // Holds a desk's profile import open (between Run's read and its record of the reply) until the test releases it.
+    let importGate = null;
     const desks = { enabled: true, hosts: async () => [{ machine_id: machine, trust: 'first-party', shared: true, online: true, free: 4, max_browser_desks: 4, profile_session_storage: true }],
         lease: async (_m, _s, b) => { browsers.set(b.desk, { cookies: [], origins: [] }); return { desk: b.desk }; },
         get: async (_m, d) => browsers.has(d) ? {} : null,
@@ -13,6 +15,7 @@ const { boot, check, done } = require('./helpers/app');
             if (!browsers.has(d)) return null;
             const v = cmd.value;
             if (v.action === 'profile_import') browsers.set(d, structuredClone(v.profile));
+            if (v.action === 'profile_import' && importGate) { const g = importGate; importGate = null; g.reached(); await g.released; }
             if (v.action === 'profile_sign_out') { const p = browsers.get(d); p.cookies = p.cookies.filter(c => { const h = c.domain.replace(/^\./, ''); return h !== v.site && !h.endsWith('.' + v.site); }); p.origins = p.origins.filter(o => new URL(o.origin).hostname !== v.site); if (Array.isArray(p.session_origins)) p.session_origins = p.session_origins.filter(o => new URL(o.origin).hostname !== v.site); }
             return { result: 'ack', data: v.action === 'profile_export' ? structuredClone(browsers.get(d)) : { done: true } };
         } };
@@ -78,6 +81,62 @@ const { boot, check, done } = require('./helpers/app');
             assert.deepEqual(browsers.get(nine.desk).session_origins, []);
             assert.strictEqual(browsers.get(nine.desk).omitted_origins, undefined, 'the omission report was dropped to fit the final budget');
             await sessions.finish(nine, 'ended');
+        });
+        await check("an erased person's sign-ins are never saved again: not by a save that read their session before, nor by their still-valid sign-in", async () => {
+            const ada = 'user:' + ids.newId('user');
+            const r = await sessions.create(ada, 'service:actor', { kind: 'browser' }, { template: 'kept-browser', actor });
+            await sessions.tick();
+            const running = await sessions.get(r.row.id);
+            assert.equal(running.state, 'running', 'set-up: her browser runs');
+            browsers.set(running.desk, { cookies: [{ name: 'login', value: 'synthetic-signin-ada', domain: 'ada.example', path: '/' }], origins: [] });
+            const rows = () => t.db.value('SELECT count(*)::int FROM run_actor_profiles WHERE owner = $1', [ada]).then(Number);
+            const { events, stream, outbox } = t.app.locals;
+            const erasure = require('../server/account-data').create({ db: t.db, log: { log() {}, warn() {}, error() {} }, events, stream, outbox });
+            // The renewal lane read her running session; her account is erased before its save runs.
+            const stale = { ...running };
+            await erasure.erase([ada.slice(5)]);
+            assert.equal(await rows(), 0, 'set-up: the erasure left nothing');
+            await sessions.saveProfile(stale).catch((e) => assert.equal(e.code, 'run.session.account_deleted'));
+            assert.equal(await rows(), 0, 'the late save writes no row for her, not even an empty one');
+            // A sign-out with her sign-in, which Run still takes for up to an hour, writes nothing either.
+            await assert.rejects(() => sessions.signOut(ada, actor, 'ada.example'), (e) => e.status === 403 && e.code === 'run.session.account_deleted');
+            assert.deepEqual(await sessions.profileSites(ada, actor), { sites: [] }, 'her saved sites are gone');
+            assert.equal(await rows(), 0, 'no row names her after the erasure');
+            // A save that held its lock before the erasure took its own: what it wrote goes with the erasure.
+            const bo = 'user:' + ids.newId('user');
+            const his = await sessions.create(bo, 'service:actor', { kind: 'browser' }, { template: 'kept-browser', actor });
+            await sessions.tick();
+            const hisRow = await sessions.get(his.row.id);
+            browsers.set(hisRow.desk, { cookies: [{ name: 'login', value: 'synthetic-signin-bo', domain: 'bo.example', path: '/' }], origins: [] });
+            await sessions.saveProfile(hisRow);
+            assert.equal(Number(await t.db.value('SELECT count(*)::int FROM run_actor_profiles WHERE owner = $1 AND sealed IS NOT NULL', [bo])), 1, 'set-up: his save committed');
+            const counts = await erasure.erase([bo.slice(5)]);
+            assert.ok(counts.erased.run_actor_profiles >= 1, JSON.stringify(counts));
+            assert.equal(Number(await t.db.value('SELECT count(*)::int FROM run_actor_profiles WHERE owner = $1', [bo])), 0, 'his sign-ins left with him');
+        });
+        await check("a restore that answers after its person's account was erased records nothing for them, not even what it held", async () => {
+            const cy = 'user:' + ids.newId('user');
+            const rows = () => t.db.value('SELECT count(*)::int FROM run_actor_profiles WHERE owner = $1', [cy]).then(Number);
+            const first = await sessions.create(cy, 'service:actor', { kind: 'browser' }, { template: 'kept-browser', actor });
+            await sessions.tick();
+            const one = await sessions.get(first.row.id);
+            browsers.set(one.desk, { cookies: [{ name: 'login', value: 'synthetic-signin-cy', domain: 'cy.example', path: '/' }], origins: [{ origin: 'https://cy.example', entries: [['k', 'v']] }] });
+            await sessions.finish(one, 'ended');
+            assert.equal(await rows(), 1, 'set-up: her sign-ins are saved');
+            const { events, stream, outbox } = t.app.locals;
+            const erasure = require('../server/account-data').create({ db: t.db, log: { log() {}, warn() {}, error() {} }, events, stream, outbox });
+            // Her next desk is importing the saved copy when her account is erased: the import's answer comes after.
+            let release;
+            const atImport = new Promise((reached) => { importGate = { reached, released: new Promise((r) => { release = r; }) }; });
+            const second = await sessions.create(cy, 'service:actor', { kind: 'browser' }, { template: 'kept-browser', actor });
+            const ticking = sessions.tick();
+            await atImport;
+            await erasure.erase([cy.slice(5)]);
+            assert.equal(await rows(), 0, 'set-up: the erasure left nothing');
+            release();
+            await ticking;
+            assert.equal(await rows(), 0, 'no row names her after the erasure: the restore\'s held sites are not written');
+            assert.notEqual((await sessions.get(second.row.id)).state, 'running', 'her desk does not open');
         });
     } finally { await t.close(); }
 })().then(done).catch(e => { console.error(e); process.exit(1); });

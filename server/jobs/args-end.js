@@ -21,9 +21,10 @@
  * soon as they have ended, however old they are: what a person sent (a prompt, a clip, a page's text) leaves with them,
  * and a hash of a short text would only be a guessable copy of it. args_ended is then the string ERASED, and a repeat
  * of such a job's idempotency key is a conflict (server/jobs/store.js mint()), because nothing is left to compare it to.
- * The erasure does it at once for the jobs that have ended; one that has not keeps its arguments, since a node may still
- * need them, and eraseDeleted() takes them on the first tick after it ends. Rows tombstoned before this was written are
- * found the same way.
+ * The erasure does it at once for the jobs that have ended, and for the queued ones, which it ends cancelled first
+ * (server/jobs/store.js cancelQueuedOf()): never sent, they are never sent after the person is gone. A placed or
+ * running one keeps its arguments, since a node may still need them, and eraseDeleted() takes them on the first tick
+ * after it ends. Rows tombstoned before this was written are found the same way.
  */
 const { createHash } = require('crypto');
 const { looksLikeRef } = require('./input-refs');
@@ -115,13 +116,19 @@ async function eraseDeleted(db, { batch = BATCH, batches = 400 } = {}) {
     return rows;
 }
 
-/** Both sweeps every ten minutes, never two at once; one failing does not stop the other. → its timer, for clearInterval */
+/**
+ * Both sweeps every ten minutes, never two at once; one failing does not stop the other. The deleted accounts' sweep
+ * also removes the session rows an erasure kept once their money and desk are done (and the owner of one kept for its
+ * money alone), and the erased-account marks older than two hours (server/account-data.js sweepErased()). → its timer, for clearInterval
+ */
 function start(db, { log = console } = {}) {
     let running = false;
     const timer = setInterval(async () => {
         if (running) return;
         running = true;
         try { await eraseDeleted(db); } catch (e) { log.warn(`[Run] deleted accounts' job arguments: ${e.code || e.message}`); }
+        // Required here: server/account-data.js requires this module.
+        try { await require('../account-data').sweepErased(db); } catch (e) { log.warn(`[Run] deleted accounts' kept sessions: ${e.code || e.message}`); }
         try { await sweep(db); } catch (e) { log.warn(`[Run] ended jobs' arguments: ${e.code || e.message}`); }
         running = false;
     }, EVERY_MS);
