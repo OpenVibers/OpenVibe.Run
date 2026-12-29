@@ -30,6 +30,7 @@ const { createDrain } = require('../drain');
 const { parseOrigins } = require('./origins');
 const curtain = require('./curtain');
 const usage = require('../jobs/usage');
+const erasedSubjects = require('../jobs/erased-subjects');
 const { TABLE: EVENTS_TABLE, ACTOR } = require('../events/outbox');
 
 const TRUST_ORDER = ['user-owned', 'first-party', 'partner', 'community'];
@@ -96,6 +97,66 @@ function frameOf(f) {
     return out;
 }
 
+/** A run.session.* event for the row, in the caller's transaction t (one row per session and event). */
+async function sessionEvent(t, outbox, row, event, at) {
+    const payload = store.present(row, at, { cleanup: false });   // an event is kept: no note that soon goes stale
+    contracts.assertValid(`${event}@1`, payload);
+    const prepared = outbox.events.prepare({
+        event_type: event, version: 1, source: 'run', actor: ACTOR, timestamp: new Date(at).toISOString(),
+        subject: { type: 'session', id: row.id }, visibility: 'internal', priority: 'low', payload,
+    }, { now: at });
+    contracts.assertValid('events.event-envelope@1', prepared);
+    await t.maybe(`INSERT INTO ${EVENTS_TABLE} (event_id, envelope, created_at) VALUES ($1, $2, $3) ON CONFLICT (event_id) DO NOTHING RETURNING id`,
+        [`run:${row.id}:${event}`, JSON.stringify(prepared), at]);
+}
+
+/** Queue the session's desk time not yet metered at `at`: whole minutes, with `final` the remainder too. → minutes metered */
+async function meterSession(t, row, at, { final = false } = {}) {
+    if (row.started_at == null || !row.machine) return row.metered_minutes || 0;
+    const secs = store.deskSeconds(row, at);
+    const whole = Math.floor(secs / 60);
+    const readings = [];
+    const one = (n, quantity) => {
+        const key = `run:${row.id}:${n}`;
+        return { id: key, idempotency_key: key, service: usage.SERVICE, operation: row.kind === 'desktop' ? OPERATION_DESKTOP : OPERATION, unit: 's', quantity,
+            at: new Date(row.started_at + n * 60_000).toISOString(), source: SOURCE, subject: row.owner, node: row.machine };
+    };
+    for (let n = row.metered_minutes || 0; n < whole; n++) readings.push(one(n, 60));
+    let metered = Math.max(row.metered_minutes || 0, whole);
+    const rest = Math.round((secs - whole * 60) * 10) / 10;
+    if (final && rest > 0 && metered === whole) { readings.push(one(whole, rest)); metered = whole + 1; }
+    if (readings.length) await usage.enqueue(t, readings, at);
+    return metered;
+}
+
+/**
+ * Inside the account erasure's transaction (server/account-data.js): every open session of these owners ends now, as
+ * finish() ends one, without saving its sign-ins (they leave with the account). Its last desk time is metered and
+ * run.session.ended written with it (`outbox` given). A desk Bot may hold is left to the desk cleanup lane, due at
+ * once (a start once it is stale, as finish() waits for one), which ends it on its machine; a placement or a start that
+ * read the row before this finds it ended and gives its desk back (store.update's guard, startLeasedDesk()). Billing
+ * then settles or releases a desktop's hold from the ended row (billing.js settleDue), and no lane places, extends,
+ * meters or saves it any more. → rows ended
+ */
+async function endOpenOf(t, owners, at, { outbox = null, detail = 'its account was deleted' } = {}) {
+    const open = await t.many("SELECT id FROM run_sessions WHERE owner = ANY($1::text[]) AND state <> 'ended' ORDER BY created_at, id", [owners]);
+    let n = 0;
+    for (const { id } of open) {
+        const fresh = await store.lock(t, id);
+        if (!fresh || fresh.state === 'ended') continue;
+        const ended = { ...fresh, state: 'ended', ended_at: at, end_reason: 'ended', end_detail: detail };
+        const metered = await meterSession(t, ended, at, { final: true });
+        const saved = await store.update(t, id, { state: 'ended', ended_at: at, end_reason: 'ended', end_detail: detail, metered_minutes: metered,
+            // As finishLocked(): a start Bot may have taken without answering yet is cleaned up once it is stale.
+            desk_cleanup_after: fresh.machine && fresh.desk ? (fresh.state === 'starting' ? at + STARTING_STALE_MS : at) : (fresh.desk_cleanup_after ?? null), updated_at: at,
+            ...(fresh.restore_profile_digest != null ? { restore_profile_digest: null } : {}) }, fresh);
+        if (!saved) continue;
+        if (outbox) await sessionEvent(t, outbox, saved, 'run.session.ended', at);
+        n++;
+    }
+    return n;
+}
+
 class SessionError extends Error {
     constructor(status, code, detail) { super(detail || code); this.status = status; this.code = code; this.detail = detail; }
 }
@@ -126,36 +187,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
 
     const bare = (owner) => String(owner).replace(/^user:/, '');
 
-    // ── events and usage, inside the caller's transaction ─────────────────────────────────────────────────────
-    async function emit(t, row, event) {
-        const payload = store.present(row, now(), { cleanup: false });   // an event is kept: no note that soon goes stale
-        contracts.assertValid(`${event}@1`, payload);
-        const prepared = outbox.events.prepare({
-            event_type: event, version: 1, source: 'run', actor: ACTOR, timestamp: new Date(now()).toISOString(),
-            subject: { type: 'session', id: row.id }, visibility: 'internal', priority: 'low', payload,
-        }, { now: now() });
-        contracts.assertValid('events.event-envelope@1', prepared);
-        await t.maybe(`INSERT INTO ${EVENTS_TABLE} (event_id, envelope, created_at) VALUES ($1, $2, $3) ON CONFLICT (event_id) DO NOTHING RETURNING id`,
-            [`run:${row.id}:${event}`, JSON.stringify(prepared), now()]);
-    }
+    // ── events and usage, inside the caller's transaction (sessionEvent and meterSession below) ────────────────
+    const emit = (t, row, event) => sessionEvent(t, outbox, row, event, now());
     /** Queue the desk time not yet metered: whole minutes, and with `final` the remainder too. → minutes now metered */
-    async function meter(t, row, { final = false } = {}) {
-        if (row.started_at == null || !row.machine) return row.metered_minutes || 0;
-        const secs = store.deskSeconds(row, now());
-        const whole = Math.floor(secs / 60);
-        const readings = [];
-        const one = (n, quantity) => {
-            const key = `run:${row.id}:${n}`;
-            return { id: key, idempotency_key: key, service: usage.SERVICE, operation: row.kind === 'desktop' ? OPERATION_DESKTOP : OPERATION, unit: 's', quantity,
-                at: new Date(row.started_at + n * 60_000).toISOString(), source: SOURCE, subject: row.owner, node: row.machine };
-        };
-        for (let n = row.metered_minutes || 0; n < whole; n++) readings.push(one(n, 60));
-        let metered = Math.max(row.metered_minutes || 0, whole);
-        const rest = Math.round((secs - whole * 60) * 10) / 10;
-        if (final && rest > 0 && metered === whole) { readings.push(one(whole, rest)); metered = whole + 1; }
-        if (readings.length) await usage.enqueue(t, readings, now());
-        return metered;
-    }
+    const meter = (t, row, opts) => meterSession(t, row, now(), opts);
 
     // ── create, act, finish ───────────────────────────────────────────────────────────────────────────────────
     /** A new session is an admission: pending in the drain (server/drain.js) until its row is written or refused. */
@@ -226,6 +261,11 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         let out;
         try {
             out = await db.tx(async (t) => {
+                // A person whose account was erased in the last two hours gets no new session: their sign-in Network signed
+                // before the deletion is still within its lifetime, and a service naming them is not checked with
+                // Network at all. The mark's shared lock is held until this row commits, so an erasure either ends the
+                // row written here (endOpenOf) or runs first and this insert is refused (server/jobs/erased-subjects.js).
+                if (await erasedSubjects.erased(t, owner)) throw new SessionError(403, 'run.session.account_deleted', 'the person this session is for has deleted their account');
                 const made = await store.insert(t, row);
                 // While Run drains (server/drain.js) a new session is refused here, in the transaction that wrote its row and
                 // after the insert settled, so a drain that began while anything above awaited rolls the row back. A key
@@ -680,7 +720,9 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
         if (row.actor_id && !profiles.enabled) throw new SessionError(503, 'run.snapshot.unavailable', SNAPSHOT_UNAVAILABLE);
         const fresh = await store.get(db, row.id);
-        if (!fresh) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        // A row an account erasure kept for its money or its desk (erased_at, server/account-data.js) is no longer the
+        // person's session: nothing about them is captured from it, as when the erasure removed the row (404).
+        if (!fresh || fresh.erased_at != null) throw new SessionError(404, 'run.session.not_found', 'no such session');
         if (fresh.actor_id && fresh.state === 'running') await saveProfile(fresh);
         const prof = fresh.actor_id ? await db.maybe('SELECT updated_at FROM run_actor_profiles WHERE owner = $1 AND actor_id = $2', [fresh.owner, fresh.actor_id]) : null;
         // A snapshot whose sign-ins could not be read can never be verified at restore (every restore would be
@@ -694,18 +736,24 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const tl = await db.maybe('SELECT MAX(id) AS max FROM run_session_actions WHERE session_id = $1', [fresh.id]);
         const id = `snap_${require('openvibe-contracts').ids.ulid()}`;
         const at = now();
-        // The session may have been erased (scoped deletion, account erasure) since it was read above. The
-        // cascading foreign key (migrations/0049) refuses a snapshot whose session is gone, also when the delete
-        // commits while this insert runs, so the capture is a 404 and leaves nothing of the erased session behind.
-        let made = true;
-        try {
-            await db.query(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, actor_id, width, height, ttl_s, idle_s, requirements, machine_asked, compute_pool, machine_id, desk, profile_updated_at, timeline_last_id, task_origins, created_at, profile_digest, compute_strategy)
+        // The session may have been erased (scoped deletion, account erasure) since it was read above. The insert
+        // runs under the erasure mark's shared lock (server/jobs/erased-subjects.js) with the session row held: an
+        // account erasure that took the lock first has committed its mark and erased_at, so the capture is a 404;
+        // one that waits deletes the person's snapshots again once it holds the lock (server/account-data.js), so
+        // what this wrote goes too. A session row deleted meanwhile (scoped deletion) is not found here, and the
+        // cascading foreign key (migrations/0049) takes its snapshots with it.
+        const made = await db.tx(async (t) => {
+            if (await erasedSubjects.erased(t, fresh.owner)) return false;
+            const live = await t.maybe('SELECT owner, erased_at FROM run_sessions WHERE id = $1 FOR SHARE', [fresh.id]);
+            if (!live || live.owner !== fresh.owner || live.erased_at != null) return false;
+            await t.exec(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, actor_id, width, height, ttl_s, idle_s, requirements, machine_asked, compute_pool, machine_id, desk, profile_updated_at, timeline_last_id, task_origins, created_at, profile_digest, compute_strategy)
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
             [id, fresh.id, fresh.owner, fresh.kind, fresh.template || 'browser', fresh.actor_id || null, Number(fresh.width), Number(fresh.height), Number(fresh.ttl_s), Number(fresh.idle_s),
              fresh.requirements ? JSON.stringify(fresh.requirements) : null, fresh.machine_asked || null, fresh.compute_pool || null, fresh.machine || null, fresh.desk || null,
              prof ? Number(prof.updated_at) : null, tl && tl.max != null ? Number(tl.max) : null,
              fresh.task_origins != null ? JSON.stringify(fresh.task_origins) : null, at, profileDigest, fresh.compute_strategy || null]);
-        } catch (e) { if (e.code === '23503') made = false; else throw e; }
+            return true;
+        });
         if (!made) throw new SessionError(404, 'run.session.not_found', 'no such session');
         return presentSnapshot(await db.maybe('SELECT * FROM run_session_snapshots WHERE id = $1', [id]));
     }
@@ -1196,4 +1244,4 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     };
 }
 
-module.exports = { createSessions, SessionError, frameOf, OPERATION, OPERATION_DESKTOP, SOURCE };
+module.exports = { createSessions, SessionError, frameOf, endOpenOf, meterSession, OPERATION, OPERATION_DESKTOP, SOURCE };

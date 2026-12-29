@@ -35,7 +35,7 @@ async function main() {
     if (m.held.length) console.warn(`[Run] migrations held: ${m.held.map((h) => `${h.id} (${h.reason})`).join('; ')}`);
     const valkey = createValkey({ url: config.valkey.url, prefix: config.valkey.prefix });
 
-    const accountData = accountDataLib.create({ db, log: console });
+    const accountData = (deps) => accountDataLib.create({ db, log: console, ...deps });
     const accountSend = config.oauth.clientSecret ? createNetworkSender({ networkInternalUrl: config.network.internalUrl, clientId: config.oauth.clientId, clientSecret: config.oauth.clientSecret }) : null;
     const app = createApp({ config, db, valkey, registry, accountData, accountSend });
     await app.locals.initComputeSettings();
