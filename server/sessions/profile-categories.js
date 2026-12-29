@@ -1,11 +1,11 @@
 'use strict';
 // What a saved Actor profile holds, and how a computer's export is merged into it.
 //
-// Run speaks to a desk's browser through Link's profile_export / profile_import commands. That wire carries cookies
-// and site storage (localStorage) only. Tab data (sessionStorage) is not part of it: current Link keeps tab data on
-// its owner-only local snapshot lane, never exports it to Run and refuses an import that carries it. So Run never
-// takes tab data from an export and never sends it to a computer. A saved copy that already holds tab data (written
-// before that boundary) keeps it; its sites are listed so the owner can sign out of them, and it is reported as kept
+// Run speaks to a desk's browser through Link's profile_export / profile_import commands. Tab data (sessionStorage,
+// `session_origins`) goes only to a trusted, profile-capable host and is taken back only from the session whose
+// restore it confirmed (service.js restoreProfile, profiles.js hold/merge); every other computer gets the cookie/site
+// storage core, and what it exports as tab data is not saved. A saved copy's tab data that this computer was not
+// trusted with stays as it was; its sites are listed so the owner can sign out of them, and it is reported as kept
 // but not restored.
 //
 // An export is accepted only when it is complete and well formed. A missing or malformed export changes nothing. A
@@ -63,42 +63,68 @@ function originList(value) {
 // What Link's profile_export may answer. Anything else is not understood, so it is not trusted to be complete.
 const EXPORT_FIELDS = new Set(['cookies', 'origins', 'omitted_origins', 'pending_origins', 'session_origins']);
 
-// The export as Run accepts it, or null when it is missing, malformed or contradicts the wire: then nothing is written.
-// Tab data is never on this wire, so an export that carries some (or a session_origins that is not a list) says
-// something Run cannot keep or check; it is refused rather than saved as if it were complete.
-function readExport(data) {
+// The export as Run accepts it, or null when it is missing or malformed: then nothing is written. `takesSession`: this
+// computer's session was given the saved tab data and confirmed restoring it, so the tab data it exports is the latest
+// (and its omitted/pending report may name an origin whose other store it did return). From any other computer the
+// tab data it exports is not taken, and an origin both returned and named as not returned contradicts itself: neither
+// its returned value nor the earlier saved one can be trusted to be the latest, so the export is refused.
+function readExport(data, { takesSession = false } = {}) {
     if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
     if (Object.keys(data).some(k => !EXPORT_FIELDS.has(k))) return null;
-    if (data.session_origins !== undefined && !(Array.isArray(data.session_origins) && data.session_origins.length === 0)) return null;
+    if (data.session_origins !== undefined && !storageOk(data.session_origins)) return null;
     if (!Array.isArray(data.cookies) || data.cookies.length > MAX_COOKIES || !data.cookies.every(cookieOk) || !storageOk(data.origins)) return null;
     const omitted = originList(data.omitted_origins), pending = originList(data.pending_origins);
     if (!omitted || !pending) return null;
-    // An origin both returned and named as not returned contradicts itself: neither its returned value nor the earlier
-    // saved one can be trusted to be the latest, so the export is refused before anything is written.
     const returned = new Set(data.origins.map(r => originOf(r.origin)));
-    if ([...omitted, ...pending].some(o => returned.has(o))) return null;
-    return { cookies: data.cookies, origins: data.origins, partial: [...new Set([...omitted, ...pending])].sort() };
+    if (!takesSession && [...omitted, ...pending].some(o => returned.has(o))) return null;
+    const partial = [...new Set([...omitted, ...pending])].sort();
+    if (!takesSession || !Array.isArray(data.session_origins)) return { cookies: data.cookies, origins: data.origins, partial };
+    const session = { session_origins: data.session_origins };
+    for (const field of ['omitted_origins', 'pending_origins']) if (data[field] !== undefined) session[field] = data[field];
+    return { cookies: data.cookies, origins: data.origins, partial, session };
 }
 
 const group = (category, origins, extra = {}) => ({ category, sites: [...new Set(origins.map(hostOf).filter(Boolean))].sort(), ...extra });
 const tabRows = (saved) => (saved && Array.isArray(saved.session_origins) ? saved.session_origins : []).filter(r => r && originOf(r.origin));
 
-// The accepted export goes in whole; what is kept from the earlier copy is added only while the copy stays within the
-// cap, and anything that does not fit is named in `dropped`, never lost silently.
+// The fields of a saved copy that record session state (profiles.js SESSION_FIELDS).
+const SESSION_FIELDS = ['session_origins', 'omitted_origins', 'pending_origins'];
+const hasEntries = (row) => Array.isArray(row.entries) && row.entries.length > 0;
+
+// The accepted export goes in whole; earlier site storage of an origin it did not return is added only while the copy
+// stays within the cap. Tab data follows profiles.write's rule: taken from the export when `exported.session` (then the
+// earlier tab data of an origin it did not return is kept), otherwise the saved session state stays whole; and when the
+// copy would exceed the cap, profiles.write empties the tab data so the cookie/site storage save still goes in. What
+// that or the cap gives up of the earlier copy is named in `dropped`, never lost silently.
 function mergeExport(saved, exported) {
     const prior = new Map((saved && Array.isArray(saved.origins) ? saved.origins : []).map(r => [originOf(r && r.origin), r]));
     const profile = { cookies: exported.cookies, origins: [...exported.origins] };
     const kept = { storage: [], tabs: [] }, dropped = { storage: [], tabs: [] };
+    const returned = new Set(exported.origins.map(r => originOf(r.origin)));
     for (const origin of exported.partial) {
-        if (!prior.has(origin)) continue;
-        const without = profile.origins.filter(r => originOf(r.origin) !== origin);
-        const next = { ...profile, origins: [...without, prior.get(origin)] };
+        if (!prior.has(origin) || returned.has(origin)) continue;
+        const next = { ...profile, origins: [...profile.origins, prior.get(origin)] };
         if (size(next) <= LIMIT) { profile.origins = next.origins; kept.storage.push(origin); } else dropped.storage.push(origin);
     }
-    for (const row of tabRows(saved)) {
-        const next = { ...profile, session_origins: [...(profile.session_origins || []), row] };
-        if (size(next) <= LIMIT) { profile.session_origins = next.session_origins; kept.tabs.push(row.origin); } else dropped.tabs.push(row.origin);
+    let earlierTabs = [];
+    if (exported.session) {
+        Object.assign(profile, exported.session, { session_origins: [...exported.session.session_origins] });
+        const tabsReturned = new Set(profile.session_origins.map(r => originOf(r.origin)));
+        const priorTabs = new Map(tabRows(saved).map(r => [originOf(r.origin), r]));
+        for (const origin of exported.partial) {
+            if (!priorTabs.has(origin) || tabsReturned.has(origin)) continue;
+            profile.session_origins.push(priorTabs.get(origin));
+            earlierTabs.push(priorTabs.get(origin));
+        }
+    } else {
+        for (const field of SESSION_FIELDS) if (saved && Array.isArray(saved[field])) profile[field] = saved[field];
+        earlierTabs = tabRows(saved);
     }
+    if (size(profile) > LIMIT && Array.isArray(profile.session_origins) && profile.session_origins.length) {
+        dropped.tabs.push(...earlierTabs.filter(hasEntries).map(r => r.origin));
+        earlierTabs = [];
+    }
+    kept.tabs.push(...earlierTabs.map(r => r.origin));
     return { profile, report: report(exported.partial.length === 0, kept, dropped) };
 }
 
@@ -113,11 +139,6 @@ function report(exportComplete, kept, dropped) {
 
 // What a saved copy keeps that no computer restores, when nothing was just saved.
 const retained = (saved) => report(true, { storage: [], tabs: tabRows(saved).map(r => r.origin) }, { storage: [], tabs: [] });
-
-// The part of a saved copy a computer is given: the copy as saved, without tab data. Everything else goes as it was,
-// so a copy saved before this module that names origins its computer did not return (omitted_origins /
-// pending_origins) is still offered as incomplete, and Link still refuses to open it rather than open it as if whole.
-const wireProfile = (saved) => { const { session_origins: _tabs, ...wire } = saved; return wire; };
 
 // Every site a saved copy holds something for, tab data included, so each can be seen and signed out of.
 function sitesOf(p) {
@@ -143,4 +164,4 @@ function notice(r) {
     return parts.length ? parts.join(' ') : null;
 }
 
-module.exports = { LIMIT, SITE_STORAGE, TAB_DATA, readExport, mergeExport, retained, wireProfile, sitesOf, notes, notice };
+module.exports = { LIMIT, SITE_STORAGE, TAB_DATA, readExport, mergeExport, retained, sitesOf, notes, notice };

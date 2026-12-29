@@ -1,10 +1,11 @@
 'use strict';
 
-// A kept browser's saved copy across desk hosts, against Link's current wire contract: the browser command's
-// profile_export carries cookies and site storage only (tab data stays on Link's owner-only local lane), and its
-// profile_import refuses tab data or an explicitly partial copy. Desk hosts are mocks that follow that contract; the
-// fixtures are inert strings. Run never sends tab data, keeps earlier data an export leaves out or cannot be trusted
-// with, stays within the sealed copy's cap without losing the newer work, and shows every kept site to the owner.
+// A kept browser's saved copy across desk hosts. The plain host follows Link's browser-command contract: profile_export
+// carries cookies and site storage only, and profile_import refuses tab data or an explicitly partial copy. The capable
+// host is a trusted one that says it restores tab data (profile_session_storage), as main's restore rule requires.
+// Desk hosts are mocks; the fixtures are inert strings. Run sends tab data only to the capable host and takes it back
+// only from there, keeps earlier data an export leaves out or cannot be trusted with, stays within the sealed copy's
+// cap without losing the newer work, and shows every kept site to the owner.
 const assert = require('node:assert/strict');
 const { ids } = require('openvibe-contracts');
 const { boot, check, done } = require('./helpers/app');
@@ -16,6 +17,7 @@ const { newSessionId } = require('../server/sessions/store');
     const owner = 'user:' + subject;
     const actor = (n) => `act_01JZ00000000000000000000${String(n).padStart(2, '0')}`;
     const host = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W3A';
+    const capable = 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W3B';
     const desksOn = new Map();
     const imported = [];
     const reached = []; // every browser action that reached a desk
@@ -23,7 +25,10 @@ const { newSessionId } = require('../server/sessions/store');
     const NOT_ON_THE_WIRE = ['session_origins', 'omitted_origins', 'pending_origins'];
     const desks = {
         enabled: true,
-        async hosts() { return [{ machine_id: host, trust: 'user-owned', shared: false, online: true, free: 3, max_browser_desks: 3 }]; },
+        async hosts() {
+            return [{ machine_id: host, trust: 'user-owned', shared: false, online: true, free: 3, max_browser_desks: 3 },
+                { machine_id: capable, trust: 'user-owned', shared: false, online: true, free: 3, max_browser_desks: 3, profile_session_storage: true }];
+        },
         async lease(machine, caller, body) { desksOn.set(body.desk, { cookies: [], origins: [] }); return { desk: body.desk, session: body.session }; },
         async get(machine, desk) { return desksOn.get(desk) || null; },
         async end(machine, desk) { return desksOn.delete(desk); },
@@ -33,6 +38,7 @@ const { newSessionId } = require('../server/sessions/store');
             reached.push(action);
             if (action === 'profile_import') {
                 imported.push(structuredClone(profile));
+                if (machine === capable) { desksOn.set(desk, structuredClone(profile)); return { result: 'ack', data: { done: true } }; }
                 // Link's profile_import(owner_profile=False): tab data or a partial copy is refused before any write.
                 if (NOT_ON_THE_WIRE.some(f => profile[f] !== undefined && (!Array.isArray(profile[f]) || profile[f].length))) {
                     return { result: 'nack', code: 'bad_value', reason: 'Saved browser storage is incomplete or requires the private transport' };
@@ -43,11 +49,13 @@ const { newSessionId } = require('../server/sessions/store');
             if (action === 'profile_sign_out') {
                 live.cookies = live.cookies.filter(c => c.domain.replace(/^\./, '') !== site);
                 live.origins = live.origins.filter(o => new URL(o.origin).hostname !== site);
+                if (Array.isArray(live.session_origins)) live.session_origins = live.session_origins.filter(o => new URL(o.origin).hostname !== site);
                 return { result: 'ack', data: { done: true } };
             }
             assert.equal(action, 'profile_export');
-            // Link's profile_export(owner_profile=False) never includes tab data.
-            return { result: 'ack', data: exportAs ? exportAs(structuredClone(live)) : structuredClone({ cookies: live.cookies, origins: live.origins }) };
+            // Link's profile_export(owner_profile=False) never includes tab data; the capable host exports its own.
+            const plain = machine === capable ? { cookies: live.cookies, origins: live.origins, session_origins: live.session_origins || [] } : { cookies: live.cookies, origins: live.origins };
+            return { result: 'ack', data: exportAs ? exportAs(structuredClone(live)) : structuredClone(plain) };
         },
     };
     let now = Date.UTC(2026, 11, 22);
@@ -55,9 +63,9 @@ const { newSessionId } = require('../server/sessions/store');
     const sessions = t.app.locals.sessions;
     const saved = createProfiles({ config: t.config, db: t.db, log: { warn() {} } });
     const ownerAuth = { token: t.network.signUser({ subject }) };
-    async function open(who) {
+    async function open(who, machine = host) {
         exportAs = null;
-        const { row } = await sessions.create(owner, 'service:actor', { kind: 'browser', machine: host }, { template: 'kept-browser', actor: who });
+        const { row } = await sessions.create(owner, 'service:actor', { kind: 'browser', machine }, { template: 'kept-browser', actor: who });
         await sessions.tick();
         const running = await sessions.get(row.id);
         assert.equal(running.state, 'running', `the computer opened (${running.end_detail || ''})`);
@@ -77,15 +85,17 @@ const { newSessionId } = require('../server/sessions/store');
             await close(row);
         });
 
-        await check('tab data is never taken from an export, and the earlier tab data is kept', async () => {
+        await check('tab data is never taken from a computer not trusted with it, and the earlier tab data is kept', async () => {
             const a = actor(14);
             await saved.write(owner, a, { cookies: [cookie('.a.example')], origins: [] });
             const row = await open(a); // opened without tab data, so this check does not depend on what is offered on open
             await saved.write(owner, a, { cookies: [cookie('.a.example')], origins: [], session_origins: [store('https://a.example', 'tab fixture')] });
-            // An export that carries tab data contradicts the wire: it is refused, not saved as if it were complete.
+            // main's rule (profiles.write): tab data from a computer whose restore was not given it is not saved; the
+            // cookie/site storage save still goes in, and the earlier tab data stays.
             exportAs = (live) => ({ ...live, session_origins: [store('https://b.example', 'out-of-contract tab fixture')] });
             const r = await save(row);
-            assert.equal(r.status, 502, r.text);
+            assert.equal(r.status, 200, r.text);
+            assert.deepEqual(r.json.kept, [{ category: 'tab data', sites: ['a.example'], restored: false }]);
             assert.deepEqual((await saved.read(owner, a)).session_origins, [store('https://a.example', 'tab fixture')], 'nothing new was taken from the wire');
             exportAs = null;
             const fine = await save(row);
@@ -141,13 +151,13 @@ const { newSessionId } = require('../server/sessions/store');
             const r = await save(row);
             assert.equal(r.status, 200, r.text);
             assert.deepEqual(r.json, { saved: true, complete: false, kept: [], dropped: [{ category: 'tab data', sites: ['c.example'] }] });
-            assert.deepEqual(await saved.read(owner, a), { cookies: [], origins: work }, 'the newer work is saved');
+            assert.deepEqual(await saved.read(owner, a), { cookies: [], origins: work, session_origins: [] }, 'the newer work is saved, the earlier tab data emptied (profiles.write)');
 
             const more = [store('https://d.example', 'd'.repeat(25000))];
             exportAs = () => ({ cookies: [], origins: more, omitted_origins: ['https://c.example'] });
             const partial = await save(row);
             assert.deepEqual(partial.json, { saved: true, complete: false, kept: [], dropped: [{ category: 'site storage', sites: ['c.example'] }] });
-            assert.deepEqual(await saved.read(owner, a), { cookies: [], origins: more });
+            assert.deepEqual(await saved.read(owner, a), { cookies: [], origins: more, session_origins: [] });
             await close(row);
         });
 
@@ -221,7 +231,7 @@ const { newSessionId } = require('../server/sessions/store');
             for (const answer of [
                 { cookies: [], origins: [], session_origins: 'https://a.example' },
                 { cookies: [], origins: [], session_origins: null },
-                { cookies: [], origins: [], session_origins: [store('https://a.example', 'tab')] },
+                { cookies: [], origins: [], session_origins: [store('file:///etc', 'tab')] },
                 { cookies: [], origins: [], complete: false },
                 { cookies: [{ ...cookie('.a.example'), secure: 'yes' }], origins: [] },
                 { cookies: [{ ...cookie('.a.example'), sameSite: 'Sideways' }], origins: [] },
@@ -361,20 +371,45 @@ const { newSessionId } = require('../server/sessions/store');
             assert.deepEqual(await saved.read(owner, a), before, 'neither the returned nor the earlier value was written as the latest');
         });
 
-        await check('a copy saved as incomplete before tab data left the wire is still refused on open, without its tab data', async () => {
+        await check('a copy saved as incomplete opens with its cookie/site storage core on a computer not trusted with tab data, and stays as saved', async () => {
+            // main's rule (restoreProfile): such a computer gets profiles.core(), and the owner is told.
             for (const [n, field] of [[16, 'omitted_origins'], [17, 'pending_origins']]) {
                 const a = actor(n);
                 const legacy = { cookies: [cookie('.a.example')], origins: [store('https://a.example', 'a')], [field]: ['https://b.example'], session_origins: [store('https://t.example', 'tab fixture')] };
                 await saved.write(owner, a, legacy);
                 imported.length = 0;
-                const { row } = await sessions.create(owner, 'service:actor', { kind: 'browser', machine: host }, { template: 'kept-browser', actor: a });
-                await sessions.tick();
-                const after = await sessions.get(row.id);
-                assert.deepEqual(imported, [{ cookies: legacy.cookies, origins: legacy.origins, [field]: legacy[field] }], 'offered as incomplete, never with tab data');
-                assert.equal(after.state, 'ended', field);
-                assert.equal(after.end_detail, 'Saved sign-ins could not be opened on this computer.');
+                const row = await open(a);
+                assert.deepEqual(imported, [{ cookies: legacy.cookies, origins: legacy.origins }], 'only the core, never tab data or the report');
+                assert.ok(row.reasons.some(r => /Saved session storage was not sent/.test(r)), JSON.stringify(row.reasons));
+                await close(row);
                 assert.deepEqual(await saved.read(owner, a), legacy, 'the saved copy is unchanged');
             }
+        });
+
+        await check('a computer trusted with tab data saves its latest; earlier tab data of a site it did not return is kept and named', async () => {
+            const a = actor(20);
+            const copy = { cookies: [cookie('.a.example')], origins: [store('https://a.example', 'old a')], session_origins: [store('https://a.example', 'old tab a'), store('https://b.example', 'old tab b')] };
+            await saved.write(owner, a, copy);
+            const row = await open(a, capable);
+            assert.deepEqual(imported.at(-1), copy, 'the whole copy was offered');
+            // Link's owner form: b's tab data could not be read this time.
+            exportAs = (live) => ({ cookies: live.cookies, origins: [store('https://a.example', 'new a')], session_origins: [store('https://a.example', 'new tab a')], omitted_origins: ['https://b.example'] });
+            const r = await save(row);
+            assert.equal(r.status, 200, r.text);
+            assert.deepEqual(r.json, { saved: true, complete: false, kept: [{ category: 'tab data', sites: ['b.example'], restored: false }], dropped: [] });
+            assert.deepEqual(await saved.read(owner, a), { cookies: copy.cookies, origins: [store('https://a.example', 'new a')],
+                session_origins: [store('https://a.example', 'new tab a'), store('https://b.example', 'old tab b')], omitted_origins: ['https://b.example'] });
+            // An origin whose site storage came back while its tab data did not is not a contradiction on this computer.
+            exportAs = () => ({ cookies: copy.cookies, origins: [store('https://a.example', 'newer a')], session_origins: [], omitted_origins: ['https://a.example', 'https://b.example'] });
+            const again = await save(row);
+            assert.equal(again.status, 200, again.text);
+            assert.deepEqual((await saved.read(owner, a)).origins, [store('https://a.example', 'newer a')]);
+            assert.deepEqual((await saved.read(owner, a)).session_origins, [store('https://a.example', 'new tab a'), store('https://b.example', 'old tab b')]);
+            exportAs = () => ({ cookies: copy.cookies, origins: [], session_origins: [] });
+            const cleared = await save(row);
+            assert.deepEqual(cleared.json, { saved: true, complete: true, kept: [], dropped: [] });
+            assert.deepEqual((await saved.read(owner, a)).session_origins, [], 'an empty list from this computer clears the tab data');
+            await close(row);
         });
 
         await check('saved sign-ins never move through the general command route, for a guest, an AI or the owner', async () => {
@@ -389,7 +424,7 @@ const { newSessionId } = require('../server/sessions/store');
             for (const value of [{ action: 'profile_export' }, { action: 'profile_import', profile: { cookies: [], origins: [] } }, { action: 'profile_sign_out', site: 'bank.example' }]) {
                 const r = await t.call('POST', '/api/v1/sessions/' + row.id + '/commands', { ...guest, body: { kind: 'browser', value } });
                 assert.equal(r.status, 403, value.action + ' ' + r.text);
-                assert.equal(r.json.code, 'run.profile.internal_action');
+                assert.equal(r.json.code, 'run.fill.internal_action');
                 assert.ok(!r.text.includes('fixture'), 'nothing of the owner\'s sign-ins is answered');
             }
             await t.call('POST', '/api/v1/sessions/' + row.id + '/control/take', ownerAuth);
