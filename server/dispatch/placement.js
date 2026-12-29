@@ -219,7 +219,7 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
             return { ok: false, code: 'run.job.node_offline', detail: 'node must be a machine id (dev_…)' };
         }
         const age = fresh ? 0 : offersTtlMs;
-        if (db && await db.maybe("SELECT id FROM run_compute_rentals WHERE machine=$1 AND state IN ('draining','releasing','uncertain') LIMIT 1", [nodeId])) return { ok: false, code: 'run.job.node_offline', detail: 'the machine is draining' };
+        if (db && await db.maybe("SELECT id FROM run_compute_rentals WHERE machine=$1 AND state IN ('draining','releasing','uncertain','release_failed') LIMIT 1", [nodeId])) return { ok: false, code: 'run.job.node_offline', detail: 'the machine is draining' };
         // One machine can publish several offers (a Link's worker classes in one, its browser in another, 12-10:
         // ov-node-01's browser offer came first and every Codes sign-in pinned there read "does not run code jobs").
         // The offer that runs this class is the one; without one, the first still says why.
@@ -334,7 +334,7 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         let computeDecision = null;
         const rentals = db ? await db.many("SELECT * FROM run_compute_rentals WHERE state <> 'released'") : [];
         if (db) {
-            const draining = new Set(rentals.filter(r => ['draining','releasing','uncertain'].includes(r.state)).map(r => r.machine));
+            const draining = new Set(rentals.filter(r => ['draining','releasing','uncertain','release_failed'].includes(r.state)).map(r => r.machine));
             candidates = candidates.filter(o => !draining.has(o.node_id));
         }
         // A sandbox enrolled under the operator's Bot identity is still third-party compute.

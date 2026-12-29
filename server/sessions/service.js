@@ -30,6 +30,7 @@ const { createDrain } = require('../drain');
 const { parseOrigins } = require('./origins');
 const curtain = require('./curtain');
 const usage = require('../jobs/usage');
+const erasedSubjects = require('../jobs/erased-subjects');
 const { TABLE: EVENTS_TABLE, ACTOR } = require('../events/outbox');
 
 const TRUST_ORDER = ['user-owned', 'first-party', 'partner', 'community'];
@@ -78,6 +79,8 @@ function sharedName(hosts, machine) {
 const otherKind = (kind) => (kind === 'desktop' ? 'browser' : 'desktop');
 // The request waits this long at most for Bot's lists; past it, placement makes the same check before any lease.
 const MACHINE_CHECK_MS = 3000;
+// How long one read of a person's desk-host list from Bot is used again (placement and GET /me/desk-hosts alike).
+const HOST_CACHE_MS = 5000;
 const AMBIGUOUS = (name) => `Two of your machines are named "${name}". Rename one in OpenVibe.Link, then ask again.`;
 
 /**
@@ -92,6 +95,66 @@ function frameOf(f) {
     if (typeof f.changed === 'boolean') out.changed = f.changed;
     if (typeof f.blank === 'boolean') out.blank = f.blank;
     return out;
+}
+
+/** A run.session.* event for the row, in the caller's transaction t (one row per session and event). */
+async function sessionEvent(t, outbox, row, event, at) {
+    const payload = store.present(row, at, { cleanup: false });   // an event is kept: no note that soon goes stale
+    contracts.assertValid(`${event}@1`, payload);
+    const prepared = outbox.events.prepare({
+        event_type: event, version: 1, source: 'run', actor: ACTOR, timestamp: new Date(at).toISOString(),
+        subject: { type: 'session', id: row.id }, visibility: 'internal', priority: 'low', payload,
+    }, { now: at });
+    contracts.assertValid('events.event-envelope@1', prepared);
+    await t.maybe(`INSERT INTO ${EVENTS_TABLE} (event_id, envelope, created_at) VALUES ($1, $2, $3) ON CONFLICT (event_id) DO NOTHING RETURNING id`,
+        [`run:${row.id}:${event}`, JSON.stringify(prepared), at]);
+}
+
+/** Queue the session's desk time not yet metered at `at`: whole minutes, with `final` the remainder too. → minutes metered */
+async function meterSession(t, row, at, { final = false } = {}) {
+    if (row.started_at == null || !row.machine) return row.metered_minutes || 0;
+    const secs = store.deskSeconds(row, at);
+    const whole = Math.floor(secs / 60);
+    const readings = [];
+    const one = (n, quantity) => {
+        const key = `run:${row.id}:${n}`;
+        return { id: key, idempotency_key: key, service: usage.SERVICE, operation: row.kind === 'desktop' ? OPERATION_DESKTOP : OPERATION, unit: 's', quantity,
+            at: new Date(row.started_at + n * 60_000).toISOString(), source: SOURCE, subject: row.owner, node: row.machine };
+    };
+    for (let n = row.metered_minutes || 0; n < whole; n++) readings.push(one(n, 60));
+    let metered = Math.max(row.metered_minutes || 0, whole);
+    const rest = Math.round((secs - whole * 60) * 10) / 10;
+    if (final && rest > 0 && metered === whole) { readings.push(one(whole, rest)); metered = whole + 1; }
+    if (readings.length) await usage.enqueue(t, readings, at);
+    return metered;
+}
+
+/**
+ * Inside the account erasure's transaction (server/account-data.js): every open session of these owners ends now, as
+ * finish() ends one, without saving its sign-ins (they leave with the account). Its last desk time is metered and
+ * run.session.ended written with it (`outbox` given). A desk Bot may hold is left to the desk cleanup lane, due at
+ * once (a start once it is stale, as finish() waits for one), which ends it on its machine; a placement or a start that
+ * read the row before this finds it ended and gives its desk back (store.update's guard, startLeasedDesk()). Billing
+ * then settles or releases a desktop's hold from the ended row (billing.js settleDue), and no lane places, extends,
+ * meters or saves it any more. → rows ended
+ */
+async function endOpenOf(t, owners, at, { outbox = null, detail = 'its account was deleted' } = {}) {
+    const open = await t.many("SELECT id FROM run_sessions WHERE owner = ANY($1::text[]) AND state <> 'ended' ORDER BY created_at, id", [owners]);
+    let n = 0;
+    for (const { id } of open) {
+        const fresh = await store.lock(t, id);
+        if (!fresh || fresh.state === 'ended') continue;
+        const ended = { ...fresh, state: 'ended', ended_at: at, end_reason: 'ended', end_detail: detail };
+        const metered = await meterSession(t, ended, at, { final: true });
+        const saved = await store.update(t, id, { state: 'ended', ended_at: at, end_reason: 'ended', end_detail: detail, metered_minutes: metered,
+            // As finishLocked(): a start Bot may have taken without answering yet is cleaned up once it is stale.
+            desk_cleanup_after: fresh.machine && fresh.desk ? (fresh.state === 'starting' ? at + STARTING_STALE_MS : at) : (fresh.desk_cleanup_after ?? null), updated_at: at,
+            ...(fresh.restore_profile_digest != null ? { restore_profile_digest: null } : {}) }, fresh);
+        if (!saved) continue;
+        if (outbox) await sessionEvent(t, outbox, saved, 'run.session.ended', at);
+        n++;
+    }
+    return n;
 }
 
 class SessionError extends Error {
@@ -125,36 +188,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
 
     const bare = (owner) => String(owner).replace(/^user:/, '');
 
-    // ── events and usage, inside the caller's transaction ─────────────────────────────────────────────────────
-    async function emit(t, row, event) {
-        const payload = store.present(row, now(), { cleanup: false });   // an event is kept: no note that soon goes stale
-        contracts.assertValid(`${event}@1`, payload);
-        const prepared = outbox.events.prepare({
-            event_type: event, version: 1, source: 'run', actor: ACTOR, timestamp: new Date(now()).toISOString(),
-            subject: { type: 'session', id: row.id }, visibility: 'internal', priority: 'low', payload,
-        }, { now: now() });
-        contracts.assertValid('events.event-envelope@1', prepared);
-        await t.maybe(`INSERT INTO ${EVENTS_TABLE} (event_id, envelope, created_at) VALUES ($1, $2, $3) ON CONFLICT (event_id) DO NOTHING RETURNING id`,
-            [`run:${row.id}:${event}`, JSON.stringify(prepared), now()]);
-    }
+    // ── events and usage, inside the caller's transaction (sessionEvent and meterSession below) ────────────────
+    const emit = (t, row, event) => sessionEvent(t, outbox, row, event, now());
     /** Queue the desk time not yet metered: whole minutes, and with `final` the remainder too. → minutes now metered */
-    async function meter(t, row, { final = false } = {}) {
-        if (row.started_at == null || !row.machine) return row.metered_minutes || 0;
-        const secs = store.deskSeconds(row, now());
-        const whole = Math.floor(secs / 60);
-        const readings = [];
-        const one = (n, quantity) => {
-            const key = `run:${row.id}:${n}`;
-            return { id: key, idempotency_key: key, service: usage.SERVICE, operation: row.kind === 'desktop' ? OPERATION_DESKTOP : OPERATION, unit: 's', quantity,
-                at: new Date(row.started_at + n * 60_000).toISOString(), source: SOURCE, subject: row.owner, node: row.machine };
-        };
-        for (let n = row.metered_minutes || 0; n < whole; n++) readings.push(one(n, 60));
-        let metered = Math.max(row.metered_minutes || 0, whole);
-        const rest = Math.round((secs - whole * 60) * 10) / 10;
-        if (final && rest > 0 && metered === whole) { readings.push(one(whole, rest)); metered = whole + 1; }
-        if (readings.length) await usage.enqueue(t, readings, now());
-        return metered;
-    }
+    const meter = (t, row, opts) => meterSession(t, row, now(), opts);
 
     // ── create, act, finish ───────────────────────────────────────────────────────────────────────────────────
     /** A new session is an admission: pending in the drain (server/drain.js) until its row is written or refused. */
@@ -225,6 +262,11 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         let out;
         try {
             out = await db.tx(async (t) => {
+                // A person whose account was erased in the last two hours gets no new session: their sign-in Network signed
+                // before the deletion is still within its lifetime, and a service naming them is not checked with
+                // Network at all. The mark's shared lock is held until this row commits, so an erasure either ends the
+                // row written here (endOpenOf) or runs first and this insert is refused (server/jobs/erased-subjects.js).
+                if (await erasedSubjects.erased(t, owner)) throw new SessionError(403, 'run.session.account_deleted', 'the person this session is for has deleted their account');
                 const made = await store.insert(t, row);
                 // While Run drains (server/drain.js) a new session is refused here, in the transaction that wrote its row and
                 // after the insert settled, so a drain that began while anything above awaited rolls the row back. A key
@@ -261,7 +303,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     // longer lent to the person) leaves the lease on the machine. The session still ends host_lost, so its time stops,
     // but its desk is kept for the bounded cleanup lane until that desk's close is confirmed.
     const hostUnreachable = (e) => Boolean(e) && e.name === 'DeskError' && e.status === 404;
+    // Sessions whose running desk this process is closing now (Stop, its time, a hold it could not keep): from the close
+    // until that end is written, a probe finds the lease gone because of the close, not because the machine lost it, and
+    // the close writes how the session ended. → null then, as for a session already ended.
+    const closing = new Set();
     function hostLost(row, { unreachable = false, expectedLease = null } = {}) {
+        if (closing.has(row.id)) return Promise.resolve(null);
         return finish(row, 'host_lost', unreachable ? 'its machine can no longer be reached' : 'its machine no longer holds the desk',
             { release: false, keepDesk: unreachable, expectedLease });
     }
@@ -271,6 +318,12 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!row || row.state === 'ended') return row;
         if (expectedPlacement && (!samePlacement(row, expectedPlacement) || row.state !== expectedPlacement.state)) return row;
         const running = row.state === 'running';
+        const closes = release && running && row.machine && row.desk && desks.enabled && !closing.has(row.id);
+        if (closes) closing.add(row.id);
+        try { return await closeAndEnd(row, reason, detail, { release, save, retryRelease, keepDesk, expectedLease, expectedPlacement, running }); }
+        finally { if (closes) closing.delete(row.id); }
+    }
+    async function closeAndEnd(row, reason, detail, { release, save, retryRelease, keepDesk, expectedLease, expectedPlacement, running }) {
         let closeFailed = false;
         if (release && running && row.machine && row.desk && desks.enabled) {
             if (row.actor_id && save) {
@@ -519,7 +572,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (row) {
             try { saved = await saveProfile(row, false, { drop: false }); }
             catch (e) {
-                if (!(e && e.status && e.code)) throw e;
+                // A person whose account was erased meanwhile is refused, as every save of theirs is (profiles.js).
+                if (!(e && e.status && e.code) || e.code === 'run.session.account_deleted') throw e;
                 if (e.code !== 'run.session.not_running') unsaved = unsavedOf(e); // it closed meanwhile: the copy is what is saved
             }
         }
@@ -706,7 +760,9 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
         if (row.actor_id && !profiles.enabled) throw new SessionError(503, 'run.snapshot.unavailable', SNAPSHOT_UNAVAILABLE);
         const fresh = await store.get(db, row.id);
-        if (!fresh) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        // A row an account erasure kept for its money or its desk (erased_at, server/account-data.js) is no longer the
+        // person's session: nothing about them is captured from it, as when the erasure removed the row (404).
+        if (!fresh || fresh.erased_at != null) throw new SessionError(404, 'run.session.not_found', 'no such session');
         // A computer that closed meanwhile has had its end save; the snapshot is taken from the saved copy.
         if (fresh.actor_id && fresh.state === 'running') {
             try { await saveProfile(fresh); } catch (e) { if (e.code !== 'run.session.not_running') throw e; }
@@ -723,18 +779,24 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const tl = await db.maybe('SELECT MAX(id) AS max FROM run_session_actions WHERE session_id = $1', [fresh.id]);
         const id = `snap_${require('openvibe-contracts').ids.ulid()}`;
         const at = now();
-        // The session may have been erased (scoped deletion, account erasure) since it was read above. The
-        // cascading foreign key (migrations/0049) refuses a snapshot whose session is gone, also when the delete
-        // commits while this insert runs, so the capture is a 404 and leaves nothing of the erased session behind.
-        let made = true;
-        try {
-            await db.query(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, actor_id, width, height, ttl_s, idle_s, requirements, machine_asked, compute_pool, machine_id, desk, profile_updated_at, timeline_last_id, task_origins, created_at, profile_digest, compute_strategy)
+        // The session may have been erased (scoped deletion, account erasure) since it was read above. The insert
+        // runs under the erasure mark's shared lock (server/jobs/erased-subjects.js) with the session row held: an
+        // account erasure that took the lock first has committed its mark and erased_at, so the capture is a 404;
+        // one that waits deletes the person's snapshots again once it holds the lock (server/account-data.js), so
+        // what this wrote goes too. A session row deleted meanwhile (scoped deletion) is not found here, and the
+        // cascading foreign key (migrations/0049) takes its snapshots with it.
+        const made = await db.tx(async (t) => {
+            if (await erasedSubjects.erased(t, fresh.owner)) return false;
+            const live = await t.maybe('SELECT owner, erased_at FROM run_sessions WHERE id = $1 FOR SHARE', [fresh.id]);
+            if (!live || live.owner !== fresh.owner || live.erased_at != null) return false;
+            await t.exec(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, actor_id, width, height, ttl_s, idle_s, requirements, machine_asked, compute_pool, machine_id, desk, profile_updated_at, timeline_last_id, task_origins, created_at, profile_digest, compute_strategy)
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
             [id, fresh.id, fresh.owner, fresh.kind, fresh.template || 'browser', fresh.actor_id || null, Number(fresh.width), Number(fresh.height), Number(fresh.ttl_s), Number(fresh.idle_s),
              fresh.requirements ? JSON.stringify(fresh.requirements) : null, fresh.machine_asked || null, fresh.compute_pool || null, fresh.machine || null, fresh.desk || null,
              prof ? Number(prof.updated_at) : null, tl && tl.max != null ? Number(tl.max) : null,
              fresh.task_origins != null ? JSON.stringify(fresh.task_origins) : null, at, profileDigest, fresh.compute_strategy || null]);
-        } catch (e) { if (e.code === '23503') made = false; else throw e; }
+            return true;
+        });
         if (!made) throw new SessionError(404, 'run.session.not_found', 'no such session');
         return presentSnapshot(await db.maybe('SELECT * FROM run_session_snapshots WHERE id = $1', [id]));
     }
@@ -851,7 +913,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     async function hostsFor(subject, kind = 'browser') {
         const key = `${kind}:${subject}`;
         const c = hostCache.get(key);
-        if (c && now() - c.at < 5000) return c.hosts;
+        if (c && now() - c.at < HOST_CACHE_MS) return c.hosts;
         const hosts = await desks.hosts(subject, kind);
         hostCache.set(key, { at: now(), hosts });
         if (hostCache.size > 500) hostCache.clear();
@@ -899,6 +961,72 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         row.kind === 'desktop' ? `${Number(h.free)} desktop${Number(h.free) === 1 ? '' : 's'} free there` : `${Number(h.free)} of ${Number(h.max_browser_desks) || Number(h.free)} desks free there`,
         ...(h.shared ? ['each desk there runs in its own sandbox'] : []),
     ];
+
+    // ── what a start would find (GET /api/v1/me/desk-hosts) ──────────────────────────────────────────────────
+    // The hosts a new session of `kind` from this person would go to now, by place()'s own rules: Bot's list for them,
+    // online, sandboxed unless their own, not held by an unsettled rental, community only for a person who chose it, an
+    // own machine only under a name none of their others shares (both of Bot's lists read, or no answer), and a
+    // machine that charges unless a start there surely waits (billing quote: Billing on but not set up; frozen, it is
+    // listed not open, as a person whose own price is 0 still starts with no hold; a free one needs no hold). Its price is today's public one, the most the person can pay (never exact above 0: their own is
+    // read only by a start, as its first read stores their price-lock day); one not read is listed unpriced, not open.
+    // Reads only: no lease, no hold, no row, and nothing written at Billing. Nothing names another person's machine
+    // (no id, no address, no owner, nothing about its other users): only the person's own machines carry their id and
+    // their own name.
+    // Both of Bot's lists are read strictly and not from the placement cache: a 404, a reply without a host list or an
+    // entry Run cannot read is a failed read (502), never "no machines", which would offer an own machine whose twin
+    // name was never checked (a start then refuses it) or hide them all.
+    const CLASS = { 'user-owned': 'own', 'first-party': 'official', community: 'shared' };
+    const RANK = { own: 0, official: 1, shared: 2 };
+    const NAMES = { official: 'OpenVibe machine', shared: 'Community computer' };
+    // Bot counts every desk call of Run (lists, leases, lease checks, for everyone) against one limit for svc:run, so a
+    // look costs Bot what placement's own lists do: each of a person's lists is read once per HOST_CACHE_MS, and looks
+    // at the same time share that one read. Only a list read in full is kept; a failed read is asked again next time.
+    const strictLists = new Map();   // `${kind}:${subject}` → { at, pending, hosts: Promise }
+    function strictHosts(subject, kind) {
+        const key = `${kind}:${subject}`;
+        const c = strictLists.get(key);
+        if (c && (c.pending || now() - c.at < HOST_CACHE_MS)) return c.hosts;
+        const entry = { at: now(), pending: true, hosts: null };
+        entry.hosts = desks.hosts(subject, kind, { strict: true }).then(
+            (list) => { entry.pending = false; entry.at = now(); return list; },
+            (e) => { if (strictLists.get(key) === entry) strictLists.delete(key); throw e; });
+        strictLists.delete(key);
+        strictLists.set(key, entry);
+        if (strictLists.size > 500) strictLists.delete(strictLists.keys().next().value);
+        return entry.hosts;
+    }
+    async function deskHosts(owner, kind = 'browser') {
+        const subject = bare(owner);
+        const read = (k) => strictHosts(subject, k);
+        const listed = await read(kind);
+        let hosts = listed.filter((h) => h && h.online === true && typeof h.machine_id === 'string' && CLASS[h.trust]
+            && (h.trust === 'user-owned' || h.shared === true) && (!Array.isArray(h.kinds) || h.kinds.includes(kind)));
+        if (hosts.some((h) => h.trust === 'user-owned')) {
+            // The other kind's list is needed to know a name is not shared: one Bot did not give is no answer, never an
+            // empty list (placement would wait, then refuse the duplicate), so the read fails as Bot's own does.
+            const all = [].concat(listed, await read(otherKind(kind)));
+            hosts = hosts.filter((h) => h.trust !== 'user-owned' || !sharedName(all, h.machine_id));
+        }
+        if (broker) hosts = await broker.available(hosts);
+        if (!await placementChoices.allowsCommunity(subject)) hosts = hosts.filter((h) => h.trust !== 'community');
+        const free = { hour_nano: '0', exact: true, open: true, hide: false, detail: null };
+        const pay = kind === 'desktop' && typeof money.quote === 'function' ? await money.quote() : free;
+        const { usd } = require('./billing');
+        const out = [];
+        for (const h of hosts) {
+            const charged = money.charged({ kind }, h);
+            // A priced start surely waits only while Billing is not set up; a free one (hour 0) takes no hold.
+            if (charged && pay.hour_nano !== '0' && pay.hide) continue;
+            const hour = charged ? pay.hour_nano : '0';
+            const cls = CLASS[h.trust];
+            const name = cls === 'own' && typeof h.name === 'string' ? shownName(h.name) : '';
+            out.push({ name: name || NAMES[cls] || 'Your computer', class: cls, ...(cls === 'own' ? { machine: h.machine_id } : {}),
+                free: Number(h.free) > 0, hour_nano: hour, exact: charged ? pay.exact : true,
+                price: hour == null ? 'price not known just now' : hour === '0' ? 'free' : `up to ${usd(BigInt(hour))} an hour` });
+        }
+        out.sort((a, b) => (RANK[a.class] - RANK[b.class]) || (Number(b.free) - Number(a.free)));
+        return { kind, hosts: out, payments: { open: pay.open, detail: pay.detail } };
+    }
 
     // Both a lease reply and recovery of a stale start must still own the exact placement.
     // Never send a start event for an ended session or hold a transaction open across Bot calls.
@@ -1138,7 +1266,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     }
 
     return {
-        create, act, finish, dropProfile, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, takeSnapshot, restoreSnapshot, tick, deskCleanups, SessionError,
+        create, act, finish, deskHosts, dropProfile, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, takeSnapshot, restoreSnapshot, tick, deskCleanups, SessionError,
         createFillRequest, approveFill, decideFill, listFillRequests, getFillRequest,
         get: (id) => store.get(db, id),
         list: (owner, opts) => store.listOf(db, owner, opts),
@@ -1160,4 +1288,4 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     };
 }
 
-module.exports = { createSessions, SessionError, frameOf, OPERATION, OPERATION_DESKTOP, SOURCE };
+module.exports = { createSessions, SessionError, frameOf, endOpenOf, meterSession, OPERATION, OPERATION_DESKTOP, SOURCE };

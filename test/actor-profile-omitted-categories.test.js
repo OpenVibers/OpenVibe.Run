@@ -402,5 +402,21 @@ const { newSessionId } = require('../server/sessions/store');
             assert.deepEqual(desksOn.get(row.desk).cookies, [cookie('.bank.example', 'owner secret fixture')], 'the live sign-ins are untouched');
             await close(row);
         });
+
+        // Last: it marks this file's owner erased.
+        await check('reading the sites of a person whose account was erased after the read found the computer is refused, never answered', async () => {
+            const a = actor(19);
+            await saved.write(owner, a, { cookies: [cookie('.a.example')], origins: [] });
+            const row = await open(a);
+            const before = await t.db.one('SELECT sealed, updated_at FROM run_actor_profiles WHERE owner=$1 AND actor_id=$2', [owner, a]);
+            // The erasure's mark as its transaction leaves it for a read that already found the running computer
+            // (server/jobs/erased-subjects.js): the save under the read takes the mark's lock and must stop there.
+            await t.db.tx(async (tx) => { await require('../server/jobs/erased-subjects').mark(tx, [owner], now); });
+            await assert.rejects(() => sessions.profileSites(owner, a), (e) => e.status === 403 && e.code === 'run.session.account_deleted');
+            assert.deepEqual(await t.db.one('SELECT sealed, updated_at FROM run_actor_profiles WHERE owner=$1 AND actor_id=$2', [owner, a]), before, 'nothing was written');
+            // Clean-up only: a close, too, takes the lock an erased person is refused at.
+            await t.db.exec('DELETE FROM run_erased_subjects WHERE subject = $1', [owner]);
+            await close(row);
+        });
     } finally { await t.close(); }
 })().then(done).catch(error => { console.error(error); process.exitCode = 1; });

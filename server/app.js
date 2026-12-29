@@ -96,6 +96,12 @@ function createApp(opts = {}) {
     const races = opts.races || require('./races/service').createRaces({
         config, db, jobs: require('./jobs/store'), events, stream, bench, now, log, drain,
     });
+    // Creation workflow starts (plan new 337): one Writer run from a filled-in form, off unless RUN_WORKFLOW_STARTS.
+    // A start is new work, so it passes the same drain gate as the job, session and race routes.
+    const starts = require('./plays/start').createWorkflowStarts({ config, db, jobs: require('./jobs/store'), events, stream, now, log, drain });
+    // A person's own creation workflows (plan new 337): reviewed like OpenVibe's, kept for them when they pass. Off
+    // unless RUN_WORKFLOW_SUBMISSIONS is on.
+    const submissions = require('./plays/submissions').createWorkflowSubmissions({ config, db, now });
     // The checks scheduler (server/checks/): the GitHub App's owner page, the webhook and the agreement
     // query. It owns no module-level state and starts nothing here; server/index.js starts its tick with
     // the other background jobs. Without RUN_SECRETS_KEY the page says so and the webhook answers 503.
@@ -143,7 +149,8 @@ function createApp(opts = {}) {
             }
             if (Object.keys(kept).some((k) => METHODS.has(k))) paths[p] = kept;
         }
-        res.set('Cache-Control', 'public, max-age=3600').set('Access-Control-Allow-Origin', '*').json({ ...doc, paths });
+        // Routes the contracts do not describe yet (server/api/openapi-local.js); the contracts' own entry wins once it exists.
+        res.set('Cache-Control', 'public, max-age=3600').set('Access-Control-Allow-Origin', '*').json({ ...doc, paths: { ...require('./api/openapi-local').PATHS, ...paths } });
     });
     app.disable('x-powered-by');
     app.set('trust proxy', config.trustProxy);
@@ -196,9 +203,11 @@ function createApp(opts = {}) {
         sessionsRouter({
             sessions,
             grantOwnerOnly: Boolean(config.sessions && config.sessions.grantOwnerOnly),
-            deletion: config.sessions.deletionEnabled ? require('./sessions/deletion').createDeletion({ db, sessions, now }) : null,
+            deletion: config.sessions.deletionEnabled ? require('./sessions/deletion').createDeletion({ db, sessions, now, events, stream }) : null,
         }),
         require('./api/races').racesRouter({ races, apiAuth }),
+        require('./api/workflows').workflowsRouter({ starts, apiAuth }),
+        require('./api/workflow-submissions').workflowSubmissionsRouter({ submissions, apiAuth }),
         v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inputs, now, log, drain }));
 
     // ── The public site (openvibe.run): the front page, the legal pages and the Frame's shared assets. ──
@@ -289,7 +298,10 @@ function createApp(opts = {}) {
     // The account export and deletion consumer (ADR-033, server/account-data.js): the two account topics, signed
     // and loopback only. It answers the raw body (the v2 signature covers it), so no body parser may run before it:
     // it is mounted here, before the catch-all below, which would otherwise answer every /internal/ request.
-    if (opts.accountData) app.post('/internal/events', opts.accountData.consumer({ secrets: [config.events.secret].filter((s) => s.length >= 32), send: opts.accountSend || null }));
+    // opts.accountData may be a function of the app's events, stream and outbox (server/index.js), so what the erasure
+    // ends gets its events and its stream end.
+    const accountData = typeof opts.accountData === 'function' ? opts.accountData({ events, stream, outbox, now }) : opts.accountData;
+    if (accountData) app.post('/internal/events', accountData.consumer({ secrets: [config.events.secret].filter((s) => s.length >= 32), send: opts.accountSend || null }));
 
     app.use((req, res) => {
         if (req.path.startsWith('/api/') || req.path.startsWith('/internal/') || req.accepts(['application/json', 'text/html']) !== 'text/html') {
