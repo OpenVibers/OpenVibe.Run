@@ -24,6 +24,10 @@
  *   POST /api/v1/sessions/:id/snapshot       run.session.control  → 201 { snapshot }
  *   POST /api/v1/sessions/:id/snapshot/restore run.session.create   { snapshot_id? } → 201 run.session@1 + snapshot;
  *                                                                 ?approved_hour_nano= as on POST /sessions (person only)
+ *   GET  /api/v1/me/desk-hosts?kind=browser|desktop  run.session.create  the machines that would take a new session of
+ *                                                                 that kind from this person now, each with its hour price
+ *                                                                 and whether a priced start can be paid; the person, or a
+ *                                                                 service acting for them (one naming nobody is 403)
  *   POST /api/v1/deletions                   run.session.control  { scope, … } → the completion record (server/sessions/
  *                                                                 deletion.js); only with RUN_SCOPED_DELETION=1, and
  *                                                                 `all` only from the person's own sign-in
@@ -108,6 +112,17 @@ function sessionsRouter({ sessions, deletion = null, verifyFillToken = async () 
         if (approvedHour !== undefined && typeof approvedHour !== 'string') return problem(res, req, 422, 'run.session.invalid', 'approved_hour_nano is one whole number of nano-USD an hour');
         const { row, created } = await sessions.create(w.owner, w.via, req.body && typeof req.body === 'object' ? req.body : {}, { pool: req.query.pool, strategy: req.query.strategy, template: req.query.template, actor: req.query.actor, approvedHour });
         res.status(created ? 201 : 200).json(sessions.present(row));
+    }));
+    // What a start would find, read before it: a person's own question, so a service naming nobody is refused, not asked
+    // for a subject. The answer comes from the same lists and rules as a start (sessions.deskHosts) and holds nothing.
+    r.get('/me/desk-hosts', wrap(async (req, res) => {
+        const p = req.principal || { kind: 'anonymous' };
+        if (p.kind !== 'anonymous' && p.kind !== 'user' && !String(req.get('X-OV-Subject') || '').trim()) return problem(res, req, 403, 'run.desk_hosts.person_only', 'the machines that would lend you a desk are read by you, or by a service acting for you');
+        const w = who(req, res, 'run.session.create');
+        if (!w) return;
+        const kind = req.query.kind === undefined ? 'browser' : req.query.kind;
+        if (kind !== 'browser' && kind !== 'desktop') return problem(res, req, 422, 'run.session.invalid', 'kind is browser or desktop');
+        res.json(await sessions.deskHosts(w.owner, kind));
     }));
     r.get('/actor-profiles/:actor/sites', wrap(async (req, res) => {
         const w = who(req, res, 'run.session.read');
