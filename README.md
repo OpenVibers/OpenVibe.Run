@@ -150,6 +150,7 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
 | `POST /api/v1/sessions/:id/commands`    | `run.session.control` | `run.session-control-request@1` (screen, input, browser) → `run.session-control-result@1` |
 | `POST /api/v1/sessions/:id/end`         | `run.session.control` | → `run.session@1`, ended |
 | `POST /api/v1/deletions`                | `run.session.control` | `{ scope, … }` → a completion record; off unless `RUN_SCOPED_DELETION=1` |
+| `GET /api/v1/me/desk-hosts?kind=browser\|desktop` | `run.session.create` | the machines that would take a new session of that kind from you now, with each one's hour price, and whether paying is open (below) |
 
 - **Placement.** The request's own `machine`, or nowhere. Otherwise the hosts Bot lists for the person: online with
   room, in the trust classes the requirements allow (first-party, then community, by default; user-owned only when
@@ -188,6 +189,25 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   15 min). The switch governs new holds only. Not enough Vibes ends it `failed` with the reason; Billing unreachable
   keeps it `placing`; paying not open to the person yet runs it free. Your own machine and community hosts are not
   charged here. [server/sessions/billing.js](server/sessions/billing.js).
+- **Before a start: `GET /api/v1/me/desk-hosts`.** The person's own sign-in, or a first-party service holding
+  `run.session.create` that names them in `X-OV-Subject` (a service naming nobody gets 403 `run.desk_hosts.person_only`).
+  It lists the hosts a new session of that kind would go to now, by placement's own rules: online, sandboxed unless your
+  own, community only if you chose it, your own machine only under a name none of your others shares (both of Bot's
+  lists are read strictly; one Bot does not give is 503, and a 404, a reply without a host list or an entry Run cannot
+  read is 502, never "no twin" nor "no machines"), and a machine that charges unless a start there surely waits (Billing
+  not set up; while Billing is frozen it stays listed with `payments.open` false, as holds are paused and a start free
+  to you still goes ahead; one whose price is 0 takes no hold and stays listed; one whose price or freeze Run could not
+  read stays listed, not open). Each has `name`, `class` (`own`, `official`, `shared`), `free` (room now, yes or no), `hour_nano`
+  (the most an hour costs you, in the unit of `approved_hour_nano`: on OpenVibe's machines today's public price, the most
+  yours can be, as a locked price only lowers it and a start while paying is not open to you yet is free; `null` when
+  it could not be read; `"0"` on your own machines), `exact` (whether `hour_nano` is what you pay: only `"0"` is)
+  and `price` in words ("up to $0.10 an hour"); your own machines also carry their `machine` id. Nothing names another
+  person's machine. `payments` is `{ open, detail }`: whether Billing takes a priced desktop's hold now, and why not.
+  It reads Billing's freeze and public price book only, never the person's own price: Billing's reader of it stores
+  their price-lock day when none is stored, and a quote Run kept from an earlier start is no proof one still is (an
+  erased account loses it). Only a start reads it, with the person's consent to the most an hour (`approved_hour_nano`).
+  No quote, no hold, no row, nothing written at Billing. The OpenAPI entry is local
+  ([server/api/openapi-local.js](server/api/openapi-local.js)) until openvibe-contracts describes the route.
 - **Events.** `run.session.started` and `run.session.ended`, in the transaction that records each.
 - **Scoped deletion** (`server/sessions/deletion.js`, off unless `RUN_SCOPED_DELETION=1`). The person picks one
   scope: `view` (one person's share of one session), `session`, `task`, `workspace` (one agent's saved sign-ins),
