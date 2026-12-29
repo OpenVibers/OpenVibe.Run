@@ -26,6 +26,15 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   erased account loses it). Nothing names another person's machine. Local OpenAPI entry until openvibe-contracts has the route.
   Each of a person's two Bot lists is read at most once per 5 s, looks at the same moment sharing one read (all of Run's
   desk calls share one limit at Bot, so uncached looks from one person could use it up for everyone); a failed read is not kept.
+- A person's own creation workflows (plan new 337): `POST /api/v1/workflows/submissions` takes `{ play, blueprint,
+  destination }` from a person (a first-party service acting for them), runs the same `review()` OpenVibe's Blog post
+  workflow passes, and answers its result: 201 with `review` when it passes, 422 `run.workflow_review_failed` with
+  `review.errors` when it does not (nothing kept). Both documents must name the person as author (422
+  `run.workflow_not_yours`), Run's own ids are taken (409), and a play version never changes (the same again is 200,
+  other documents 409). `GET /api/v1/workflows/submissions` lists the person's own that pass review today, through the
+  same project and service only, a page at a time (`?cursor=`, `next_cursor`: a page reads at most 200 kept rows and
+  its cursor leads past those that fail review, so no older one that passes is out of reach); nothing is public. Off unless `RUN_WORKFLOW_SUBMISSIONS=on`; exported and erased with
+  the account (migration 0053).
 - Contributor terms offer only your own machines (follow-up of plan new 339): `PUT /api/v1/me/contributor` with
   `enabled: true` checks each listed machine against Network's internal list of user-owned machines, the list job
   placement reads, read afresh. A machine that is not yours is 422 `run.contributor.not_your_machine`, naming the
