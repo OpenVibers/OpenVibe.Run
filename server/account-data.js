@@ -114,6 +114,9 @@ async function extraErase(t, subjects, counts, { account = true, now = Date.now(
         // profiles.js lock()) has committed by now, possibly into a row the table map's delete could not see yet: it
         // goes too. After the mark no save writes one.
         counts.add(counts.erased, 'run_actor_profiles', await t.exec('DELETE FROM run_actor_profiles WHERE owner = ANY($1::text[])', [forms]));
+        // The same for a snapshot captured under the lock before this erasure took it (server/sessions/service.js
+        // takeSnapshot()): one of a session the erasure keeps would otherwise outlive it, naming the person.
+        counts.add(counts.erased, 'run_session_snapshots', await t.exec('DELETE FROM run_session_snapshots WHERE owner = ANY($1::text[])', [forms]));
         await endOpenOf(t, forms, now, { outbox });
         // The table map counted every session as kept (its erase is `keep`); what goes here is no longer kept.
         const gone = await t.exec(`DELETE FROM run_sessions WHERE owner = ANY($1::text[]) AND ${ERASABLE}`, [forms]);

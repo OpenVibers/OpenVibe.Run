@@ -1,6 +1,6 @@
 'use strict';
 /**
- * The people whose account was erased in the last two hours (run_erased_subjects, migrations/0053): a job is never
+ * The people whose account was erased in the last two hours (run_erased_subjects, migrations/0054): a job is never
  * queued, and a session never opened, for one of them.
  *
  * A delegated submit (a first-party service acting for a person, server/api/auth.js) rests on Network's answer that

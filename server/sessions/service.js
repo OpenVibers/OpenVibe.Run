@@ -720,7 +720,9 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
         if (row.actor_id && !profiles.enabled) throw new SessionError(503, 'run.snapshot.unavailable', SNAPSHOT_UNAVAILABLE);
         const fresh = await store.get(db, row.id);
-        if (!fresh) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        // A row an account erasure kept for its money or its desk (erased_at, server/account-data.js) is no longer the
+        // person's session: nothing about them is captured from it, as when the erasure removed the row (404).
+        if (!fresh || fresh.erased_at != null) throw new SessionError(404, 'run.session.not_found', 'no such session');
         if (fresh.actor_id && fresh.state === 'running') await saveProfile(fresh);
         const prof = fresh.actor_id ? await db.maybe('SELECT updated_at FROM run_actor_profiles WHERE owner = $1 AND actor_id = $2', [fresh.owner, fresh.actor_id]) : null;
         // A snapshot whose sign-ins could not be read can never be verified at restore (every restore would be
@@ -734,18 +736,24 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const tl = await db.maybe('SELECT MAX(id) AS max FROM run_session_actions WHERE session_id = $1', [fresh.id]);
         const id = `snap_${require('openvibe-contracts').ids.ulid()}`;
         const at = now();
-        // The session may have been erased (scoped deletion, account erasure) since it was read above. The
-        // cascading foreign key (migrations/0049) refuses a snapshot whose session is gone, also when the delete
-        // commits while this insert runs, so the capture is a 404 and leaves nothing of the erased session behind.
-        let made = true;
-        try {
-            await db.query(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, actor_id, width, height, ttl_s, idle_s, requirements, machine_asked, compute_pool, machine_id, desk, profile_updated_at, timeline_last_id, task_origins, created_at, profile_digest, compute_strategy)
+        // The session may have been erased (scoped deletion, account erasure) since it was read above. The insert
+        // runs under the erasure mark's shared lock (server/jobs/erased-subjects.js) with the session row held: an
+        // account erasure that took the lock first has committed its mark and erased_at, so the capture is a 404;
+        // one that waits deletes the person's snapshots again once it holds the lock (server/account-data.js), so
+        // what this wrote goes too. A session row deleted meanwhile (scoped deletion) is not found here, and the
+        // cascading foreign key (migrations/0049) takes its snapshots with it.
+        const made = await db.tx(async (t) => {
+            if (await erasedSubjects.erased(t, fresh.owner)) return false;
+            const live = await t.maybe('SELECT owner, erased_at FROM run_sessions WHERE id = $1 FOR SHARE', [fresh.id]);
+            if (!live || live.owner !== fresh.owner || live.erased_at != null) return false;
+            await t.exec(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, actor_id, width, height, ttl_s, idle_s, requirements, machine_asked, compute_pool, machine_id, desk, profile_updated_at, timeline_last_id, task_origins, created_at, profile_digest, compute_strategy)
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
             [id, fresh.id, fresh.owner, fresh.kind, fresh.template || 'browser', fresh.actor_id || null, Number(fresh.width), Number(fresh.height), Number(fresh.ttl_s), Number(fresh.idle_s),
              fresh.requirements ? JSON.stringify(fresh.requirements) : null, fresh.machine_asked || null, fresh.compute_pool || null, fresh.machine || null, fresh.desk || null,
              prof ? Number(prof.updated_at) : null, tl && tl.max != null ? Number(tl.max) : null,
              fresh.task_origins != null ? JSON.stringify(fresh.task_origins) : null, at, profileDigest, fresh.compute_strategy || null]);
-        } catch (e) { if (e.code === '23503') made = false; else throw e; }
+            return true;
+        });
         if (!made) throw new SessionError(404, 'run.session.not_found', 'no such session');
         return presentSnapshot(await db.maybe('SELECT * FROM run_session_snapshots WHERE id = $1', [id]));
     }

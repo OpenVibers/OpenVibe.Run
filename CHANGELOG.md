@@ -19,7 +19,8 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   money names no one. A placed job of theirs that its node refuses is not queued again for another node, but ends
   cancelled; a job of theirs placed or running at the erasure now mirrors its start and ends with its event (its
   requester reads `system:deleted`), and the project's job list stays readable. No sign-in of theirs is saved after the
-  erasure, not by a save that was under way, nor by a sign-out with their old sign-in.
+  erasure, not by a save that was under way, nor by a sign-out with their old sign-in; and no snapshot of a session row
+  the erasure kept is taken (404), nor kept from a capture that was under way.
 - Job polling rotates through bounded queued and active batches so older unplaceable or running jobs cannot hide
   later jobs. Output cursors, delivered cancels and consecutive missing-job counts survive between pages.
 - Large job-output bursts are split into complete Unicode-safe stream events instead of losing everything after

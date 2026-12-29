@@ -348,6 +348,58 @@ function fakeDesks() {
             await sessions.tick();
             await sessions.finish(await sessions.get(his.json.id), 'ended', 'done');
         });
+
+        await check('no snapshot names an erased person: not one taken from a session row the erasure kept, nor one captured just before it took its lock', async () => {
+            const fay = ids.newId('user');
+            // A desktop still waiting on its quote: the erasure keeps its row, and the row keeps her id (its hold ask names her).
+            billing.lose.add('create');
+            const waiting = await open(fay);
+            assert.deepStrictEqual([waiting.state, waiting.billing_state], ['placing', 'quoted'], 'set-up: a desktop waiting on its quote');
+            const hers = as(fay);
+            const control = { token: t.network.signService({ sub: 'svc:actor', cap: ['run.session.control'] }), headers: { 'X-OV-Subject': fay } };
+            const snap = (who) => t.call('POST', `/api/v1/sessions/${waiting.id}/snapshot`, { ...who, body: {} });
+            const snaps = async () => Number(await t.db.value('SELECT count(*)::int FROM run_session_snapshots WHERE owner = $1 OR session_id = $2', [`user:${fay}`, waiting.id]));
+            const first = await snap(hers);
+            assert.strictEqual(first.status, 201, `set-up: she captures her session: ${first.text}`);
+            // A capture that took the erasure mark's lock before the erasure did commits after the table map's delete of
+            // her snapshots: written here, in the erasure's own transaction, right after that delete.
+            let injected = 0;
+            const racing = new Proxy(t.db, {
+                get(db, p) {
+                    if (p !== 'tx') { const v = db[p]; return typeof v === 'function' ? v.bind(db) : v; }
+                    return (fn, ...rest) => db.tx((tx) => fn(new Proxy(tx, {
+                        get(x, q) {
+                            if (q !== 'exec') { const v = x[q]; return typeof v === 'function' ? v.bind(x) : v; }
+                            return async (sql, args) => {
+                                const n = await x.exec(sql, args);
+                                if (!injected && /DELETE FROM "?run_session_snapshots"?/.test(sql)) {
+                                    injected = await x.exec(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, width, height, ttl_s, idle_s, created_at)
+                                        VALUES ($1, $2, $3, $4, 'browser', $5, $6, $7, $8, $9)`, [`snap_${ids.ulid()}`, waiting.id, `user:${fay}`, waiting.kind,
+                                        Number(waiting.width), Number(waiting.height), Number(waiting.ttl_s), Number(waiting.idle_s), now()]);
+                                }
+                                return n;
+                            };
+                        },
+                    })), ...rest);
+                },
+            });
+            await create({ db: racing, log: quiet, events, stream, outbox, now }).erase([fay]);
+            assert.strictEqual(injected, 1, 'set-up: a snapshot was written after the table map deleted hers');
+            const kept = await row(waiting.id);
+            assert.deepStrictEqual([kept.owner, kept.billing_state, kept.erased_at != null], [`user:${fay}`, 'quoted', true], 'set-up: the kept row still names her');
+            assert.strictEqual(await snaps(), 0, 'the late snapshot left with her');
+            for (const [who, name] of [[hers, 'her sign-in, still within its lifetime'], [control, 'a service holding control and naming her']]) {
+                const late = await snap(who);
+                assert.deepStrictEqual([late.status, late.json && late.json.code], [404, 'run.session.not_found'], `${name}: ${late.text}`);
+            }
+            // Two hours on, her mark is gone; the row is still kept for its quote, and a service naming her still reaches it.
+            await sweepErased(t.db, { now: now() + erasedSubjects.KEEP_MS + 1 });
+            assert.strictEqual(await t.db.maybe('SELECT 1 AS one FROM run_erased_subjects WHERE subject = $1', [`user:${fay}`]), null, 'set-up: her mark was swept');
+            assert.ok(await row(waiting.id), 'set-up: the row is still kept');
+            const after = await snap(control);
+            assert.deepStrictEqual([after.status, after.json && after.json.code], [404, 'run.session.not_found'], after.text);
+            assert.strictEqual(await snaps(), 0, 'no snapshot names her');
+        });
     } finally {
         await sessions.stop();
         await t.close();
