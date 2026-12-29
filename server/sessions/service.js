@@ -79,6 +79,8 @@ function sharedName(hosts, machine) {
 const otherKind = (kind) => (kind === 'desktop' ? 'browser' : 'desktop');
 // The request waits this long at most for Bot's lists; past it, placement makes the same check before any lease.
 const MACHINE_CHECK_MS = 3000;
+// How long one read of a person's desk-host list from Bot is used again (placement and GET /me/desk-hosts alike).
+const HOST_CACHE_MS = 5000;
 const AMBIGUOUS = (name) => `Two of your machines are named "${name}". Rename one in OpenVibe.Link, then ask again.`;
 
 /**
@@ -860,7 +862,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     async function hostsFor(subject, kind = 'browser') {
         const key = `${kind}:${subject}`;
         const c = hostCache.get(key);
-        if (c && now() - c.at < 5000) return c.hosts;
+        if (c && now() - c.at < HOST_CACHE_MS) return c.hosts;
         const hosts = await desks.hosts(subject, kind);
         hostCache.set(key, { at: now(), hosts });
         if (hostCache.size > 500) hostCache.clear();
@@ -908,6 +910,72 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         row.kind === 'desktop' ? `${Number(h.free)} desktop${Number(h.free) === 1 ? '' : 's'} free there` : `${Number(h.free)} of ${Number(h.max_browser_desks) || Number(h.free)} desks free there`,
         ...(h.shared ? ['each desk there runs in its own sandbox'] : []),
     ];
+
+    // ── what a start would find (GET /api/v1/me/desk-hosts) ──────────────────────────────────────────────────
+    // The hosts a new session of `kind` from this person would go to now, by place()'s own rules: Bot's list for them,
+    // online, sandboxed unless their own, not held by an unsettled rental, community only for a person who chose it, an
+    // own machine only under a name none of their others shares (both of Bot's lists read, or no answer), and a
+    // machine that charges unless a start there surely waits (billing quote: Billing on but not set up; frozen, it is
+    // listed not open, as a person whose own price is 0 still starts with no hold; a free one needs no hold). Its price is today's public one, the most the person can pay (never exact above 0: their own is
+    // read only by a start, as its first read stores their price-lock day); one not read is listed unpriced, not open.
+    // Reads only: no lease, no hold, no row, and nothing written at Billing. Nothing names another person's machine
+    // (no id, no address, no owner, nothing about its other users): only the person's own machines carry their id and
+    // their own name.
+    // Both of Bot's lists are read strictly and not from the placement cache: a 404, a reply without a host list or an
+    // entry Run cannot read is a failed read (502), never "no machines", which would offer an own machine whose twin
+    // name was never checked (a start then refuses it) or hide them all.
+    const CLASS = { 'user-owned': 'own', 'first-party': 'official', community: 'shared' };
+    const RANK = { own: 0, official: 1, shared: 2 };
+    const NAMES = { official: 'OpenVibe machine', shared: 'Community computer' };
+    // Bot counts every desk call of Run (lists, leases, lease checks, for everyone) against one limit for svc:run, so a
+    // look costs Bot what placement's own lists do: each of a person's lists is read once per HOST_CACHE_MS, and looks
+    // at the same time share that one read. Only a list read in full is kept; a failed read is asked again next time.
+    const strictLists = new Map();   // `${kind}:${subject}` → { at, pending, hosts: Promise }
+    function strictHosts(subject, kind) {
+        const key = `${kind}:${subject}`;
+        const c = strictLists.get(key);
+        if (c && (c.pending || now() - c.at < HOST_CACHE_MS)) return c.hosts;
+        const entry = { at: now(), pending: true, hosts: null };
+        entry.hosts = desks.hosts(subject, kind, { strict: true }).then(
+            (list) => { entry.pending = false; entry.at = now(); return list; },
+            (e) => { if (strictLists.get(key) === entry) strictLists.delete(key); throw e; });
+        strictLists.delete(key);
+        strictLists.set(key, entry);
+        if (strictLists.size > 500) strictLists.delete(strictLists.keys().next().value);
+        return entry.hosts;
+    }
+    async function deskHosts(owner, kind = 'browser') {
+        const subject = bare(owner);
+        const read = (k) => strictHosts(subject, k);
+        const listed = await read(kind);
+        let hosts = listed.filter((h) => h && h.online === true && typeof h.machine_id === 'string' && CLASS[h.trust]
+            && (h.trust === 'user-owned' || h.shared === true) && (!Array.isArray(h.kinds) || h.kinds.includes(kind)));
+        if (hosts.some((h) => h.trust === 'user-owned')) {
+            // The other kind's list is needed to know a name is not shared: one Bot did not give is no answer, never an
+            // empty list (placement would wait, then refuse the duplicate), so the read fails as Bot's own does.
+            const all = [].concat(listed, await read(otherKind(kind)));
+            hosts = hosts.filter((h) => h.trust !== 'user-owned' || !sharedName(all, h.machine_id));
+        }
+        if (broker) hosts = await broker.available(hosts);
+        if (!await placementChoices.allowsCommunity(subject)) hosts = hosts.filter((h) => h.trust !== 'community');
+        const free = { hour_nano: '0', exact: true, open: true, hide: false, detail: null };
+        const pay = kind === 'desktop' && typeof money.quote === 'function' ? await money.quote() : free;
+        const { usd } = require('./billing');
+        const out = [];
+        for (const h of hosts) {
+            const charged = money.charged({ kind }, h);
+            // A priced start surely waits only while Billing is not set up; a free one (hour 0) takes no hold.
+            if (charged && pay.hour_nano !== '0' && pay.hide) continue;
+            const hour = charged ? pay.hour_nano : '0';
+            const cls = CLASS[h.trust];
+            const name = cls === 'own' && typeof h.name === 'string' ? shownName(h.name) : '';
+            out.push({ name: name || NAMES[cls] || 'Your computer', class: cls, ...(cls === 'own' ? { machine: h.machine_id } : {}),
+                free: Number(h.free) > 0, hour_nano: hour, exact: charged ? pay.exact : true,
+                price: hour == null ? 'price not known just now' : hour === '0' ? 'free' : `up to ${usd(BigInt(hour))} an hour` });
+        }
+        out.sort((a, b) => (RANK[a.class] - RANK[b.class]) || (Number(b.free) - Number(a.free)));
+        return { kind, hosts: out, payments: { open: pay.open, detail: pay.detail } };
+    }
 
     // Both a lease reply and recovery of a stale start must still own the exact placement.
     // Never send a start event for an ended session or hold a transaction open across Bot calls.
@@ -1146,7 +1214,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     }
 
     return {
-        create, act, finish, dropProfile, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, takeSnapshot, restoreSnapshot, tick, deskCleanups, SessionError,
+        create, act, finish, deskHosts, dropProfile, profileSites, signOut, saveProfile, still, setCurtain, requestControl, grantControl, takeControl, controlLease, timeline, isGuest, snapshot, takeSnapshot, restoreSnapshot, tick, deskCleanups, SessionError,
         createFillRequest, approveFill, decideFill, listFillRequests, getFillRequest,
         get: (id) => store.get(db, id),
         list: (owner, opts) => store.listOf(db, owner, opts),

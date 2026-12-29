@@ -150,6 +150,7 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
 | `POST /api/v1/sessions/:id/commands`    | `run.session.control` | `run.session-control-request@1` (screen, input, browser) → `run.session-control-result@1` |
 | `POST /api/v1/sessions/:id/end`         | `run.session.control` | → `run.session@1`, ended |
 | `POST /api/v1/deletions`                | `run.session.control` | `{ scope, … }` → a completion record; off unless `RUN_SCOPED_DELETION=1` |
+| `GET /api/v1/me/desk-hosts?kind=browser\|desktop` | `run.session.create` | the machines that would take a new session of that kind from you now, with each one's hour price, and whether paying is open (below) |
 
 - **Placement.** The request's own `machine`, or nowhere. Otherwise the hosts Bot lists for the person: online with
   room, in the trust classes the requirements allow (first-party, then community, by default; user-owned only when
@@ -188,6 +189,25 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   15 min). The switch governs new holds only. Not enough Vibes ends it `failed` with the reason; Billing unreachable
   keeps it `placing`; paying not open to the person yet runs it free. Your own machine and community hosts are not
   charged here. [server/sessions/billing.js](server/sessions/billing.js).
+- **Before a start: `GET /api/v1/me/desk-hosts`.** The person's own sign-in, or a first-party service holding
+  `run.session.create` that names them in `X-OV-Subject` (a service naming nobody gets 403 `run.desk_hosts.person_only`).
+  It lists the hosts a new session of that kind would go to now, by placement's own rules: online, sandboxed unless your
+  own, community only if you chose it, your own machine only under a name none of your others shares (both of Bot's
+  lists are read strictly; one Bot does not give is 503, and a 404, a reply without a host list or an entry Run cannot
+  read is 502, never "no twin" nor "no machines"), and a machine that charges unless a start there surely waits (Billing
+  not set up; while Billing is frozen it stays listed with `payments.open` false, as holds are paused and a start free
+  to you still goes ahead; one whose price is 0 takes no hold and stays listed; one whose price or freeze Run could not
+  read stays listed, not open). Each has `name`, `class` (`own`, `official`, `shared`), `free` (room now, yes or no), `hour_nano`
+  (the most an hour costs you, in the unit of `approved_hour_nano`: on OpenVibe's machines today's public price, the most
+  yours can be, as a locked price only lowers it and a start while paying is not open to you yet is free; `null` when
+  it could not be read; `"0"` on your own machines), `exact` (whether `hour_nano` is what you pay: only `"0"` is)
+  and `price` in words ("up to $0.10 an hour"); your own machines also carry their `machine` id. Nothing names another
+  person's machine. `payments` is `{ open, detail }`: whether Billing takes a priced desktop's hold now, and why not.
+  It reads Billing's freeze and public price book only, never the person's own price: Billing's reader of it stores
+  their price-lock day when none is stored, and a quote Run kept from an earlier start is no proof one still is (an
+  erased account loses it). Only a start reads it, with the person's consent to the most an hour (`approved_hour_nano`).
+  No quote, no hold, no row, nothing written at Billing. The OpenAPI entry is local
+  ([server/api/openapi-local.js](server/api/openapi-local.js)) until openvibe-contracts describes the route.
 - **Events.** `run.session.started` and `run.session.ended`, in the transaction that records each.
 - **Scoped deletion** (`server/sessions/deletion.js`, off unless `RUN_SCOPED_DELETION=1`). The person picks one
   scope: `view` (one person's share of one session), `session`, `task`, `workspace` (one agent's saved sign-ins),
@@ -275,6 +295,22 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   is retried, never a reason to fail a job. With `RUN_INTERACTIVE_RESERVE_SLOTS` (0, off, by default) a background or bulk job
   leaves that many of a machine's free worker slots to interactive, realtime and critical jobs and waits queued
   instead; a machine Run knows only one slot of is never held back from anyone.
+
+## A person's own creation workflows
+
+Off unless `RUN_WORKFLOW_SUBMISSIONS=on` (else 404 `run.workflow_submissions_closed`). A person, through a first-party
+service (`X-OV-Subject` + `X-OV-Project`), sends their own play, blueprint and destination and gets back the same
+`review()` (server/plays/create.js) that lists OpenVibe's own; Run keeps the ones that pass, for that person, project
+and service only (server/plays/submissions.js, `run_workflow_submissions`).
+
+| Method and path                      | Capability       | Request → answer |
+|--------------------------------------|------------------|------------------|
+| `POST /api/v1/workflows/submissions` | `run.job.submit` | `{ play, blueprint, destination }` → 201 `{ created, review, workflow }`, 200 the same again; 422 `run.workflow_review_failed` with `review` |
+| `GET /api/v1/workflows/submissions`  | `run.job.read`   | `?cursor=` → `{ workflows, next_cursor }`: a page of the person's own, newest first, each reviewed again, only those that pass today; a page reads at most 200 kept rows, so one past rows that fail may list fewer or none, and `next_cursor` (null at the end) still leads on |
+
+Both documents name the person as author (422 `run.workflow_not_yours`); the ids of Run's own plays and blueprints are
+taken (409 `run.workflow_id_taken`); a play version never changes (other documents under it: 409
+`run.workflow_version_taken`); a workflow is at most 64 KiB (413). They are not on `/workflows` or `GET /api/v1/plays`.
 
 ## Races (the Arena on the one engine)
 
@@ -404,7 +440,7 @@ run that kind now (our own and shared nodes first, then the pools' providers' li
 Vast, RunPod, GPU.ai), cheapest first, with the pick and why any route cannot run.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.518.0
+- openvibe-contracts: v0.520.0
 - openvibe-sdk: v0.263.0
-- openvibe-shared: v4.564.0
+- openvibe-shared: v4.574.0
 <!-- versions:end -->

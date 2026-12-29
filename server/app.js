@@ -99,6 +99,9 @@ function createApp(opts = {}) {
     // Creation workflow starts (plan new 337): one Writer run from a filled-in form, off unless RUN_WORKFLOW_STARTS.
     // A start is new work, so it passes the same drain gate as the job, session and race routes.
     const starts = require('./plays/start').createWorkflowStarts({ config, db, jobs: require('./jobs/store'), events, stream, now, log, drain });
+    // A person's own creation workflows (plan new 337): reviewed like OpenVibe's, kept for them when they pass. Off
+    // unless RUN_WORKFLOW_SUBMISSIONS is on.
+    const submissions = require('./plays/submissions').createWorkflowSubmissions({ config, db, now });
     // The checks scheduler (server/checks/): the GitHub App's owner page, the webhook and the agreement
     // query. It owns no module-level state and starts nothing here; server/index.js starts its tick with
     // the other background jobs. Without RUN_SECRETS_KEY the page says so and the webhook answers 503.
@@ -146,7 +149,8 @@ function createApp(opts = {}) {
             }
             if (Object.keys(kept).some((k) => METHODS.has(k))) paths[p] = kept;
         }
-        res.set('Cache-Control', 'public, max-age=3600').set('Access-Control-Allow-Origin', '*').json({ ...doc, paths });
+        // Routes the contracts do not describe yet (server/api/openapi-local.js); the contracts' own entry wins once it exists.
+        res.set('Cache-Control', 'public, max-age=3600').set('Access-Control-Allow-Origin', '*').json({ ...doc, paths: { ...require('./api/openapi-local').PATHS, ...paths } });
     });
     app.disable('x-powered-by');
     app.set('trust proxy', config.trustProxy);
@@ -203,6 +207,7 @@ function createApp(opts = {}) {
         }),
         require('./api/races').racesRouter({ races, apiAuth }),
         require('./api/workflows').workflowsRouter({ starts, apiAuth }),
+        require('./api/workflow-submissions').workflowSubmissionsRouter({ submissions, apiAuth }),
         v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inputs, now, log, drain }));
 
     // ── The public site (openvibe.run): the front page, the legal pages and the Frame's shared assets. ──
