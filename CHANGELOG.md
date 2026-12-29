@@ -6,6 +6,10 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Fixed
 
+- Daytona's computers, which OpenVibe.Exchange prices by the core since 2026-12-29 (`daytona-us-1core-2gb`,
+  `daytona-eu-1core-2gb`), quote again: at the row's own price for 1 core and 2 GB, asking Daytona's API for 1 vCPU
+  and 2 GiB, what a core always holds, and saying so in the quote. A host whose `price_id` still names a retired id
+  (`daytona-us-2x4`, `daytona-eu-2x4`) is told the id to choose instead, quote-only, instead of finding nothing.
 - When a person deletes their account, their queued jobs end `cancelled` in the erasure and lose their arguments,
   input refs included, so none is sent after they are gone; a start wait holding one ends too, and each writes its
   `run.job.cancelled` (and the agent step's end) and ends its stream. A job submitted for them in the two hours after,

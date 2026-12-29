@@ -223,6 +223,14 @@ RunPod/Vast and AI GPU routing remain the GPU path. Baseten/Daytona/E2B send nat
 limits; Fly relies on Run's durable deadline and delete reconciliation. A stopped resource is
 not treated as deleted. Do not revoke a key while rentals still need cleanup.
 
+Daytona is priced by the core since 2026-12-29 (`daytona-us-1core-2gb`, `daytona-eu-1core-2gb`:
+`cpu: null`, `cores: 1`). A core is 1 or 2 vCPUs and Daytona does not say which, while its API sizes
+a sandbox in vCPUs, so Run quotes the row at its own price for 1 core and 2 GB and asks for 1 vCPU
+(what a core always holds) and 2 GiB, saying so in the quote's `size_note`. The other adapters size
+by the vCPU and skip a core row. A `price_id` the price list no longer has (the retired
+`daytona-us-2x4` and `daytona-eu-2x4`) quotes the region's current rows as quote-only, each reason
+naming the id to choose instead.
+
 Set `credit_amount` to a confirmed one-time grant and `credit_expires` to its actual UTC expiry.
 Recorded charges and outstanding reservations reduce that grant across months; credits only
 change ranking, never the gross hard cap. Untracked external use of the same grant is not

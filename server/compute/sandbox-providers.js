@@ -7,6 +7,18 @@ function templateDims(template) {
     const cpu = template && template.cpuCount, mb = template && template.memoryMB;
     return Number.isFinite(cpu) && Number.isFinite(mb) && cpu > 0 && mb > 0 ? { cpu, mb } : null;
 }
+// Exchange prices Daytona's computers by the core since 12-29 (cpu: null, cores: n), and a core is 1 or 2 vCPUs: the
+// provider does not say which. Daytona's API sizes a sandbox in vCPUs (cpu, a whole number, at least 1: "Resources" in
+// https://www.daytona.io/docs/en/sandboxes, read 12-29), so a row of n cores asks for n vCPUs, the most n cores always
+// hold, never a vCPU the price may not cover. The other adapters size by the vCPU only and still skip a core row.
+const CORE_VCPUS = { daytona: (cores) => cores };
+const coreRow = (p) => p.cpu == null && Number.isInteger(p.cores) && p.cores >= 1;
+function sized(name, p) {
+    if (!coreRow(p) || !CORE_VCPUS[name]) return p;
+    const vcpus = CORE_VCPUS[name](p.cores), s = (n) => n === 1 ? '' : 's';
+    return { ...p, cpu: vcpus, size_note: `priced by the core: ${p.cores} core${s(p.cores)} and ${p.ram_mb / 1024} GB. A core is 1 or 2 vCPUs, ` +
+        `the provider does not say which, so Run asks for ${vcpus} vCPU${s(vcpus)}, what ${p.cores} core${s(p.cores)} always cover${p.cores === 1 ? 's' : ''}.` };
+}
 function createSandboxProviders({ config, fetchImpl = globalThis.fetch, now = Date.now, prices }) {
     return Object.fromEntries(NAMES.map(name => {
         const pc = () => config.providers[name] || {};
@@ -27,15 +39,25 @@ function createSandboxProviders({ config, fetchImpl = globalThis.fetch, now = Da
             joins: true,
             async quote({ gpu_mb = 0 } = {}) {
                 if (gpu_mb > 0) return []; // These four adapters provision CPU shapes only.
-                const usable = (p) => p.provider === name && p.expires_at > now() && p.hourly > 0 && Number.isFinite(p.hourly) && p.ram_mb >= 1024 && p.cpu >= 1;
+                const usable = (p) => p && p.provider === name && p.expires_at > now() && p.hourly > 0 && Number.isFinite(p.hourly) && p.ram_mb >= 1024 && p.cpu >= 1;
                 // Before a price and region are chosen in Run's settings, the provider's dated prices still answer the
                 // public offers (GET /api/v1/compute/offers), quote-only and saying why; renting needs the choice.
                 // quoted_at is when this quote was made; the price's checked_at (spread from its source row) is
                 // when that source was read. The two clocks travel separately and are never conflated.
-                if (!pc().price_id) return (await prices()).filter(usable).map(p => ({ ...p, tier: 'partner', billing_seconds: 1, gpu_mb: 0,
+                const book = (await prices()).map(p => p && p.provider === name ? sized(name, p) : p);
+                if (!pc().price_id) return book.filter(usable).map(p => ({ ...p, tier: 'partner', billing_seconds: 1, gpu_mb: 0,
                     quoted_at: new Date(now()).toISOString(),
                     provisionable: false, reason: 'choose its price and region in Run\'s settings to rent it' }));
-                const quotes = (await prices()).filter(p => usable(p) && p.id === pc().price_id && p.region === pc().region)
+                // A pinned id the book no longer has (retired, as daytona-us-2x4 and daytona-eu-2x4 were on 12-29) answers
+                // with what the book sells now for that region, each naming its own id to choose, quote-only; never a
+                // silent none, and never rented at a price the owner did not choose. An unreadable book still answers none.
+                if (!book.some(p => p && p.provider === name && p.id === pc().price_id)) {
+                    const now_ = book.filter(usable), here = now_.filter(p => p.region === pc().region);
+                    return (here.length ? here : now_).map(p => ({ ...p, tier: 'partner', billing_seconds: 1, gpu_mb: 0,
+                        quoted_at: new Date(now()).toISOString(), provisionable: false,
+                        reason: `the chosen price ${pc().price_id} is no longer in Exchange's price list; choose ${p.id} in Run's settings to rent this` }));
+                }
+                const quotes = book.filter(p => usable(p) && p.id === pc().price_id && p.region === pc().region)
                     .map(p => ({ ...p, tier: 'partner', billing_seconds: 1, provisionable: true, gpu_mb: 0, quoted_at: new Date(now()).toISOString() }));
                 if (name === 'e2b' && pc().key && pc().image) {
                     // A template shaped differently from the priced row is quoted as unprovisionable, naming both
@@ -65,7 +87,9 @@ function createSandboxProviders({ config, fetchImpl = globalThis.fetch, now = Da
                 if (name === 'baseten') body = { name: label, image, memory: q.ram_mb, cpu: q.cpu, region: q.region,
                     lifecycle: { expiration_policies: [{ action: 'DELETE', type: 'TTL_MAX_AGE', value: `${seconds}s` }] } };
                 if (name === 'daytona') body = { name: label, snapshot: image, target: q.region, public: false,
-                    ttlMinutes: Math.ceil(seconds / 60), autoStopInterval: Math.ceil(seconds / 60), autoDeleteInterval: 0, cpu: q.cpu, memory: q.ram_mb / 1024, disk: q.disk_gb || 5 };
+                    ttlMinutes: Math.ceil(seconds / 60), autoStopInterval: Math.ceil(seconds / 60), autoDeleteInterval: 0,
+                    // A core row asks for no more vCPUs than its cores always hold (CORE_VCPUS), whatever the quote's cpu says.
+                    cpu: coreRow({ cpu: null, cores: q.cores }) ? Math.min(CORE_VCPUS.daytona(q.cores), q.cpu || Infinity) : q.cpu, memory: q.ram_mb / 1024, disk: q.disk_gb || 5 };
                 if (name === 'e2b') {
                     // Pre-send refusals (nothing bought yet): coded so the broker releases the budget hold
                     // instead of stranding it as an unknown outcome. That covers a failed lookup too (an HTTP
