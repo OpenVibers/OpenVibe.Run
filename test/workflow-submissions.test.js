@@ -10,6 +10,7 @@ const assert = require('assert');
 const { ids } = require('openvibe-contracts');
 const { boot, check, done } = require('./helpers/app');
 const create = require('../server/plays/create');
+const { PAGE_ROWS } = require('../server/plays/submissions');
 
 const PATH = '/api/v1/workflows/submissions';
 const CAPS = ['run.job.submit', 'run.job.read'];
@@ -74,6 +75,7 @@ async function open() {
             assert.deepStrictEqual(l.json.workflows.map((x) => [x.play.id, x.play.version, x.blueprint.id, x.destination.tool]),
                 [['my-blog-post', 1, 'bp_my-blog-post', 'ov:blog.blog_draft']]);
             assert.match(l.json.workflows[0].submitted_at, /^\d{4}-\d\d-\d\dT/);
+            assert.strictEqual(l.json.next_cursor, null);
         });
 
         await check('the same workflow again, twice at once, answers the first one with 200 and keeps one row', async () => {
@@ -183,6 +185,52 @@ async function open() {
             const l = await t.call('GET', PATH, as(ada, P));
             assert.strictEqual(l.status, 200, l.text);
             assert.deepStrictEqual(l.json.workflows.map((x) => `${x.play.id}@${x.play.version}`).sort(), ['my-blog-post@1', 'my-blog-post@2', 'my-blog-post@3']);
+        });
+
+        await check('GET pages past a full page, and past rows that fail today\'s review, to the oldest that passes', async () => {
+            // A person of their own, so the pages hold only theirs: the oldest sent through the API, 200 newer after it.
+            const cy = ids.newId('user');
+            t.network.members.set(`${P} ${cy}`, { role: 'owner' });
+            const first = await t.call('POST', PATH, { body: mine(cy), ...as(cy, P) });
+            assert.strictEqual(first.status, 201, first.text);
+            const [{ via, created_at: at }] = await rows(t, cy);
+            const values = [];
+            const params = [P, cy, via];
+            for (let v = 2; v <= PAGE_ROWS + 1; v += 1) {
+                params.push(v, JSON.stringify(mine(cy, { play: { version: v } })), Number(at) + v);
+                const n = params.length;
+                values.push(`($1, $2, $3, 'my-blog-post', $${n - 2}, $${n - 1}, 'x', $${n})`);
+            }
+            await t.db.query(`INSERT INTO run_workflow_submissions (project_id, subject, via, play_id, play_version, documents, digest, created_at)
+                VALUES ${values.join(', ')}`, params);
+            const walk = async () => {
+                const pages = [];
+                let cursor = null;
+                do {
+                    const l = await t.call('GET', cursor ? `${PATH}?cursor=${encodeURIComponent(cursor)}` : PATH, as(cy, P));
+                    assert.strictEqual(l.status, 200, l.text);
+                    pages.push(l.json.workflows.map((x) => x.play.version));
+                    cursor = l.json.next_cursor;
+                    assert.ok(pages.length <= 3, 'the cursor ends');
+                } while (cursor);
+                return pages;
+            };
+            const all = await walk();
+            assert.deepStrictEqual(all.map((p) => p.length), [PAGE_ROWS, 1]);
+            assert.deepStrictEqual(all.flat(), Array.from({ length: PAGE_ROWS + 1 }, (_, i) => PAGE_ROWS + 1 - i));
+
+            // The newest 200 fail today's review: the first page lists none, and its cursor still leads to the oldest.
+            await t.db.query(`UPDATE run_workflow_submissions SET documents = jsonb_set(documents, '{play,checks}', '[]'::jsonb)
+                WHERE subject = $1 AND play_version > 1`, [cy]);
+            assert.deepStrictEqual(await walk(), [[], [1]]);
+
+            for (const bad of ['nope', Buffer.from('[1,"x"]').toString('base64url'), Buffer.from('[1,"x",0]').toString('base64url')]) {
+                const r = await t.call('GET', `${PATH}?cursor=${bad}`, as(cy, P));
+                assert.strictEqual(r.status, 422, r.text);
+                assert.strictEqual(r.json.code, 'run.invalid_input');
+            }
+            assert.strictEqual((await t.call('GET', `${PATH}?cursor=a&cursor=b`, as(cy, P))).status, 422);
+            assert.strictEqual((await t.call('GET', `${PATH}?limit=5`, as(cy, P))).status, 400);
         });
 
         await check('switched off while running: the next send and list are 404 and keep nothing', async () => {

@@ -149,7 +149,8 @@ function createApp(opts = {}) {
             }
             if (Object.keys(kept).some((k) => METHODS.has(k))) paths[p] = kept;
         }
-        res.set('Cache-Control', 'public, max-age=3600').set('Access-Control-Allow-Origin', '*').json({ ...doc, paths });
+        // Routes the contracts do not describe yet (server/api/openapi-local.js); the contracts' own entry wins once it exists.
+        res.set('Cache-Control', 'public, max-age=3600').set('Access-Control-Allow-Origin', '*').json({ ...doc, paths: { ...require('./api/openapi-local').PATHS, ...paths } });
     });
     app.disable('x-powered-by');
     app.set('trust proxy', config.trustProxy);

@@ -7,7 +7,8 @@
  * |--------------------------------|----------------|------------------------------------------------------------------------|
  * | POST /workflows/submissions    | run.job.submit | { play, blueprint, destination } → 201 { created, review, workflow }   |
  * |                                |                | (200 the same again; 422 run.workflow_review_failed with its review)   |
- * | GET  /workflows/submissions    | run.job.read   | → { workflows: [...] }: the person's own that pass review today        |
+ * | GET  /workflows/submissions    | run.job.read   | ?cursor= → { workflows, next_cursor }: a page of the person's own that |
+ * |                                |                | pass review today; next_cursor leads past rows that fail, null at end  |
  *
  * Off unless RUN_WORKFLOW_SUBMISSIONS is on (404 run.workflow_submissions_closed). A delegated token is required: a
  * first-party service acting for the person (X-OV-Subject + X-OV-Project).
@@ -28,7 +29,7 @@ function workflowSubmissionsRouter({ submissions, apiAuth }) {
     }));
 
     r.get('/workflows/submissions', apiAuth.requireCapability('run.job.read'), wrap(async (req, res) => {
-        res.json(await submissions.list(scopeOf(req)));
+        res.json(await submissions.list({ ...scopeOf(req), query: req.query }));
     }));
 
     return r;

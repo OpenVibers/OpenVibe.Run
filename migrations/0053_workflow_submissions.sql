@@ -15,3 +15,6 @@ CREATE TABLE IF NOT EXISTS run_workflow_submissions (
     PRIMARY KEY (project_id, subject, via, play_id, play_version)
 );
 CREATE INDEX IF NOT EXISTS run_workflow_submissions_subject ON run_workflow_submissions (subject);
+-- The list's keyset order: a person's page through one project and service, newest first, past a cursor.
+CREATE INDEX IF NOT EXISTS run_workflow_submissions_page
+    ON run_workflow_submissions (project_id, subject, via, created_at DESC, play_id DESC, play_version DESC);

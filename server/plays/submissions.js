@@ -5,7 +5,7 @@
  * same review() OpenVibe's own workflows pass (server/plays/create.js), and Run keeps the ones that pass, for them.
  *
  *   submit({ projectId, requester, via, body }) → { created, review, workflow }    201 new, 200 the same again
- *   list({ projectId, requester, via })         → { workflows: [...] }             the ones that pass review today
+ *   list({ projectId, requester, via, query })  → { workflows, next_cursor }      ?cursor=: a page of those passing today
  *
  * Off unless RUN_WORKFLOW_SUBMISSIONS is on (404 run.workflow_submissions_closed), read on every call. Only a person may
  * send one (a first-party service acting for them), and both documents name that person as their author, so nobody
@@ -23,9 +23,29 @@ const race = require('./race');
 const PARTS = ['play', 'blueprint', 'destination'];
 const DESTINATION = ['site', 'name', 'tool', 'lands', 'needs'];
 const MAX_BYTES = 64 * 1024;
-const MAX_LISTED = 200;
+/** The most kept rows one page reads (and so lists): a page past rejected rows lists fewer, its next_cursor leads on. */
+const PAGE_ROWS = 200;
 /** run_workflow_submissions.play_version is a Postgres integer; agents.play@1 sets no upper bound on a version. */
 const MAX_VERSION = 2147483647;
+
+/**
+ * The keyset cursor of a person's kept workflows (created_at, play_id, play_version), newest first: base64url JSON of
+ * the last row a page read. Anything else is 422 run.invalid_input.
+ */
+const cursorOf = (row) => Buffer.from(JSON.stringify([Number(row.created_at), row.play_id, Number(row.play_version)])).toString('base64url');
+function readCursor(cursor) {
+    let cur = null;
+    const text = String(cursor);
+    if (text.length <= 4096) {
+        try { cur = JSON.parse(Buffer.from(text, 'base64url').toString('utf8')); } catch { /* refused below */ }
+    }
+    if (!Array.isArray(cur) || cur.length !== 3 || !Number.isSafeInteger(cur[0]) || cur[0] < 0
+        || typeof cur[1] !== 'string' || !cur[1] || cur[1].includes('\u0000')
+        || !Number.isInteger(cur[2]) || cur[2] < 1 || cur[2] > MAX_VERSION) {
+        fail(422, 'run.invalid_input', 'bad cursor');
+    }
+    return { at: cur[0], id: cur[1], version: cur[2] };
+}
 
 const isObject = (v) => v != null && typeof v === 'object' && !Array.isArray(v);
 /** JSON with sorted keys: the same documents give the same digest, whatever order their keys came in. */
@@ -100,14 +120,35 @@ function createWorkflowSubmissions({ config, db, now = () => Date.now() }) {
         return { created: Boolean(made), review: result, workflow: view(row) };
     }
 
-    async function list({ projectId, requester, via }) {
+    /**
+     * One page of the person's kept workflows, newest first. A page reads at most PAGE_ROWS kept rows past the cursor
+     * and lists those that pass review today, so a page may list fewer, or none, while next_cursor still leads on: it
+     * points past the last row read, passing or not, and is null only once no older row is left.
+     */
+    async function list({ projectId, requester, via, query = {} }) {
         const subject = person(requester);
-        const rows = await db.many(`SELECT * FROM run_workflow_submissions WHERE project_id = $1 AND subject = $2 AND via = $3
-            ORDER BY created_at DESC, play_id, play_version DESC LIMIT ${MAX_LISTED}`, [projectId, subject, via || '']);
-        return { workflows: rows.filter((row) => create.review(row.documents).ok).map(view) };
+        const extra = Object.keys(query).filter((k) => k !== 'cursor');
+        if (extra.length) fail(400, 'run.invalid_request', `unknown query field: ${extra.join(', ')}`);
+        const { cursor } = query;
+        if (cursor !== undefined && typeof cursor !== 'string') fail(422, 'run.invalid_input', 'bad cursor');
+        const from = cursor ? readCursor(cursor) : null;
+        const params = [projectId, subject, via || ''];
+        let after = '';
+        if (from) {
+            params.push(from.at, from.id, from.version);
+            after = ' AND (created_at, play_id, play_version) < ($4, $5, $6)';
+        }
+        const rows = await db.many(`SELECT * FROM run_workflow_submissions WHERE project_id = $1 AND subject = $2 AND via = $3${after}
+            ORDER BY created_at DESC, play_id DESC, play_version DESC LIMIT ${PAGE_ROWS + 1}`, params);
+        const more = rows.length > PAGE_ROWS;
+        const read = more ? rows.slice(0, PAGE_ROWS) : rows;
+        return {
+            workflows: read.filter((row) => create.review(row.documents).ok).map(view),
+            next_cursor: more ? cursorOf(read[read.length - 1]) : null,
+        };
     }
 
     return { submit, list, open };
 }
 
-module.exports = { createWorkflowSubmissions, digestOf, MAX_BYTES };
+module.exports = { createWorkflowSubmissions, digestOf, MAX_BYTES, PAGE_ROWS };
