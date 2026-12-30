@@ -26,6 +26,9 @@ const { check, done } = require('./helpers/app');
         await check('what is placed, running or queued comes from an index of the unfinished jobs', async () => {
             const asked = ["SELECT node_id, class FROM run_jobs WHERE state IN ('placed', 'running') AND node_id IS NOT NULL",
                 "SELECT count(*) FROM run_jobs WHERE state IN ('placed','running')", "SELECT count(*) FROM run_jobs WHERE state = 'queued'"];
+            // Placement's own two: who is placed (once a tick) and one machine's taken slots (right before a send).
+            const { ACTIVE, TAKEN } = require('../server/dispatch/placement');
+            asked.push(ACTIVE, TAKEN.replace(/\$(\d)/g, (_, n) => ["'dev_x'", "'code'", '0', "'job_x'"][n - 1]));
             const plans = await Promise.all(asked.map(plan));
             plans.forEach((p, i) => assert.ok(p.includes('run_jobs_unfinished') && !p.includes('Seq Scan'), `${asked[i]}: ${p}`));
         });
