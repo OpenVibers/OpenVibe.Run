@@ -138,6 +138,6 @@ function createProfiles({ config, db, now = Date.now, log = console }) {
             return fn(t);
         });
     }
-    return { lock, enabled: Boolean(key), read, write, hold, sites, forget, core, carriesSession, originKey };
+    return { lock, enabled: Boolean(key), read, readHeld, write, hold, sites, forget, core, carriesSession, originKey };
 }
 module.exports = { createProfiles };

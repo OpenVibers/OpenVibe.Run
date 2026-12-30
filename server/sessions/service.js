@@ -167,6 +167,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     const placementChoices = choices || require('../placement-choices').createPlacementChoices({ db, now });
     const money = billing || require('./billing').createDesktopBilling({ config, db, now, log });
     const profiles = require('./profiles').createProfiles({ config, db, now, log });
+    const categories = require('./profile-categories');
     const cfg = config.sessions || {};
     const tickMs = cfg.tickMs || 2000;
     const leaseCheckMs = cfg.leaseCheckMs || 30_000;
@@ -328,7 +329,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         let closeFailed = false;
         if (release && running && row.machine && row.desk && desks.enabled) {
             if (row.actor_id && save) {
-                try { await saveProfile(row, true); } catch { detail = 'The last sign-in changes could not be saved; the earlier saved copy is kept.'; }
+                try { const note = categories.notice(await saveProfile(row, true)); if (note) detail = detail ? `${detail}. ${note}` : note; } catch { detail = 'The last sign-in changes could not be saved; the earlier saved copy is kept.'; }
             }
             closeFailed = !await releaseDesk(row);
         }
@@ -498,9 +499,11 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const v = contracts.validate('run.session-control-request@1', cmd);
         if (!v.valid) throw new SessionError(422, 'run.session.invalid', `invalid command: ${(v.errors && v.errors[0] && v.errors[0].message) || 'bad value'}`.slice(0, 300));
         if (cmd.kind === 'browser' && ['active_origin', 'blind_fill'].includes(cmd.value && cmd.value.action)) throw new SessionError(403, 'run.fill.internal_action', 'this browser action is available only through the blind sign-in flow');
-        // Saved sign-in profiles (raw cookies/storage) never travel in an ordinary controller reply:
-        // export/import/sign-out run only on the internal service path (profileCommand), never via act.
-        if (cmd.kind === 'browser' && ['profile_export', 'profile_import', 'profile_sign_out'].includes(cmd.value && cmd.value.action)) throw new SessionError(403, 'run.fill.internal_action', 'saved sign-ins are handled only through the internal session service');
+        // Saved sign-in profiles (raw cookies/storage) never travel in an ordinary controller reply: export/import/
+        // sign-out run only on the internal service path (profileCommand), never via act. Bot carries profile_* for Run
+        // on any leased desk, so through this route a guest or an AI holding control would receive the owner's live
+        // cookies and site storage, or replace them: every profile_* action is refused, for every caller.
+        if (cmd.kind === 'browser' && /^profile_/.test(String(cmd.value && cmd.value.action))) throw new SessionError(403, 'run.fill.internal_action', 'saved sign-ins are handled only through the internal session service');
         if (cmd.kind === 'browser' && Object.hasOwn(cmd.value, 'origins')) throw new SessionError(422, 'run.session.invalid', 'The task origins were fixed when the session was created.');
         if (cmd.kind === 'browser' && row.kind === 'desktop') throw new SessionError(422, 'run.session.kind_mismatch', 'a desktop is used with screen and input: its browser is a window on it');
         const id = cmd.id || `c-${now().toString(36)}`;
@@ -541,12 +544,30 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!result || result.result !== 'ack') throw new SessionError(502, 'run.profile.unavailable', 'This computer could not save its sign-ins.');
         return result.data;
     }
-    async function saveProfile(row, locked = false) {
-        if (!row.actor_id) return;
-        if (!locked) return profiles.lock(row.owner, row.actor_id, () => saveProfile(row, true));
+    // Saves the computer's export into the Actor's saved copy and answers what was kept and what did not fit
+    // (profile-categories.js). The earlier copy is never replaced by a missing or malformed export, or when it cannot
+    // be read: it may hold what this export leaves out. `drop: false` (the background refresh, a read of the sites, a
+    // sign-out) writes nothing rather than give up earlier data for room; only the owner's Save and the end save do,
+    // and say so. Nothing saved is never answered as saved: a computer that keeps no sign-ins, or is not running
+    // (closed before this save took its turn, or still opening its saved copy), is a 409.
+    async function saveProfile(row, locked = false, { drop = true } = {}) {
+        if (!row.actor_id) throw new SessionError(409, 'run.profile.none', 'This computer does not keep sign-ins.');
+        if (!locked) return profiles.lock(row.owner, row.actor_id, () => saveProfile(row, true, { drop }));
         const fresh = await store.get(db, row.id);
-        if (!fresh || fresh.state === 'ended') return;
-        await profiles.write(row.owner, row.actor_id, await profileCommand(fresh, 'profile_export'), { session: fresh.id });
+        if (!fresh || fresh.state !== 'running') throw new SessionError(409, 'run.session.not_running', fresh && fresh.state !== 'ended' ? 'The computer is still opening; its sign-ins were not saved.' : 'The computer closed before its sign-ins were saved.');
+        const unreadable = () => { throw new SessionError(503, 'run.profile.unavailable', 'The saved sign-ins could not be read, so they were not replaced.'); };
+        // Session storage is taken from this export only when this session's restore was given it and confirmed it
+        // (a trusted, profile-capable host, restoreProfile / profiles.hold); from any other computer it is not saved
+        // and the last good copy stays, as profiles.write's merge keeps it.
+        const held = await profiles.readHeld(row.owner, row.actor_id).catch(unreadable);
+        const takesSession = Boolean(held && held.session === fresh.id && held.session_storage === true);
+        const exported = categories.readExport(await profileCommand(fresh, 'profile_export'), { takesSession });
+        if (!exported) throw new SessionError(502, 'run.profile.unavailable', 'This computer did not return its sign-ins in full; the earlier saved copy is kept.');
+        const saved = await profiles.read(row.owner, row.actor_id).catch(unreadable);
+        const { profile, report } = categories.mergeExport(saved, exported);
+        if (!drop && report.dropped.length) throw Object.assign(new SessionError(409, 'run.profile.too_large', 'Saving now would drop earlier saved data; it is saved when the computer closes.'), { wouldDrop: report.dropped });
+        await profiles.write(row.owner, row.actor_id, profile, { session: fresh.id });
+        return report;
     }
     // Raw session storage goes only to a trusted host that says it can restore it (its private restore): the
     // owner's own machine or an OpenVibe host, never a partner, rented or community one, whichever way the
@@ -581,10 +602,23 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (notes.length) log.warn(`[Run] session ${row.id}: saved sign-ins restored only in part (${omitted.length} omitted, ${pending.length} pending${unconfirmed ? ', unconfirmed' : ''}${!capable && profiles.carriesSession(saved) ? ', session storage withheld' : ''})`);
         return notes;
     }
+    // `unsaved` in an answer: the open computer's latest changes are not in the saved copy, and why.
+    const unsavedOf = (e) => ({ reason: e && e.status && e.code ? e.message : 'The computer’s latest changes could not be saved.', ...(e && e.wouldDrop ? { would_drop: e.wouldDrop } : {}) });
+    // Reading the sites never gives up saved data, and always shows what is saved: a save that would not fit, or a
+    // computer that does not answer with a usable export, leaves the copy as it is and says so.
     async function profileSites(owner, actorId) {
         const row = await db.maybe("SELECT * FROM run_sessions WHERE owner=$1 AND actor_id=$2 AND state='running'", [owner, actorId]);
-        if (row) await saveProfile(row);
-        return { sites: await profiles.sites(owner, actorId) };
+        let saved = null, unsaved = null;
+        if (row) {
+            try { saved = await saveProfile(row, false, { drop: false }); }
+            catch (e) {
+                // A person whose account was erased meanwhile is refused, as every save of theirs is (profiles.js).
+                if (!(e && e.status && e.code) || e.code === 'run.session.account_deleted') throw e;
+                if (e.code !== 'run.session.not_running') unsaved = unsavedOf(e); // it closed meanwhile: the copy is what is saved
+            }
+        }
+        const copy = await profiles.read(owner, actorId);
+        return { sites: categories.sitesOf(copy), ...categories.notes(saved || categories.retained(copy)), ...(unsaved ? { unsaved } : {}) };
     }
     async function signOut(owner, actorId, site) {
         if (!/^[a-z0-9.-]{1,253}$/.test(site || '')) throw new SessionError(422, 'run.profile.invalid', 'Choose a site.');
@@ -592,9 +626,17 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         return profiles.lock(owner, actorId, async t => {
             const row = await t.maybe("SELECT * FROM run_sessions WHERE owner=$1 AND actor_id=$2 AND state<>'ended' FOR UPDATE", [owner, actorId]);
             if (row && row.state !== 'running') throw new SessionError(409, 'run.profile.busy', 'Wait for the computer to open.');
-            if (row) { await profileCommand(row, 'profile_sign_out', { site }); await saveProfile(row, true); }
+            let unsaved = null;
+            if (row) {
+                await profileCommand(row, 'profile_sign_out', { site });
+                // The computer has signed out, so the saved copy loses the site whatever the refresh of the rest does.
+                // The refresh runs in a savepoint: its failure is reported, never allowed to undo the sign-out.
+                try { await t.tx(() => saveProfile(row, true, { drop: false })); }
+                catch (e) { unsaved = unsavedOf(e); if (!(e && e.status && e.code)) log.warn(`[Run] session ${row.id}: saved sign-ins were not refreshed after a sign-out`); }
+            }
             await profiles.forget(owner, actorId, site);
-            return { sites: await profiles.sites(owner, actorId) };
+            const copy = await profiles.read(owner, actorId);
+            return { sites: categories.sitesOf(copy), ...categories.notes(categories.retained(copy)), ...(unsaved ? { unsaved } : {}) };
         });
     }
 
@@ -761,7 +803,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         // A row an account erasure kept for its money or its desk (erased_at, server/account-data.js) is no longer the
         // person's session: nothing about them is captured from it, as when the erasure removed the row (404).
         if (!fresh || fresh.erased_at != null) throw new SessionError(404, 'run.session.not_found', 'no such session');
-        if (fresh.actor_id && fresh.state === 'running') await saveProfile(fresh);
+        // A computer that closed meanwhile has had its end save; the snapshot is taken from the saved copy.
+        if (fresh.actor_id && fresh.state === 'running') {
+            try { await saveProfile(fresh); } catch (e) { if (e.code !== 'run.session.not_running') throw e; }
+        }
         const prof = fresh.actor_id ? await db.maybe('SELECT updated_at FROM run_actor_profiles WHERE owner = $1 AND actor_id = $2', [fresh.owner, fresh.actor_id]) : null;
         // A snapshot whose sign-ins could not be read can never be verified at restore (every restore would be
         // a 409), so a failed read fails the capture before anything is stored.
@@ -1158,7 +1203,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             // Count failed checks as attempts too: a failing host must not keep
             // occupying the head of the renewal lane while healthy desks wait.
             const stillRunning = await noteLeaseCheck(db, row.id, now());
-            if (stillRunning && lease && row.actor_id) await saveProfile(row).catch(() => log.warn('[Run] saved sign-ins could not be refreshed'));
+            if (stillRunning && lease && row.actor_id) await saveProfile(row, false, { drop: false }).catch((e) => { if (e.code !== 'run.session.not_running') log.warn('[Run] saved sign-ins could not be refreshed'); });
         })).catch(warn('renewal')).finally(() => { renewing = null; });
         return Promise.all([expiring, renewing]).then(([a, b]) => a + b);
     }
