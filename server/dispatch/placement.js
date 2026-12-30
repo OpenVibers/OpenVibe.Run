@@ -50,6 +50,20 @@ const EXTERNAL_PROVIDERS = new Set([BROWSER_PROVIDER]);
 /** Latency classes that may use the worker slots RUN_INTERACTIVE_RESERVE_SLOTS keeps; background and bulk may not. */
 const URGENT = new Set(['interactive', 'realtime', 'critical']);
 
+/** Every placed and running job: one read a tick (the poller's shared list), or one per choose() outside a tick. */
+const ACTIVE = "SELECT node_id, class, COALESCE((job->>'placed_at')::bigint, 0) AS placed_at FROM run_jobs WHERE state IN ('placed', 'running') AND node_id IS NOT NULL";
+/**
+ * One machine's taken slots of one class, read right before a send: its placed and running jobs, and the queued jobs
+ * a placer claimed a slot there for in the last SEAT_HOLD_MS (sent, or being sent, and not recorded yet).
+ */
+const TAKEN = `SELECT id, CASE WHEN state = 'queued' THEN (job->'seat'->>'at')::bigint ELSE COALESCE((job->>'placed_at')::bigint, 0) END AS placed_at
+    FROM run_jobs WHERE class = $2 AND ((state IN ('placed', 'running') AND node_id = $1)
+        OR (state = 'queued' AND job->'seat'->>'node' = $1 AND (job->'seat'->>'at')::bigint > $3 AND id <> $4))`;
+/** How long a slot claim holds without the placement that follows it (a send that timed out may still have landed). */
+const SEAT_HOLD_MS = 60_000;
+/** The free slots an offer reported, kept on the copy withCapacity() lowers, so a claim compares against the report. */
+const REPORTED = Symbol('reported slots');
+
 /** The reserved Fabric capability of a runtime class (platform.runtime-class@1; ADR-046). */
 const workerCapability = (runtimeClass) => `worker:${runtimeClass}`;
 
@@ -125,6 +139,8 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         ? createServiceTokenClient({ tokenUrl: `${config.network.internalUrl}/oauth/token`, clientId, clientSecret, audience: 'openvibe.network', scope: 'network.registry.read', fetch: fetchImpl, now })
         : null;
     let owned = { at: 0, offers: [] };
+    // Who claims a slot (claim()): this placer's own claims never keep its own job from a retry.
+    const placer = `plc_${require('node:crypto').randomBytes(8).toString('hex')}`;
     /**
      * Every live user-owned node offer that names its owner, from the internal list, cached like the public ones.
      * withDown: who owns which machine, offline ones too (contributor terms): Network leaves an offer marked down out
@@ -260,25 +276,64 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
      * size is what Run can back (its free slots now plus Run's own jobs on it, a floor), and one slot is always left
      * to everyone, so a one-slot machine is never closed to background work.
      */
-    async function withCapacity(list, row) {
+    async function withCapacity(list, row, tick = null) {
         if (!db) return list;
         const capped = list.some((o) => o && o.kind === 'node' && o.capacity && o.capacity.workers && Number.isInteger(o.capacity.workers[row.class]));
         if (!capped) return list;
-        const active = await db.many("SELECT node_id, class, COALESCE((job->>'placed_at')::bigint, 0) AS placed_at FROM run_jobs WHERE state IN ('placed', 'running') AND node_id IS NOT NULL");
-        const reserve = URGENT.has(obj(obj(row.job).requirements).latency_class) ? 0 : (config.dispatch.interactiveReserve || 0);
+        // In a tick the list is read once and shared by its jobs; claim() adds each slot the tick takes.
+        const active = tick ? (tick.active || (tick.active = await db.many(ACTIVE))) : await db.many(ACTIVE);
+        const reserve = reserveOf(row);
         return list.map((o) => {
             if (!o || o.kind !== 'node' || !o.capacity || !o.capacity.workers) return o;
             const slots = o.capacity.workers[row.class];
             if (!Number.isInteger(slots)) return o;
-            const reportedAt = Date.parse(o.updated_at || '');
-            const mine = active.filter((r) => r.node_id === o.node_id && r.class === row.class);
-            const used = mine.filter((r) => !Number.isFinite(reportedAt) || Number(r.placed_at) >= reportedAt).length;
-            const open = Math.max(0, slots - used);
-            const held = Math.max(0, Math.min(reserve, open + mine.length - 1));
-            const free = Math.max(0, open - held);
+            const free = freeOf(o, slots, active.filter((r) => r.node_id === o.node_id && r.class === row.class), reserve);
             if (free === slots) return o;
-            return { ...o, capacity: { ...o.capacity, workers: { ...o.capacity.workers, [row.class]: free } } };
+            return { ...o, capacity: { ...o.capacity, workers: { ...o.capacity.workers, [row.class]: free } }, [REPORTED]: slots };
         });
+    }
+    const reserveOf = (row) => (URGENT.has(obj(obj(row.job).requirements).latency_class) ? 0 : (config.dispatch.interactiveReserve || 0));
+    /** The slots left on a machine that reported `slots` free at its updated_at, given Run's jobs on it of that class. */
+    function freeOf(o, slots, mine, reserve) {
+        const reportedAt = Date.parse(o.updated_at || '');
+        const used = mine.filter((r) => !Number.isFinite(reportedAt) || Number(r.placed_at) >= reportedAt).length;
+        const open = Math.max(0, slots - used);
+        const held = Math.max(0, Math.min(reserve, open + mine.length - 1));
+        return Math.max(0, open - held);
+    }
+    /** What claim() needs of a chosen node offer that reports free slots of the job's class; null when it reports none. */
+    function seatOf(o, row) {
+        const slots = o[REPORTED] ?? o.capacity?.workers?.[row.class];
+        if (!db || o.kind !== 'node' || !Number.isInteger(slots)) return null;
+        return { node_id: o.node_id, class: row.class, slots, updated_at: o.updated_at || null };
+    }
+
+    /**
+     * Take the chosen slot for this job right before it is sent, or answer false and leave the job queued. The machine
+     * alone is read again under a lock of its own, so a second poller (another Run process) that read the same free
+     * slot waits here and then sees this one's claim; the claim is the job's own `seat` (node, time, placer), kept in
+     * its row until it is placed, and a job another placer is sending right now is not sent twice. → boolean
+     */
+    async function claim(row, chosen, tick = null) {
+        const seat = chosen && chosen.seat;
+        if (!db || !seat) return true;
+        const at = now();
+        const ok = await db.tx(async (t) => {
+            await t.maybe('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`run:seat:${seat.node_id}:${seat.class}`]);
+            const taken = await t.many(TAKEN, [seat.node_id, seat.class, at - SEAT_HOLD_MS, row.id]);
+            if (tick && tick.active) {
+                // What this read found is newer than the tick's list: the machine's rows are replaced by it.
+                tick.active = [...tick.active.filter((r) => !(r.node_id === seat.node_id && r.class === seat.class)),
+                    ...taken.map((r) => ({ node_id: seat.node_id, class: seat.class, placed_at: r.placed_at }))];
+            }
+            if (freeOf(seat, seat.slots, taken, reserveOf(row)) <= 0) return false;
+            return Boolean(await t.maybe(
+                `UPDATE run_jobs SET job = job || jsonb_build_object('seat', jsonb_build_object('node', $2::text, 'at', $3::bigint, 'by', $4::text))
+                 WHERE id = $1 AND state = 'queued' AND (job->'seat' IS NULL OR job->'seat'->>'by' = $4 OR (job->'seat'->>'at')::bigint <= $5) RETURNING id`,
+                [row.id, seat.node_id, at, placer, at - SEAT_HOLD_MS]));
+        });
+        if (ok && tick && tick.active) tick.active.push({ node_id: seat.node_id, class: seat.class, placed_at: at });
+        return ok;
     }
 
     /**
@@ -287,20 +342,20 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
      * (Codes C9c) is placed only there: the placer is not asked, and a machine that is not usable is an error,
      * never a quieter placement somewhere else.
      */
-    async function choose(row) {
+    async function choose(row, { tick = null } = {}) {
         const want = workerCapability(row.class);
         const pinned = typeof obj(row.job).node === 'string' ? obj(row.job).node : null;
         if (pinned) {
             const status = await pinStatus(pinned, row.class, row.requester);
             if (!status.ok) throw new PlacementError(status.code, status.detail, { retryable: status.code === 'run.job.node_offline' });
-            const o = (await withCapacity([status.offer], row))[0];
+            const o = (await withCapacity([status.offer], row, tick))[0];
             const pinnedSlots = o.capacity?.workers?.[row.class];
             if (Number.isInteger(pinnedSlots) && pinnedSlots <= 0) return null;   // pinned machine full: wait queued, never move
             const placedOffer = o;
             return {
                 node_id: placedOffer.node_id, provider: placedOffer.provider ?? null, region: placedOffer.region ?? null, kind: placedOffer.kind,
                 offer_id: placedOffer.offer_id, trust: placedOffer.trust, reasons: [`pinned to ${placedOffer.node_id}`],
-                option_key: optionKey(placedOffer), step_kind: row.class,
+                option_key: optionKey(placedOffer), step_kind: row.class, seat: seatOf(placedOffer, row),
                 explain: publicExplain({ line: `On ${displayNameOf(placedOffer, personOf(row.requester))}: this job was pinned there.`, ranked: [], rejected: [] }),
             };
         }
@@ -349,7 +404,7 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         });
         // A machine's offer carries its free worker slots at updated_at (contract capacity.workers); subtract only
         // the placed/running jobs Run added since that report so plan() holds overflow queued.
-        candidates = await withCapacity(candidates, row);
+        candidates = await withCapacity(candidates, row, tick);
         const poolId = config.compute && config.compute.job_pool;
         const pool = poolId && config.compute.pools[poolId];
         if (pool) {
@@ -414,13 +469,14 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
             node_id: chosen.kind === 'provider' ? (chosen.node_id || chosen.offer_id) : chosen.node_id,
             provider: chosen.provider ?? null, region: chosen.region ?? null, kind: chosen.kind,
             offer_id: chosen.offer_id, trust: chosen.trust, reasons: [...result.reasons, ...(ownRetry ? [ownRetry] : []), ...(computeDecision ? [...computeDecision.reasons, `estimated ${computeDecision.hourly} ${computeDecision.currency}/hour`] : [])],
-            option_key: optionKey(chosen), step_kind: row.class,
+            option_key: optionKey(chosen), step_kind: row.class, seat: seatOf(chosen, row),
             explain: publicExplain({ line: placed.line, ranked: placed.ranked, rejected: placed.rejected }),
         };
     }
 
     return {
         choose,
+        claim,
         pinStatus,
         offers,
         ownedOffers,
@@ -435,4 +491,4 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
     };
 }
 
-module.exports = { createPlacement, PlacementError, workerCapability, EXTERNAL_PROVIDERS, personOf, publicExplain, displayNameOf, OTHER_MACHINE_REASONS };
+module.exports = { createPlacement, PlacementError, workerCapability, EXTERNAL_PROVIDERS, personOf, publicExplain, displayNameOf, OTHER_MACHINE_REASONS, ACTIVE, TAKEN };

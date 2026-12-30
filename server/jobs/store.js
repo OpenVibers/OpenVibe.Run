@@ -322,7 +322,7 @@ async function requeue(db, id, at) {
                 started_ms = NULL, finished_ms = NULL, exit_reason = NULL, exit_code = NULL, result = NULL,
                 wall_ms = 0, usage_read = 0, error_code = NULL, error_detail = NULL,
                 placement_line = NULL, placement_option_key = NULL, placement_step_kind = NULL, placement_explain = NULL,
-                job = job - 'placed_at', updated_at = $2
+                job = job - 'placed_at' - 'seat', updated_at = $2
          WHERE id = $1 AND state IN ('placed', 'running') AND started_ms IS NULL AND usage_read = 0
            AND COALESCE(job->>'cancel_requested', 'false') <> 'true' AND requester <> $3 RETURNING *`,
         [id, at, DELETED]);

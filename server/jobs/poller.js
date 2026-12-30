@@ -259,10 +259,13 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         return note(row.id, 'expired', { changed: settled.changed });
     }
 
-    /** Placement: a queued job is placed on a node advertising worker:<class> and sent to Bot once. */
-    async function placeOne(row, at) {
+    /**
+     * Placement: a queued job is placed on a node advertising worker:<class> and sent to Bot once. `tick` is the tick's
+     * shared view of who is placed (read once a tick, server/dispatch/placement.js); a call outside a tick reads afresh.
+     */
+    async function placeOne(row, at, tick = null) {
         let chosen;
-        try { chosen = await placement.choose(row); }
+        try { chosen = await placement.choose(row, { tick }); }
         catch (e) {
             // Network unreachable: nothing is decided, the job stays queued and the next tick tries again.
             // The message is the same for every queued job (the read is one call per tick), so it is logged
@@ -309,6 +312,9 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         // A queued job whose person's account was erased: the erasure ends those cancelled, but one the release before
         // it tombstoned and left queued is still here. It is never sent for a person who is gone.
         if (current.requester === store.DELETED) return endForGone(current, at);
+        // The chosen machine's slot, taken right before the send: another poller may have filled it since this tick read
+        // who is placed, or be sending this very job. Either way the job waits queued for the next tick.
+        if (placement.claim && !(await placement.claim(row, chosen, tick))) return note(row.id, 'queued', { reason: 'seat_taken' });
         // Run's own clock at the send: where a provider job's observed duration starts.
         const sentAt = toProvider ? now() : at;
         let sent;
@@ -671,7 +677,10 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
             const at = now();
             const waitingPage = await nextBatch(store.waiting, waitingAfter);
             waitingAfter = waitingPage.after;
-            for (const row of waitingPage.rows) answers.push(await one(row, () => placeOne(row, at)));
+            // Who is placed is read once for the whole page (at the first job a machine's free slots matter to), not
+            // once per waiting job; each slot the page takes is added to it (12-30: 711,940 reads of 27 ms).
+            const seats = {};
+            for (const row of waitingPage.rows) answers.push(await one(row, () => placeOne(row, at, seats)));
             const activePage = await nextBatch(store.active, activeAfter);
             activeAfter = activePage.after;
             for (const row of activePage.rows) answers.push(await one(row, () => mirrorOne(row, at)));
