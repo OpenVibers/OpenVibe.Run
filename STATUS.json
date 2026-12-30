@@ -9,11 +9,11 @@
   "domain": "openvibe.run",
   "contracts": "openvibe-contracts v0.521.0",
   "sdk": "openvibe-sdk v0.264.0",
-  "shared": "openvibe-shared v4.586.0",
+  "shared": "openvibe-shared v4.587.0",
   "packages": [
     "openvibe-contracts v0.521.0",
     "openvibe-sdk v0.264.0",
-    "openvibe-shared v4.586.0"
+    "openvibe-shared v4.587.0"
   ],
   "capabilities": [
     "run.job.submit",
