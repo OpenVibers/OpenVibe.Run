@@ -10,7 +10,8 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   mid-November): the tick's jobs share that list, and each slot the tick takes is added to it. Right before a send,
   Run reads only the chosen machine again and claims its slot under a lock for that machine, so two pollers (two Run
   processes) never fill a machine past its free slots, and never both send the same job, which used to make the
-  slower one stop it on Bot.
+  slower one stop it on Bot. Every send claims its job, also one to a machine that states no worker slots or to the
+  managed-browser provider, where both pollers still sent the same job.
 - Daytona's computers, which OpenVibe.Exchange prices by the core since 2026-12-29 (`daytona-us-1core-2gb`,
   `daytona-eu-1core-2gb`), quote again: at the row's own price for 1 core and 2 GB, asking Daytona's API for 1 vCPU
   and 2 GiB, what a core always holds, and saying so in the quote. A host whose `price_id` still names a retired id

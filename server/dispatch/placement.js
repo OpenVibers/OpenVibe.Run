@@ -312,12 +312,22 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
      * Take the chosen slot for this job right before it is sent, or answer false and leave the job queued. The machine
      * alone is read again under a lock of its own, so a second poller (another Run process) that read the same free
      * slot waits here and then sees this one's claim; the claim is the job's own `seat` (node, time, placer), kept in
-     * its row until it is placed, and a job another placer is sending right now is not sent twice. → boolean
+     * its row until it is placed, and a job another placer is sending right now is not sent twice. Every send claims
+     * its job, also one to a machine that states no slots or to an external provider: only the slot check needs the
+     * slots. → boolean
      */
     async function claim(row, chosen, tick = null) {
-        const seat = chosen && chosen.seat;
-        if (!db || !seat) return true;
+        if (!db || !chosen) return true;
+        const seat = chosen.seat || null;
+        const node = seat ? seat.node_id : chosen.node_id;
+        if (typeof node !== 'string' || !node) return true;
         const at = now();
+        const mark = (t) => t.maybe(
+            `UPDATE run_jobs SET job = job || jsonb_build_object('seat', jsonb_build_object('node', $2::text, 'at', $3::bigint, 'by', $4::text))
+             WHERE id = $1 AND state = 'queued' AND (job->'seat' IS NULL OR job->'seat'->>'by' = $4 OR (job->'seat'->>'at')::bigint <= $5) RETURNING id`,
+            [row.id, node, at, placer, at - SEAT_HOLD_MS]);
+        // No slots to count: the job's own row is the only thing two placers race for, and its UPDATE takes it once.
+        if (!seat) return Boolean(await mark(db));
         const ok = await db.tx(async (t) => {
             await t.maybe('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`run:seat:${seat.node_id}:${seat.class}`]);
             const taken = await t.many(TAKEN, [seat.node_id, seat.class, at - SEAT_HOLD_MS, row.id]);
@@ -327,10 +337,7 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
                     ...taken.map((r) => ({ node_id: seat.node_id, class: seat.class, placed_at: r.placed_at }))];
             }
             if (freeOf(seat, seat.slots, taken, reserveOf(row)) <= 0) return false;
-            return Boolean(await t.maybe(
-                `UPDATE run_jobs SET job = job || jsonb_build_object('seat', jsonb_build_object('node', $2::text, 'at', $3::bigint, 'by', $4::text))
-                 WHERE id = $1 AND state = 'queued' AND (job->'seat' IS NULL OR job->'seat'->>'by' = $4 OR (job->'seat'->>'at')::bigint <= $5) RETURNING id`,
-                [row.id, seat.node_id, at, placer, at - SEAT_HOLD_MS]));
+            return Boolean(await mark(t));
         });
         if (ok && tick && tick.active) tick.active.push({ node_id: seat.node_id, class: seat.class, placed_at: at });
         return ok;
