@@ -1035,6 +1035,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (strictLists.size > 500) strictLists.delete(strictLists.keys().next().value);
         return entry.hosts;
     }
+    const contributorAllows = require('../dispatch/placement').createContributorCheck({ config, db, now, placementChoices });
     async function deskHosts(owner, kind = 'browser') {
         const subject = bare(owner);
         const read = (k) => strictHosts(subject, k);
@@ -1053,7 +1054,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const pay = kind === 'desktop' && typeof money.quote === 'function' ? await money.quote() : free;
         const { usd } = require('./billing');
         const out = [];
+        // Only the raw directory is cached. A contributor can turn an offer off between two reads.
+        const memo = new Map();
         for (const h of hosts) {
+            if (h.trust === 'community' && !await contributorAllows({ trust: h.trust, node_id: h.machine_id }, { class: kind }, memo)) continue;
             const charged = money.charged({ kind }, h);
             // A priced start surely waits only while Billing is not set up; a free one (hour 0) takes no hold.
             if (charged && pay.hour_nano !== '0' && pay.hide) continue;

@@ -4,7 +4,7 @@ const {choose,scale,micros,charge,createProviders,STRATEGIES}=require('openvibe-
 const {deskDeadline}=require('../sessions/store').maintenance; // the same billable-desk deadline sessions meter by
 const obj=v=>typeof v==='string'?JSON.parse(v):v;
 const bare=v=>String(v || '').replace(/^user:/,'');
-const {personOf,workerCapability,EXTERNAL_PROVIDERS}=require('../dispatch/placement');
+const {personOf,workerCapability,EXTERNAL_PROVIDERS,createContributorCheck}=require('../dispatch/placement');
 // The least memory a rented plan needs to be worth offering for each kind when the caller names none (12-05): a
 // browser under 2 GB thrashes, a desktop under 4 GB too, and a 128 MB box runs a function but not a coding agent.
 const PLAN_RAM_FLOOR_MB=Object.freeze({browser:2048,desktop:4096,code:512,linux:256,function:128,gpu:0});
@@ -25,6 +25,16 @@ const AMBIGUOUS='not bound: ';
 function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,adapters,nodeOffers=null,ownedOffers=null,log=console,choices=null}) {
  const cfg=config.compute || {pools:{},inventory:{},providers:{},operators:[],dry_run:true};
  const placementChoices=choices || require('../placement-choices').createPlacementChoices({db,now});
+ const contributorAllows=createContributorCheck({config,db,now,placementChoices});
+ // Recheck per count, including the recount after quotes. Use the waiting person's view, not the operator's.
+ async function offered(machines,kind,memo) {
+  if(!config.dispatch?.contributorTerms) return machines;
+  const kept=[];
+  for(const m of machines) {
+   if(m.tier!=='community' || await contributorAllows({trust:'community',node_id:m.id},{class:kind},memo)) kept.push(m);
+  }
+  return kept;
+ }
  const {createSandboxProviders,createPriceReader}=require('./sandbox-providers');
  const providers=adapters || {...createProviders({fetch:fetchImpl,config:cfg.providers,now}),...createSandboxProviders({config:cfg,fetchImpl,now,prices:createPriceReader({fetchImpl,now})})};
  let timer=null,running=null,finish=null,finishJobs=null;
@@ -114,6 +124,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   const ready=ms.filter(m=>m.health==='up' && !m.draining && m.state!=='released');
   const cap=new Map(ready.map(m=>[m.id,Math.max(0,Math.min(m.free_slots || 0,Math.floor((m.free_ram_mb || 0)/ram)))]));
   const {views,opted}=pass;
+  const memo=new Map();
   // Only views readViews() made this pass: a wait whose person was not asked, or whose read failed, is unread.
   const view=(s)=>{
    const v=views.get(viewKey(s));
@@ -173,7 +184,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
    return new Map([...m].map(([id,list])=>[id,offerOf(list)]));};
   const nodeListing=()=>listing || (listing=Promise.resolve(typeof nodeOffers==='function'?nodeOffers():[]).then(l=>{
    if(!Array.isArray(l)) throw Object.assign(new Error('the node offers could not be read'),{code:'run.compute.offers_unreadable'});
-   return new Map([...byNode(l.filter(o=>o && o.kind==='node' && typeof o.node_id==='string' && o.node_id))].map(([id,o])=>[id,offerFacts(o)]));}));
+   return new Map([...byNode(l.filter(o=>o && o.kind==='node' && typeof o.node_id==='string' && o.node_id))].map(([id,o])=>[id,{...offerFacts(o),...(config.dispatch?.contributorTerms && o.trust==='community'?{tier:'community'}:{})}]));}));
   const items=[],unknown=new Set(),unrentable=new Set();
   for(const s of waiting) {
    if(at-Number(s.created_at)<target)continue;
@@ -193,9 +204,10 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
         && !EXTERNAL_PROVIDERS.has(o.provider) && (o.capabilities || []).includes(want)))
       :new Map();
      const listed=await nodeListing();
-     items.push({s,ids:usable(s,ready.filter(m=>(own.has(m.id) && !m.managed) || m.tier!=='community' || community)
-      .map(m=>own.has(m.id) && !m.managed?{...m,tier:'own',owner:person,hourly:0,...offerFacts(own.get(m.id))}
-       :listed.has(m.id)?{...m,...listed.get(m.id)}:m))});
+     // A machine the operator owns may still be community to the requester. Own use wins as above.
+     const visible=ready.map(m=>own.has(m.id) && !m.managed?{...m,tier:'own',owner:person,hourly:0,...offerFacts(own.get(m.id))}
+      :listed.has(m.id)?{...m,...listed.get(m.id)}:m).filter(m=>m.tier!=='community' || community);
+     items.push({s,ids:usable(s,await offered(visible,p.kind,memo))});
      continue;
     }
     const hosts=view(s);
@@ -207,7 +219,8 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
     const mine=new Map((Array.isArray(hosts)?hosts:[]).filter(h=>h && h.online && (h.trust==='user-owned' || h.shared===true)
      && (!named || named.includes(h.trust)) && (h.trust!=='community' || community)).map(h=>[h.machine_id,h]));
     // Labelled as this person sees them, as decide() labels them for this person's placement.
-    items.push({s,ids:usable(s,ready.filter(m=>mine.has(m.id)).map(m=>m.managed?m:{...m,...seenAs(mine.get(m.id),null,cfg.inventory[m.id] || {},s.owner)}))});
+    const visible=ready.filter(m=>mine.has(m.id)).map(m=>m.managed?m:{...m,...seenAs(mine.get(m.id),null,cfg.inventory[m.id] || {},s.owner)});
+    items.push({s,ids:usable(s,await offered(visible,s.kind,memo))});
    } catch(e) {unknown.add(s);}
   }
   if(unknown.size) log.warn(`[Run] compute pool ${String(p.id || '').slice(0,40)}: ${unknown.size} waiting ${unknown.size===1?'person\'s machines or choice':'people\'s machines or choices'} could not be read; not counted this pass`);
@@ -597,11 +610,18 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   const ram_floor_mb=Math.max(Number(ram_mb) || 0,PLAN_RAM_FLOOR_MB[kind] || 0);
   const wantPlan=(q)=>want(q) && (Number(q.ram_mb) || 0)>=ram_floor_mb;
   const routes=[];
+  const memo=new Map();
+  // An unreadable contribution excludes just that node from a public quote, not the official machines.
+  const listed=async node_id=>{
+   try {return await contributorAllows({trust:'community',node_id},{class:kind},memo);}
+   catch {return false;}
+  };
   if(cfg.owner && desks.enabled && pools.length) {
    try {
     const ms=await inventory(await desks.hosts(cfg.owner),cfg.owner);
     const groups=new Map();
     for(const m of ms.filter(m=>m.health==='up' && !m.draining && pools.some(([id])=>!m.pool || m.pool===id) && m.tier!=='own')) {
+     if(m.tier==='community' && !await listed(m.id)) continue;
      const k=m.tier+'|'+(m.region || 'unknown'); const g=groups.get(k) || {route:'node',tier:m.tier,region:m.region || 'unknown',machines:0,free_slots:0,ram_mb:0,hourly:m.hourly ?? 0,currency:m.currency || 'USD',available:false};
      g.machines++; g.free_slots+=m.free_slots; g.ram_mb=Math.max(g.ram_mb,Number(m.free_ram_mb) || 0); g.hourly=Math.min(g.hourly,m.hourly ?? 0); g.available=g.free_slots>0; groups.set(k,g);
     }
@@ -620,6 +640,7 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
      const hourly=Math.round((perSecond?rate*3600:rate)*1e6)/1e6;
      if(max_hourly!=null && hourly>max_hourly) continue;
      const tier=o.trust==='first-party'?'dedicated':o.trust || 'community';
+     if(tier==='community' && !await listed(o.node_id)) continue;
      const k=tier+'|'+(o.region || 'unknown')+'|'+hourly;
      const g=groups.get(k) || {route:'node',source:'fabric',tier,region:o.region || 'unknown',machines:0,hourly,hourly_usd:hourly,currency:'USD',available:true};
      g.machines++; groups.set(k,g);

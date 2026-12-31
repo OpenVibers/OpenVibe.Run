@@ -119,6 +119,48 @@ function displayNameOf(offer, person) {
 /** The person a job was requested by (`user:usr_…`, as Run stores the requester), or null for a service or an app. */
 const personOf = (requester) => (/^user:(usr_[0-9A-HJKMNP-TV-Z]{26})$/.exec(String(requester || '')) || [])[1] || null;
 
+// Use one rule for placement, quoted capacity, the desk list and fresh pins.
+function createContributorCheck({ config, db, now, placementChoices }) {
+    /**
+     * Contributor terms (plan new 339, server/contributor-choices.js), with RUN_CONTRIBUTOR_TERMS=on: a community machine
+     * is someone else's computer lent through OpenVibe Link, so a job goes there only while a person's terms in force
+     * (contributors.inForce(): the machines they own now) name that machine, the job's class among the kinds, and the
+     * hour now (UTC) inside one of their windows. Terms Run cannot honour yet keep the machine out: an audience other
+     * than everyone (followers and groups are not read) and a price (nothing pays the contributor yet). No terms is no.
+     * A read that fails (Run's database, Network's list of whose machine is whose) is a PlacementError: the job stays
+     * queued, never placed on a guess. `memo` (the tick's) reads each person once a tick; the check before the send
+     * passes none, so it reads afresh. Off, nothing changes. → boolean
+     */
+    return async function contributorAllows(offer, row, memo = null) {
+        if (!config.dispatch?.contributorTerms || !offer || offer.trust !== 'community') return true;
+        const contributors = placementChoices && placementChoices.contributors;
+        const node = typeof offer.node_id === 'string' ? offer.node_id : '';
+        if (!db || !contributors || !node) return false;
+        let rows;
+        try { rows = await db.many("SELECT subject FROM run_contributor_choices WHERE enabled AND terms->'machines' @> jsonb_build_array($1::text) ORDER BY subject", [node]); } catch (e) {
+            throw new PlacementError('run.placement.unavailable', 'Run could not read the contributors\' terms');
+        }
+        for (const { subject } of rows) {
+            let terms;
+            try {
+                if (!memo) terms = await contributors.inForce(subject);
+                else {
+                    if (!memo.has(subject)) memo.set(subject, contributors.inForce(subject));
+                    terms = await memo.get(subject);
+                }
+            } catch (e) {
+                throw new PlacementError('run.placement.unavailable', `Run could not read whose machine ${node} is`);
+            }
+            const hour = new Date(now()).getUTCHours();
+            const has = (list, v) => Array.isArray(list) && list.includes(v);
+            if (terms && terms.enabled && has(terms.machines, node) && has(terms.kinds, row.class)
+                && Array.isArray(terms.hours) && terms.hours.some((w) => w && w.start <= hour && hour < w.end)
+                && terms.audience === 'everyone' && terms.price && terms.price.credits === 0) return true;
+        }
+        return false;
+    };
+}
+
 /**
  * createPlacement({ config, fetchImpl, now, log, providers }) → { choose, offers, status }. `providers` maps
  * the name of each external adapter that is on to the classes it runs ({ 'browser-provider': ['browser'] }).
@@ -126,6 +168,7 @@ const personOf = (requester) => (/^user:(usr_[0-9A-HJKMNP-TV-Z]{26})$/.exec(Stri
 function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now = () => Date.now(), log = console, providers = {}, outcomes = null, priors = null, choices = null } = {}) {
     // Whose machines (12-13, server/placement-choices.js): community machines only for a person who chose them.
     const placementChoices = choices || require('../placement-choices').createPlacementChoices({ db, now });
+    const contributorAllows = createContributorCheck({ config, db, now, placementChoices });
     const { url } = config.network;
     const offersUrlOf = (kind) => `${url}/api/v1/offers?kind=${kind}`;
     const offersUrl = offersUrlOf('node');
@@ -261,6 +304,10 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         }
         if (!(offer.capabilities || []).includes(want)) return { ok: false, code: 'run.job.worker_failed', detail: `machine ${nodeId} does not run ${runtimeClass} jobs` };
         if (!offer.health || offer.health.status !== 'up') return { ok: false, code: 'run.job.node_offline', detail: `machine ${nodeId} is not connected` };
+        // At submit refuse an unavailable class. Already queued pins still wait for terms to reopen in choose().
+        if (fresh && !await contributorAllows(offer, { class: runtimeClass })) {
+            return { ok: false, code: 'run.job.worker_failed', detail: 'this community machine does not offer that job right now' };
+        }
         return { ok: true, offer };
     }
 
@@ -341,45 +388,6 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         });
         if (ok && tick && tick.active) tick.active.push({ node_id: seat.node_id, class: seat.class, placed_at: at });
         return ok;
-    }
-
-    /**
-     * Contributor terms (plan new 339, server/contributor-choices.js), with RUN_CONTRIBUTOR_TERMS=on: a community machine
-     * is someone else's computer lent through OpenVibe Link, so a job goes there only while a person's terms in force
-     * (contributors.inForce(): the machines they own now) name that machine, the job's class among the kinds, and the
-     * hour now (UTC) inside one of their windows. Terms Run cannot honour yet keep the machine out: an audience other
-     * than everyone (followers and groups are not read) and a price (nothing pays the contributor yet). No terms is no.
-     * A read that fails (Run's database, Network's list of whose machine is whose) is a PlacementError: the job stays
-     * queued, never placed on a guess. `memo` (the tick's) reads each person once a tick; the check before the send
-     * passes none, so it reads afresh. Off, nothing changes. → boolean
-     */
-    async function contributorAllows(offer, row, memo = null) {
-        if (!config.dispatch.contributorTerms || !offer || offer.trust !== 'community') return true;
-        const contributors = placementChoices && placementChoices.contributors;
-        const node = typeof offer.node_id === 'string' ? offer.node_id : '';
-        if (!db || !contributors || !node) return false;
-        let rows;
-        try { rows = await db.many("SELECT subject FROM run_contributor_choices WHERE enabled AND terms->'machines' @> jsonb_build_array($1::text) ORDER BY subject", [node]); } catch (e) {
-            throw new PlacementError('run.placement.unavailable', 'Run could not read the contributors\' terms');
-        }
-        const hour = new Date(now()).getUTCHours();
-        for (const { subject } of rows) {
-            let terms;
-            try {
-                if (!memo) terms = await contributors.inForce(subject);
-                else {
-                    if (!memo.has(subject)) memo.set(subject, contributors.inForce(subject));
-                    terms = await memo.get(subject);
-                }
-            } catch (e) {
-                throw new PlacementError('run.placement.unavailable', `Run could not read whose machine ${node} is`);
-            }
-            const has = (list, v) => Array.isArray(list) && list.includes(v);
-            if (terms && terms.enabled && has(terms.machines, node) && has(terms.kinds, row.class)
-                && Array.isArray(terms.hours) && terms.hours.some((w) => w && w.start <= hour && hour < w.end)
-                && terms.audience === 'everyone' && terms.price && terms.price.credits === 0) return true;
-        }
-        return false;
     }
 
     /**
@@ -553,4 +561,4 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
     };
 }
 
-module.exports = { createPlacement, PlacementError, workerCapability, EXTERNAL_PROVIDERS, personOf, publicExplain, displayNameOf, OTHER_MACHINE_REASONS, ACTIVE, TAKEN };
+module.exports = { createContributorCheck, createPlacement, PlacementError, workerCapability, EXTERNAL_PROVIDERS, personOf, publicExplain, displayNameOf, OTHER_MACHINE_REASONS, ACTIVE, TAKEN };
