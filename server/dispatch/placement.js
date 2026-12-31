@@ -344,6 +344,51 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
     }
 
     /**
+     * Contributor terms (plan new 339, server/contributor-choices.js), with RUN_CONTRIBUTOR_TERMS=on: a community machine
+     * is someone else's computer lent through OpenVibe Link, so a job goes there only while a person's terms in force
+     * (contributors.inForce(): the machines they own now) name that machine, the job's class among the kinds, and the
+     * hour now (UTC) inside one of their windows. Terms Run cannot honour yet keep the machine out: an audience other
+     * than everyone (followers and groups are not read) and a price (nothing pays the contributor yet). No terms is no.
+     * A read that fails (Run's database, Network's list of whose machine is whose) is a PlacementError: the job stays
+     * queued, never placed on a guess. `memo` (the tick's) reads each person once a tick; the check before the send
+     * passes none, so it reads afresh. Off, nothing changes. → boolean
+     */
+    async function contributorAllows(offer, row, memo = null) {
+        if (!config.dispatch.contributorTerms || !offer || offer.trust !== 'community') return true;
+        const contributors = placementChoices && placementChoices.contributors;
+        const node = typeof offer.node_id === 'string' ? offer.node_id : '';
+        if (!db || !contributors || !node) return false;
+        let rows;
+        try { rows = await db.many("SELECT subject FROM run_contributor_choices WHERE enabled AND terms->'machines' @> jsonb_build_array($1::text) ORDER BY subject", [node]); } catch (e) {
+            throw new PlacementError('run.placement.unavailable', 'Run could not read the contributors\' terms');
+        }
+        const hour = new Date(now()).getUTCHours();
+        for (const { subject } of rows) {
+            let terms;
+            try {
+                if (!memo) terms = await contributors.inForce(subject);
+                else {
+                    if (!memo.has(subject)) memo.set(subject, contributors.inForce(subject));
+                    terms = await memo.get(subject);
+                }
+            } catch (e) {
+                throw new PlacementError('run.placement.unavailable', `Run could not read whose machine ${node} is`);
+            }
+            const has = (list, v) => Array.isArray(list) && list.includes(v);
+            if (terms && terms.enabled && has(terms.machines, node) && has(terms.kinds, row.class)
+                && Array.isArray(terms.hours) && terms.hours.some((w) => w && w.start <= hour && hour < w.end)
+                && terms.audience === 'everyone' && terms.price && terms.price.credits === 0) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Right before the send (server/jobs/poller.js): the chosen machine is asked about again, afresh, since the terms
+     * may have been turned off or the machine changed hands while the job waited. → boolean; throws PlacementError.
+     */
+    const confirm = (row, chosen) => contributorAllows(chosen, row);
+
+    /**
      * The node to run this job on, or null when no offer is eligible. The requirements are the job's own
      * (the contract's default was filled in at submit), plus the class it runs. A job that names a machine
      * (Codes C9c) is placed only there: the placer is not asked, and a machine that is not usable is an error,
@@ -359,6 +404,8 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
             const pinnedSlots = o.capacity?.workers?.[row.class];
             if (Number.isInteger(pinnedSlots) && pinnedSlots <= 0) return null;   // pinned machine full: wait queued, never move
             const placedOffer = o;
+            // Pinned to a community machine its contributor does not offer for this job now: it waits queued, never moves.
+            if (!(await contributorAllows(placedOffer, row, tick ? (tick.contributors || (tick.contributors = new Map())) : null))) return null;
             return {
                 node_id: placedOffer.node_id, provider: placedOffer.provider ?? null, region: placedOffer.region ?? null, kind: placedOffer.kind,
                 offer_id: placedOffer.offer_id, trust: placedOffer.trust, reasons: [`pinned to ${placedOffer.node_id}`],
@@ -409,6 +456,13 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
                 || (pc.promotion_expires && !(Date.parse(pc.promotion_expires) > now()))) return [];
             return [{ ...o, trust: 'partner', owner: undefined }];
         });
+        // A community machine only while its contributor's terms in force offer it for this job (RUN_CONTRIBUTOR_TERMS).
+        if (config.dispatch.contributorTerms && candidates.some((o) => o.trust === 'community')) {
+            const memo = tick ? (tick.contributors || (tick.contributors = new Map())) : new Map();
+            const kept = [];
+            for (const o of candidates) if (await contributorAllows(o, row, memo)) kept.push(o);
+            candidates = kept;
+        }
         // A machine's offer carries its free worker slots at updated_at (contract capacity.workers); subtract only
         // the placed/running jobs Run added since that report so plan() holds overflow queued.
         candidates = await withCapacity(candidates, row, tick);
@@ -484,6 +538,7 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
     return {
         choose,
         claim,
+        confirm,
         pinStatus,
         offers,
         ownedOffers,

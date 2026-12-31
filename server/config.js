@@ -154,6 +154,9 @@ function loadConfig(env = process.env) {
             // Worker slots per machine and class kept for interactive, realtime and critical jobs (live captions)
             // while background and bulk ones (CI checks) wait queued. 0, the default, keeps none.
             interactiveReserve: Math.max(0, int(env.RUN_INTERACTIVE_RESERVE_SLOTS, 0)),
+            // Contributor terms decide which community machines take a job (plan new 339, dispatch/placement.js):
+            // RUN_CONTRIBUTOR_TERMS=on. Off by default: community machines are placed on as before.
+            contributorTerms: env.RUN_CONTRIBUTOR_TERMS === 'on',
         },
 
         // The checks scheduler (research-2026-11-13/shared-node-checks.md): the GitHub App made by the manifest

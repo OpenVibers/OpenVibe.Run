@@ -312,6 +312,17 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         // A queued job whose person's account was erased: the erasure ends those cancelled, but one the release before
         // it tombstoned and left queued is still here. It is never sent for a person who is gone.
         if (current.requester === store.DELETED) return endForGone(current, at);
+        // A contributor's machine (RUN_CONTRIBUTOR_TERMS): their terms are read again right before the send. Terms
+        // turned off meanwhile keep the job queued for another machine; a read that fails is a retry, never a yes.
+        if (placement.confirm) {
+            let allowed;
+            try { allowed = await placement.confirm(row, chosen); } catch (e) {
+                stat.last_error = e.message;
+                warnSlowly(row, at, `[Run] job ${row.id}: the contributor's terms could not be read (${e.code || e.message}); the next poll tries again`);
+                return note(row.id, 'queued', { reason: e.code || 'contributor.check_unavailable' });
+            }
+            if (!allowed) { noOffer.add(row.id); return note(row.id, 'queued', { reason: 'contributor_terms' }); }
+        }
         // The chosen machine's slot, taken right before the send: another poller may have filled it since this tick read
         // who is placed, or be sending this very job. Either way the job waits queued for the next tick.
         if (placement.claim && !(await placement.claim(row, chosen, tick))) return note(row.id, 'queued', { reason: 'seat_taken' });

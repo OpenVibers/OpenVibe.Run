@@ -43,6 +43,12 @@ you turned the offer off), the enabled save is `409 run.contributor.changed` and
 document sent twice at once is saved once. When terms are enforced, Run uses only the machines you own at that
 moment. Terms saved before this check existed, and machines that have changed owners since, are left out, and an
 offer with none of your machines left is off. Saving terms records choices only: it does not publish an offer, place a request, turn on
-any production setting or move credits. Placement and payout enforcement are separate slices. Contributor terms
+any production setting or move credits. Payout enforcement is a separate slice.
+
+Job placement reads the terms when `RUN_CONTRIBUTOR_TERMS=on` (off by default). A community machine takes a job only
+while the terms in force of the person who owns it name that machine, the job's class among the `kinds`, and the hour
+now (UTC) inside one of the `hours`. Until Run can honour them, an `audience` other than `everyone` and a `price` above
+0 keep the machine out. The terms are read again right before the job is sent. When Run cannot read them, or Network
+cannot say whose machine it is, the job stays queued. Sessions do not read the terms yet. Contributor terms
 are included in the owner's account export as `contributor-terms.json` and deleted with the account by account
 deletion.
