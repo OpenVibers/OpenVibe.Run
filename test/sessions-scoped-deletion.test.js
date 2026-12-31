@@ -244,6 +244,10 @@ function fakeDesks() {
             assert.deepEqual([rec.complete, rec.held], [false, [{ session_id: s.id, reason: 'desk_cleanup' }]]);
             assert.equal(rec.erased.session_output_chunks, 1, 'the record names the erased output');
             assert.equal(await count('session_output_chunks', s.id), 0, 'its process output is erased already, not kept with the held row');
+            // A late write to the held row is refused: the erased output does not grow back after the deletion.
+            await assert.rejects(() => t.app.locals.sessions.appendOutput(s.id, 'stdout', 'printed after the deletion'),
+                (e) => e.status === 409 && e.code === 'run.session.output_ended');
+            assert.equal(await count('session_output_chunks', s.id), 0, 'nothing appended to the deleted session');
             assert.ok(desks.desktops.has(desk), 'the desk is still running on its machine');
             const row = await t.db.one('SELECT machine, desk, desk_cleanup_after FROM run_sessions WHERE id = $1', [s.id]);
             assert.ok(row.machine && row.desk && row.desk_cleanup_after != null, 'Run still knows the desk and will end it');

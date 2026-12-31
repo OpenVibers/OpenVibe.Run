@@ -12,4 +12,6 @@ CREATE TABLE IF NOT EXISTS session_output_chunks (
     data       text NOT NULL,
     created_at bigint NOT NULL
 );
-CREATE INDEX IF NOT EXISTS session_output_session_start ON session_output_chunks (session_id, start_byte);
+-- One chunk per offset: appends take the session row's lock (server/sessions/store.js appendOutput), and this index
+-- refuses a second chunk at an offset already written, so no two chunks ever overlap.
+CREATE UNIQUE INDEX IF NOT EXISTS session_output_session_start ON session_output_chunks (session_id, start_byte);

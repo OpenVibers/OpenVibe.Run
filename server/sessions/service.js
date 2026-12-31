@@ -1316,9 +1316,11 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const text = String(data == null ? '' : data);
         if (!text) return null;
         if (Buffer.byteLength(text, 'utf8') > OUTPUT_CHUNK_MAX_BYTES) throw new SessionError(422, 'run.session.output_too_large', `one chunk is at most ${OUTPUT_CHUNK_MAX_BYTES} bytes`);
-        const row = await store.get(db, id);
-        if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
-        return await store.appendOutput(db, id, stream, text, { capBytes: OUTPUT_CAP_BYTES, now });
+        // The store checks the session under its lock: an ended session (a deleted one is ended first) takes no output.
+        const out = await store.appendOutput(db, id, stream, text, { capBytes: OUTPUT_CAP_BYTES, now });
+        if (out && out.refused === 'not_found') throw new SessionError(404, 'run.session.not_found', 'no such session');
+        if (out && out.refused === 'ended') throw new SessionError(409, 'run.session.output_ended', 'the session has ended; it takes no more output');
+        return out;
     }
 
     /** Read from a byte offset: exactly the bytes after it, or `truncated` when retention already evicted them. */
