@@ -132,6 +132,8 @@ function loadConfig(env = process.env) {
             tickMs: Math.max(200, int(env.RUN_SESSION_TICK_MS, 2000)),
             maxOpen: Math.max(1, int(env.RUN_SESSIONS_PER_PERSON, 3)),
             leaseCheckMs: Math.max(1000, int(env.RUN_SESSION_LEASE_CHECK_MS, 30000)),
+            // Process output kept per session (item 125, server/sessions/store.js appendOutput): the oldest whole chunks go first.
+            outputCapBytes: Math.max(1024, bytes(env.RUN_SESSION_OUTPUT_CAP_BYTES, 1024 * 1024)),
         },
 
         dispatch: {

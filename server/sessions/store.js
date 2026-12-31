@@ -205,6 +205,86 @@ async function update(t, id, fields, expected = null) {
     return fromDb(row);
 }
 
-module.exports = { present, insert, get, lock, listOf, open, openCount, dueDeskCleanup, claimDeskCleanup, endDeskCleanup, retainDeskCleanup, update, noteCommand, newSessionId, deskOf, digestOf, deskSeconds };
+
+/** Session output ring (item 125): one byte stream per session. Append assigns the next offset; the
+ *  retained window is capped (oldest whole chunks evicted first) and reads report the retained base so a
+ *  lagging consumer learns it missed bytes (`truncated`) instead of silently skipping them.
+ *  → { startByte, nextByte, baseByte }, or { refused: 'not_found' | 'ended' } (nothing written). */
+async function appendOutput(db, sessionId, stream, data, { capBytes = 1048576, now = () => Date.now() } = {}) {
+    const text = String(data == null ? '' : data);
+    const byteLen = Buffer.byteLength(text, 'utf8');
+    if (!byteLen) return null;
+    return await db.tx(async (t) => {
+        // The session row's lock orders every append to one session: the next offset is read, the chunk written and
+        // the window trimmed by one append at a time, so two never take the same offset (the unique
+        // (session_id, start_byte) index refuses it besides). NO KEY UPDATE still lets rows that only reference the
+        // session be written meanwhile, and waits for (and is waited for by) the update that ends it: a session
+        // deletion ends it before it erases the output, so nothing is appended after that erase.
+        const session = await t.maybe('SELECT state FROM run_sessions WHERE id = $1 FOR NO KEY UPDATE', [sessionId]);
+        if (!session) return { refused: 'not_found' };
+        if (session.state === 'ended') return { refused: 'ended' };
+        const tail = await t.prepare('SELECT COALESCE(MAX(start_byte + byte_len), 0)::bigint AS next_byte FROM session_output_chunks WHERE session_id = ?').get(sessionId);
+        const startByte = Number(tail.next_byte) || 0;
+        await t.prepare('INSERT INTO session_output_chunks (session_id, stream, start_byte, byte_len, data, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+            .run(sessionId, stream, startByte, byteLen, text, now());
+        // Evict oldest whole chunks until the retained window fits the cap (never the just-written chunk).
+        const room = await t.prepare('SELECT COALESCE(SUM(byte_len), 0)::bigint AS total FROM session_output_chunks WHERE session_id = ?').get(sessionId);
+        let excess = Number(room.total) - capBytes;
+        if (excess > 0) {
+            const chunks = await t.prepare('SELECT id, byte_len FROM session_output_chunks WHERE session_id = ? ORDER BY start_byte ASC').all(sessionId);
+            const evict = [];
+            for (const c of chunks) {
+                if (excess <= 0) break;
+                if (c.id === chunks[chunks.length - 1].id) break;
+                evict.push(c.id); excess -= Number(c.byte_len);
+            }
+            if (evict.length) await t.prepare(`DELETE FROM session_output_chunks WHERE session_id = ? AND id IN (${evict.map(() => '?').join(', ')})`).run(sessionId, ...evict);
+        }
+        const span = await t.prepare('SELECT MIN(start_byte)::bigint AS base_byte, COALESCE(MAX(start_byte + byte_len), 0)::bigint AS next_byte FROM session_output_chunks WHERE session_id = ?').get(sessionId);
+        return { startByte, nextByte: Number(span.next_byte) || 0, baseByte: span.base_byte == null ? startByte : Number(span.base_byte) };
+    });
+}
+
+// A UTF-8 continuation byte (10xxxxxx): never the first byte of a character.
+const continues = (b) => (b & 0xc0) === 0x80;
+
+/** Read from a byte offset. A chunk holds whole characters, and a read cuts only between them: an offset inside a
+ *  character starts at the next one, and a limit inside one ends before it (or after it, when it is the first one,
+ *  so a read always moves on). `nextByte` is where the next read starts, never past `endByte`. */
+async function readOutput(db, sessionId, { fromByte = 0, limitBytes = 65536 } = {}) {
+    const from = Math.max(0, Math.trunc(Number(fromByte) || 0));
+    const limit = Math.max(1, Math.trunc(Number(limitBytes) || 0) || 65536);
+    const span = await db.prepare('SELECT MIN(start_byte)::bigint AS base_byte, COALESCE(MAX(start_byte + byte_len), 0)::bigint AS next_byte FROM session_output_chunks WHERE session_id = ?').get(sessionId);
+    const baseByte = span && span.base_byte != null ? Number(span.base_byte) : 0;
+    const endByte = span ? Number(span.next_byte) || 0 : 0;
+    const effFrom = Math.min(Math.max(from, baseByte), endByte);
+    // Only the chunks below endByte: one appended after the span was read waits for the next read.
+    const rows = effFrom < endByte
+        ? await db.prepare('SELECT stream, start_byte, byte_len, data FROM session_output_chunks WHERE session_id = ? AND start_byte + byte_len > ? AND start_byte < ? ORDER BY start_byte ASC').all(sessionId, effFrom, endByte)
+        : [];
+    const parts = [];
+    let taken = 0;
+    let cursor = effFrom;
+    for (const r of rows || []) {
+        if (taken >= limit) break;
+        const start = Number(r.start_byte);
+        const buf = Buffer.from(String(r.data), 'utf8');
+        let skip = Math.max(0, cursor - start);
+        while (skip < buf.length && continues(buf[skip])) skip++;
+        let end = Math.min(buf.length, skip + (limit - taken));
+        if (end < buf.length && continues(buf[end])) {
+            let back = end;
+            while (back > skip && continues(buf[back])) back--;
+            if (back > skip || taken) end = back;
+            else { while (end < buf.length && continues(buf[end])) end++; }
+        }
+        if (end > skip) { parts.push({ stream: r.stream, startByte: start + skip, text: buf.subarray(skip, end).toString('utf8') }); taken += end - skip; }
+        cursor = start + end;
+        if (end < buf.length) break;
+    }
+    return { chunks: parts, nextByte: cursor, baseByte, endByte, truncated: from < baseByte };
+}
+
+module.exports = { present, insert, get, lock, listOf, open, openCount, dueDeskCleanup, claimDeskCleanup, endDeskCleanup, retainDeskCleanup, update, noteCommand, newSessionId, deskOf, digestOf, deskSeconds, appendOutput, readOutput };
 
 module.exports.maintenance = { ttlDeadline, idleDeadline, deskDeadline, dueExpiry, dueLease, noteLeaseCheck };
