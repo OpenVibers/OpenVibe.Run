@@ -10,7 +10,7 @@ function computeRouter({broker,config}) {
  const KINDS=['linux','browser','code','function','desktop','gpu'];
  r.options('/compute/offers',(req,res)=>res.set({'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET','Access-Control-Max-Age':'86400'}).sendStatus(204));
  r.get('/compute/offers',wrap(async(req,res)=>{
-  res.set({'Access-Control-Allow-Origin':'*','Cache-Control':'public, max-age=60'});
+  res.set({'Access-Control-Allow-Origin':'*','Cache-Control':config.dispatch?.contributorTerms?'no-store':'public, max-age=60'});
   const kind=String(req.query.kind || 'linux');
   if(!KINDS.includes(kind))return res.status(400).json({error:{code:'run.compute.kind',message:`kind is one of ${KINDS.join(', ')}`}});
   const num=(v)=>v==null || v===''?null:Number(v);

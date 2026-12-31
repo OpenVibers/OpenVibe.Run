@@ -49,6 +49,8 @@ Job placement reads the terms when `RUN_CONTRIBUTOR_TERMS=on` (off by default). 
 while the terms in force of the person who owns it name that machine, the job's class among the `kinds`, and the hour
 now (UTC) inside one of the `hours`. Until Run can honour them, an `audience` other than `everyone` and a `price` above
 0 keep the machine out. The terms are read again right before the job is sent. When Run cannot read them, or Network
-cannot say whose machine it is, the job stays queued. Sessions do not read the terms yet. Contributor terms
+cannot say whose machine it is, the job stays queued. Under that same switch, the public compute counts, pool capacity for a wait and the desk-host
+list check community offers for the requested kind. A new pin to a machine not offered for its job is refused
+before a job is created; a pin already queued still waits. This does not change session leases. Contributor terms
 are included in the owner's account export as `contributor-terms.json` and deleted with the account by account
 deletion.
