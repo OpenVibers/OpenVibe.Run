@@ -294,7 +294,9 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   queued until an offer appears or its `ttl_ms` ends it `expired` with `run.job.unplaceable`. Offers are cached for `RUN_OFFERS_TTL_MS`; a Network that does not answer
   is retried, never a reason to fail a job. With `RUN_INTERACTIVE_RESERVE_SLOTS` (0, off, by default) a background or bulk job
   leaves that many of a machine's free worker slots to interactive, realtime and critical jobs and waits queued
-  instead; a machine Run knows only one slot of is never held back from anyone.
+  instead; a machine Run knows only one slot of is never held back from anyone. With `RUN_CONTRIBUTOR_TERMS=on` (off by
+  default) a community machine takes a job only while its contributor's terms offer it
+  ([docs/contributor-terms.md](docs/contributor-terms.md)), read again right before the send.
 
 ## A person's own creation workflows
 

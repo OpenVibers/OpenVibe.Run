@@ -39,6 +39,15 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Added
 
+- Contributor terms decide which community machines take a job (follow-up of plan new 339), off unless
+  `RUN_CONTRIBUTOR_TERMS=on`. On, a job goes to a community machine only while a person's terms in force
+  (`contributors.inForce()`, the machines they own now) name that machine, the job's class among the kinds and the
+  hour now (UTC) inside one of their windows. Terms Run cannot honour yet keep the machine out: an audience other
+  than everyone and a price above 0. No terms means no. The terms are read when the job is chosen and again, afresh,
+  right before the send, so an offer turned off or a machine that changed hands while the job waited is never sent
+  to. A job pinned to such a machine waits queued. A read that fails, whether Run's own or Network's list of whose
+  machine is whose, keeps the job queued and never sends it on a guess. Sessions and the compute autoscaler do not
+  read the terms yet.
 - Which machines would lend you a desk, and for how much: `GET /api/v1/me/desk-hosts?kind=browser|desktop` lists the
   hosts a new session of that kind would go to now (your own machines lending it, official hosts, community hosts if
   you chose them), each with its name, class, room yes or no and the most an hour costs you there (`hour_nano`, the
