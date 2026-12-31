@@ -8,11 +8,11 @@
   "port": 4920,
   "domain": "openvibe.run",
   "contracts": "openvibe-contracts v0.521.0",
-  "sdk": "openvibe-sdk v0.265.0",
+  "sdk": "openvibe-sdk v0.266.0",
   "shared": "openvibe-shared v4.587.0",
   "packages": [
     "openvibe-contracts v0.521.0",
-    "openvibe-sdk v0.265.0",
+    "openvibe-sdk v0.266.0",
     "openvibe-shared v4.587.0"
   ],
   "capabilities": [
