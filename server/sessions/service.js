@@ -30,11 +30,14 @@ const { createDrain } = require('../drain');
 const { parseOrigins } = require('./origins');
 const curtain = require('./curtain');
 const usage = require('../jobs/usage');
+const erasedSubjects = require('../jobs/erased-subjects');
 const { TABLE: EVENTS_TABLE, ACTOR } = require('../events/outbox');
 
 const TRUST_ORDER = ['user-owned', 'first-party', 'partner', 'community'];
 // Official desk hosts by default; community ones only for a person who chose them (12-13, server/placement-choices.js).
 const DEFAULT_TRUST = ['first-party'];
+// The only hosts a saved profile's raw session storage may reach (and the only ones whose session storage is saved).
+const PROFILE_SESSION_TRUST = ['user-owned', 'first-party'];
 const STARTING_STALE_MS = 60_000;
 const DESK_CLEANUP_RETRY_MS = 60_000;
 // A desk that will not close is tried this many times, each wait twice the last (1, 2, 4, 8, 15 min), then given up:
@@ -96,6 +99,66 @@ function frameOf(f) {
     return out;
 }
 
+/** A run.session.* event for the row, in the caller's transaction t (one row per session and event). */
+async function sessionEvent(t, outbox, row, event, at) {
+    const payload = store.present(row, at, { cleanup: false });   // an event is kept: no note that soon goes stale
+    contracts.assertValid(`${event}@1`, payload);
+    const prepared = outbox.events.prepare({
+        event_type: event, version: 1, source: 'run', actor: ACTOR, timestamp: new Date(at).toISOString(),
+        subject: { type: 'session', id: row.id }, visibility: 'internal', priority: 'low', payload,
+    }, { now: at });
+    contracts.assertValid('events.event-envelope@1', prepared);
+    await t.maybe(`INSERT INTO ${EVENTS_TABLE} (event_id, envelope, created_at) VALUES ($1, $2, $3) ON CONFLICT (event_id) DO NOTHING RETURNING id`,
+        [`run:${row.id}:${event}`, JSON.stringify(prepared), at]);
+}
+
+/** Queue the session's desk time not yet metered at `at`: whole minutes, with `final` the remainder too. → minutes metered */
+async function meterSession(t, row, at, { final = false } = {}) {
+    if (row.started_at == null || !row.machine) return row.metered_minutes || 0;
+    const secs = store.deskSeconds(row, at);
+    const whole = Math.floor(secs / 60);
+    const readings = [];
+    const one = (n, quantity) => {
+        const key = `run:${row.id}:${n}`;
+        return { id: key, idempotency_key: key, service: usage.SERVICE, operation: row.kind === 'desktop' ? OPERATION_DESKTOP : OPERATION, unit: 's', quantity,
+            at: new Date(row.started_at + n * 60_000).toISOString(), source: SOURCE, subject: row.owner, node: row.machine };
+    };
+    for (let n = row.metered_minutes || 0; n < whole; n++) readings.push(one(n, 60));
+    let metered = Math.max(row.metered_minutes || 0, whole);
+    const rest = Math.round((secs - whole * 60) * 10) / 10;
+    if (final && rest > 0 && metered === whole) { readings.push(one(whole, rest)); metered = whole + 1; }
+    if (readings.length) await usage.enqueue(t, readings, at);
+    return metered;
+}
+
+/**
+ * Inside the account erasure's transaction (server/account-data.js): every open session of these owners ends now, as
+ * finish() ends one, without saving its sign-ins (they leave with the account). Its last desk time is metered and
+ * run.session.ended written with it (`outbox` given). A desk Bot may hold is left to the desk cleanup lane, due at
+ * once (a start once it is stale, as finish() waits for one), which ends it on its machine; a placement or a start that
+ * read the row before this finds it ended and gives its desk back (store.update's guard, startLeasedDesk()). Billing
+ * then settles or releases a desktop's hold from the ended row (billing.js settleDue), and no lane places, extends,
+ * meters or saves it any more. → rows ended
+ */
+async function endOpenOf(t, owners, at, { outbox = null, detail = 'its account was deleted' } = {}) {
+    const open = await t.many("SELECT id FROM run_sessions WHERE owner = ANY($1::text[]) AND state <> 'ended' ORDER BY created_at, id", [owners]);
+    let n = 0;
+    for (const { id } of open) {
+        const fresh = await store.lock(t, id);
+        if (!fresh || fresh.state === 'ended') continue;
+        const ended = { ...fresh, state: 'ended', ended_at: at, end_reason: 'ended', end_detail: detail };
+        const metered = await meterSession(t, ended, at, { final: true });
+        const saved = await store.update(t, id, { state: 'ended', ended_at: at, end_reason: 'ended', end_detail: detail, metered_minutes: metered,
+            // As finishLocked(): a start Bot may have taken without answering yet is cleaned up once it is stale.
+            desk_cleanup_after: fresh.machine && fresh.desk ? (fresh.state === 'starting' ? at + STARTING_STALE_MS : at) : (fresh.desk_cleanup_after ?? null), updated_at: at,
+            ...(fresh.restore_profile_digest != null ? { restore_profile_digest: null } : {}) }, fresh);
+        if (!saved) continue;
+        if (outbox) await sessionEvent(t, outbox, saved, 'run.session.ended', at);
+        n++;
+    }
+    return n;
+}
+
 class SessionError extends Error {
     constructor(status, code, detail) { super(detail || code); this.status = status; this.code = code; this.detail = detail; }
 }
@@ -104,6 +167,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     const placementChoices = choices || require('../placement-choices').createPlacementChoices({ db, now });
     const money = billing || require('./billing').createDesktopBilling({ config, db, now, log });
     const profiles = require('./profiles').createProfiles({ config, db, now, log });
+    const categories = require('./profile-categories');
     const cfg = config.sessions || {};
     const tickMs = cfg.tickMs || 2000;
     const leaseCheckMs = cfg.leaseCheckMs || 30_000;
@@ -126,36 +190,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
 
     const bare = (owner) => String(owner).replace(/^user:/, '');
 
-    // ── events and usage, inside the caller's transaction ─────────────────────────────────────────────────────
-    async function emit(t, row, event) {
-        const payload = store.present(row, now(), { cleanup: false });   // an event is kept: no note that soon goes stale
-        contracts.assertValid(`${event}@1`, payload);
-        const prepared = outbox.events.prepare({
-            event_type: event, version: 1, source: 'run', actor: ACTOR, timestamp: new Date(now()).toISOString(),
-            subject: { type: 'session', id: row.id }, visibility: 'internal', priority: 'low', payload,
-        }, { now: now() });
-        contracts.assertValid('events.event-envelope@1', prepared);
-        await t.maybe(`INSERT INTO ${EVENTS_TABLE} (event_id, envelope, created_at) VALUES ($1, $2, $3) ON CONFLICT (event_id) DO NOTHING RETURNING id`,
-            [`run:${row.id}:${event}`, JSON.stringify(prepared), now()]);
-    }
+    // ── events and usage, inside the caller's transaction (sessionEvent and meterSession below) ────────────────
+    const emit = (t, row, event) => sessionEvent(t, outbox, row, event, now());
     /** Queue the desk time not yet metered: whole minutes, and with `final` the remainder too. → minutes now metered */
-    async function meter(t, row, { final = false } = {}) {
-        if (row.started_at == null || !row.machine) return row.metered_minutes || 0;
-        const secs = store.deskSeconds(row, now());
-        const whole = Math.floor(secs / 60);
-        const readings = [];
-        const one = (n, quantity) => {
-            const key = `run:${row.id}:${n}`;
-            return { id: key, idempotency_key: key, service: usage.SERVICE, operation: row.kind === 'desktop' ? OPERATION_DESKTOP : OPERATION, unit: 's', quantity,
-                at: new Date(row.started_at + n * 60_000).toISOString(), source: SOURCE, subject: row.owner, node: row.machine };
-        };
-        for (let n = row.metered_minutes || 0; n < whole; n++) readings.push(one(n, 60));
-        let metered = Math.max(row.metered_minutes || 0, whole);
-        const rest = Math.round((secs - whole * 60) * 10) / 10;
-        if (final && rest > 0 && metered === whole) { readings.push(one(whole, rest)); metered = whole + 1; }
-        if (readings.length) await usage.enqueue(t, readings, now());
-        return metered;
-    }
+    const meter = (t, row, opts) => meterSession(t, row, now(), opts);
 
     // ── create, act, finish ───────────────────────────────────────────────────────────────────────────────────
     /** A new session is an admission: pending in the drain (server/drain.js) until its row is written or refused. */
@@ -226,6 +264,11 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         let out;
         try {
             out = await db.tx(async (t) => {
+                // A person whose account was erased in the last two hours gets no new session: their sign-in Network signed
+                // before the deletion is still within its lifetime, and a service naming them is not checked with
+                // Network at all. The mark's shared lock is held until this row commits, so an erasure either ends the
+                // row written here (endOpenOf) or runs first and this insert is refused (server/jobs/erased-subjects.js).
+                if (await erasedSubjects.erased(t, owner)) throw new SessionError(403, 'run.session.account_deleted', 'the person this session is for has deleted their account');
                 const made = await store.insert(t, row);
                 // While Run drains (server/drain.js) a new session is refused here, in the transaction that wrote its row and
                 // after the insert settled, so a drain that began while anything above awaited rolls the row back. A key
@@ -286,7 +329,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         let closeFailed = false;
         if (release && running && row.machine && row.desk && desks.enabled) {
             if (row.actor_id && save) {
-                try { await saveProfile(row, true); } catch { detail = 'The last sign-in changes could not be saved; the earlier saved copy is kept.'; }
+                try { const note = categories.notice(await saveProfile(row, true)); if (note) detail = detail ? `${detail}. ${note}` : note; } catch { detail = 'The last sign-in changes could not be saved; the earlier saved copy is kept.'; }
             }
             closeFailed = !await releaseDesk(row);
         }
@@ -456,6 +499,11 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const v = contracts.validate('run.session-control-request@1', cmd);
         if (!v.valid) throw new SessionError(422, 'run.session.invalid', `invalid command: ${(v.errors && v.errors[0] && v.errors[0].message) || 'bad value'}`.slice(0, 300));
         if (cmd.kind === 'browser' && ['active_origin', 'blind_fill'].includes(cmd.value && cmd.value.action)) throw new SessionError(403, 'run.fill.internal_action', 'this browser action is available only through the blind sign-in flow');
+        // Saved sign-in profiles (raw cookies/storage) never travel in an ordinary controller reply: export/import/
+        // sign-out run only on the internal service path (profileCommand), never via act. Bot carries profile_* for Run
+        // on any leased desk, so through this route a guest or an AI holding control would receive the owner's live
+        // cookies and site storage, or replace them: every profile_* action is refused, for every caller.
+        if (cmd.kind === 'browser' && /^profile_/.test(String(cmd.value && cmd.value.action))) throw new SessionError(403, 'run.fill.internal_action', 'saved sign-ins are handled only through the internal session service');
         if (cmd.kind === 'browser' && Object.hasOwn(cmd.value, 'origins')) throw new SessionError(422, 'run.session.invalid', 'The task origins were fixed when the session was created.');
         if (cmd.kind === 'browser' && row.kind === 'desktop') throw new SessionError(422, 'run.session.kind_mismatch', 'a desktop is used with screen and input: its browser is a window on it');
         const id = cmd.id || `c-${now().toString(36)}`;
@@ -496,17 +544,81 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!result || result.result !== 'ack') throw new SessionError(502, 'run.profile.unavailable', 'This computer could not save its sign-ins.');
         return result.data;
     }
-    async function saveProfile(row, locked = false) {
-        if (!row.actor_id) return;
-        if (!locked) return profiles.lock(row.owner, row.actor_id, () => saveProfile(row, true));
+    // Saves the computer's export into the Actor's saved copy and answers what was kept and what did not fit
+    // (profile-categories.js). The earlier copy is never replaced by a missing or malformed export, or when it cannot
+    // be read: it may hold what this export leaves out. `drop: false` (the background refresh, a read of the sites, a
+    // sign-out) writes nothing rather than give up earlier data for room; only the owner's Save and the end save do,
+    // and say so. Nothing saved is never answered as saved: a computer that keeps no sign-ins, or is not running
+    // (closed before this save took its turn, or still opening its saved copy), is a 409.
+    async function saveProfile(row, locked = false, { drop = true } = {}) {
+        if (!row.actor_id) throw new SessionError(409, 'run.profile.none', 'This computer does not keep sign-ins.');
+        if (!locked) return profiles.lock(row.owner, row.actor_id, () => saveProfile(row, true, { drop }));
         const fresh = await store.get(db, row.id);
-        if (!fresh || fresh.state === 'ended') return;
-        await profiles.write(row.owner, row.actor_id, await profileCommand(fresh, 'profile_export'));
+        if (!fresh || fresh.state !== 'running') throw new SessionError(409, 'run.session.not_running', fresh && fresh.state !== 'ended' ? 'The computer is still opening; its sign-ins were not saved.' : 'The computer closed before its sign-ins were saved.');
+        const unreadable = () => { throw new SessionError(503, 'run.profile.unavailable', 'The saved sign-ins could not be read, so they were not replaced.'); };
+        // Session storage is taken from this export only when this session's restore was given it and confirmed it
+        // (a trusted, profile-capable host, restoreProfile / profiles.hold); from any other computer it is not saved
+        // and the last good copy stays, as profiles.write's merge keeps it.
+        const held = await profiles.readHeld(row.owner, row.actor_id).catch(unreadable);
+        const takesSession = Boolean(held && held.session === fresh.id && held.session_storage === true);
+        const exported = categories.readExport(await profileCommand(fresh, 'profile_export'), { takesSession });
+        if (!exported) throw new SessionError(502, 'run.profile.unavailable', 'This computer did not return its sign-ins in full; the earlier saved copy is kept.');
+        const saved = await profiles.read(row.owner, row.actor_id).catch(unreadable);
+        const { profile, report } = categories.mergeExport(saved, exported);
+        if (!drop && report.dropped.length) throw Object.assign(new SessionError(409, 'run.profile.too_large', 'Saving now would drop earlier saved data; it is saved when the computer closes.'), { wouldDrop: report.dropped });
+        await profiles.write(row.owner, row.actor_id, profile, { session: fresh.id });
+        return report;
     }
+    // Raw session storage goes only to a trusted host that says it can restore it (its private restore): the
+    // owner's own machine or an OpenVibe host, never a partner, rented or community one, whichever way the
+    // desk was placed (ordinary, pooled or recovered). Anything else gets the cookie/local core alone.
+    async function sessionStorageHost(row) {
+        if (!PROFILE_SESSION_TRUST.includes(row.trust)) return false;
+        let hosts;
+        try { hosts = await hostsFor(bare(row.owner), row.kind); } catch { return false; }
+        const h = (hosts || []).find((x) => x && x.machine_id === row.machine);
+        return Boolean(h && PROFILE_SESSION_TRUST.includes(h.trust) && h.profile_session_storage === true);
+    }
+    // Restore the saved copy on a starting desk and record what was not confirmed, so the session reports it
+    // and its saves keep the last good copy for it (profiles.hold/merge). Returns the notes for the placement.
+    // `saved` is the one copy the caller read (and checked against a snapshot's digest): the import sends exactly it.
+    async function restoreProfile(row, saved) {
+        const capable = await sessionStorageHost(row);
+        const data = await profileCommand(row, 'profile_import', { profile: capable ? saved : profiles.core(saved) }, startingFence(row));
+        const reply = data && typeof data === 'object' ? data : {};
+        const sites = (v) => (Array.isArray(v) ? [...new Set(v.map(profiles.originKey).filter(Boolean))] : []);
+        const omitted = sites(reply.omitted_origins), pending = sites(reply.pending_origins).filter((o) => !omitted.includes(o));
+        const listed = omitted.length || pending.length;
+        const confirmed = reply.done === true && !listed;
+        const unconfirmed = !confirmed && !listed;
+        // An unconfirmed (older or unsupported) restore holds every saved site; a partial one the sites it named.
+        const everySite = [...saved.origins, ...(Array.isArray(saved.session_origins) ? saved.session_origins : [])].map((o) => o && o.origin);
+        await profiles.hold(row.owner, row.actor_id, row.id, { session_storage: capable && !unconfirmed, origins: unconfirmed ? everySite : [...omitted, ...pending] });
+        const notes = [];
+        const n = (k, one) => `${k} saved site${k === 1 ? '' : 's'} ${one}`;
+        if (!capable && profiles.carriesSession(saved)) notes.push('Saved session storage was not sent: this computer cannot restore it safely. The saved copy is kept.');
+        if (unconfirmed) notes.push('This computer did not confirm restoring the saved sign-ins; the saved copy is kept unchanged.');
+        else if (listed) notes.push(`${[omitted.length ? n(omitted.length, 'could not be restored') : null, pending.length ? n(pending.length, 'restore when first opened') : null].filter(Boolean).join('; ')}; their saved copies are kept unchanged.`);
+        if (notes.length) log.warn(`[Run] session ${row.id}: saved sign-ins restored only in part (${omitted.length} omitted, ${pending.length} pending${unconfirmed ? ', unconfirmed' : ''}${!capable && profiles.carriesSession(saved) ? ', session storage withheld' : ''})`);
+        return notes;
+    }
+    // `unsaved` in an answer: the open computer's latest changes are not in the saved copy, and why.
+    const unsavedOf = (e) => ({ reason: e && e.status && e.code ? e.message : 'The computer’s latest changes could not be saved.', ...(e && e.wouldDrop ? { would_drop: e.wouldDrop } : {}) });
+    // Reading the sites never gives up saved data, and always shows what is saved: a save that would not fit, or a
+    // computer that does not answer with a usable export, leaves the copy as it is and says so.
     async function profileSites(owner, actorId) {
         const row = await db.maybe("SELECT * FROM run_sessions WHERE owner=$1 AND actor_id=$2 AND state='running'", [owner, actorId]);
-        if (row) await saveProfile(row);
-        return { sites: await profiles.sites(owner, actorId) };
+        let saved = null, unsaved = null;
+        if (row) {
+            try { saved = await saveProfile(row, false, { drop: false }); }
+            catch (e) {
+                // A person whose account was erased meanwhile is refused, as every save of theirs is (profiles.js).
+                if (!(e && e.status && e.code) || e.code === 'run.session.account_deleted') throw e;
+                if (e.code !== 'run.session.not_running') unsaved = unsavedOf(e); // it closed meanwhile: the copy is what is saved
+            }
+        }
+        const copy = await profiles.read(owner, actorId);
+        return { sites: categories.sitesOf(copy), ...categories.notes(saved || categories.retained(copy)), ...(unsaved ? { unsaved } : {}) };
     }
     async function signOut(owner, actorId, site) {
         if (!/^[a-z0-9.-]{1,253}$/.test(site || '')) throw new SessionError(422, 'run.profile.invalid', 'Choose a site.');
@@ -514,9 +626,17 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         return profiles.lock(owner, actorId, async t => {
             const row = await t.maybe("SELECT * FROM run_sessions WHERE owner=$1 AND actor_id=$2 AND state<>'ended' FOR UPDATE", [owner, actorId]);
             if (row && row.state !== 'running') throw new SessionError(409, 'run.profile.busy', 'Wait for the computer to open.');
-            if (row) { await profileCommand(row, 'profile_sign_out', { site }); await saveProfile(row, true); }
+            let unsaved = null;
+            if (row) {
+                await profileCommand(row, 'profile_sign_out', { site });
+                // The computer has signed out, so the saved copy loses the site whatever the refresh of the rest does.
+                // The refresh runs in a savepoint: its failure is reported, never allowed to undo the sign-out.
+                try { await t.tx(() => saveProfile(row, true, { drop: false })); }
+                catch (e) { unsaved = unsavedOf(e); if (!(e && e.status && e.code)) log.warn(`[Run] session ${row.id}: saved sign-ins were not refreshed after a sign-out`); }
+            }
             await profiles.forget(owner, actorId, site);
-            return { sites: await profiles.sites(owner, actorId) };
+            const copy = await profiles.read(owner, actorId);
+            return { sites: categories.sitesOf(copy), ...categories.notes(categories.retained(copy)), ...(unsaved ? { unsaved } : {}) };
         });
     }
 
@@ -680,8 +800,13 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         if (!row) throw new SessionError(404, 'run.session.not_found', 'no such session');
         if (row.actor_id && !profiles.enabled) throw new SessionError(503, 'run.snapshot.unavailable', SNAPSHOT_UNAVAILABLE);
         const fresh = await store.get(db, row.id);
-        if (!fresh) throw new SessionError(404, 'run.session.not_found', 'no such session');
-        if (fresh.actor_id && fresh.state === 'running') await saveProfile(fresh);
+        // A row an account erasure kept for its money or its desk (erased_at, server/account-data.js) is no longer the
+        // person's session: nothing about them is captured from it, as when the erasure removed the row (404).
+        if (!fresh || fresh.erased_at != null) throw new SessionError(404, 'run.session.not_found', 'no such session');
+        // A computer that closed meanwhile has had its end save; the snapshot is taken from the saved copy.
+        if (fresh.actor_id && fresh.state === 'running') {
+            try { await saveProfile(fresh); } catch (e) { if (e.code !== 'run.session.not_running') throw e; }
+        }
         const prof = fresh.actor_id ? await db.maybe('SELECT updated_at FROM run_actor_profiles WHERE owner = $1 AND actor_id = $2', [fresh.owner, fresh.actor_id]) : null;
         // A snapshot whose sign-ins could not be read can never be verified at restore (every restore would be
         // a 409), so a failed read fails the capture before anything is stored.
@@ -694,18 +819,24 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         const tl = await db.maybe('SELECT MAX(id) AS max FROM run_session_actions WHERE session_id = $1', [fresh.id]);
         const id = `snap_${require('openvibe-contracts').ids.ulid()}`;
         const at = now();
-        // The session may have been erased (scoped deletion, account erasure) since it was read above. The
-        // cascading foreign key (migrations/0049) refuses a snapshot whose session is gone, also when the delete
-        // commits while this insert runs, so the capture is a 404 and leaves nothing of the erased session behind.
-        let made = true;
-        try {
-            await db.query(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, actor_id, width, height, ttl_s, idle_s, requirements, machine_asked, compute_pool, machine_id, desk, profile_updated_at, timeline_last_id, task_origins, created_at, profile_digest, compute_strategy)
+        // The session may have been erased (scoped deletion, account erasure) since it was read above. The insert
+        // runs under the erasure mark's shared lock (server/jobs/erased-subjects.js) with the session row held: an
+        // account erasure that took the lock first has committed its mark and erased_at, so the capture is a 404;
+        // one that waits deletes the person's snapshots again once it holds the lock (server/account-data.js), so
+        // what this wrote goes too. A session row deleted meanwhile (scoped deletion) is not found here, and the
+        // cascading foreign key (migrations/0049) takes its snapshots with it.
+        const made = await db.tx(async (t) => {
+            if (await erasedSubjects.erased(t, fresh.owner)) return false;
+            const live = await t.maybe('SELECT owner, erased_at FROM run_sessions WHERE id = $1 FOR SHARE', [fresh.id]);
+            if (!live || live.owner !== fresh.owner || live.erased_at != null) return false;
+            await t.exec(`INSERT INTO run_session_snapshots (id, session_id, owner, kind, template, actor_id, width, height, ttl_s, idle_s, requirements, machine_asked, compute_pool, machine_id, desk, profile_updated_at, timeline_last_id, task_origins, created_at, profile_digest, compute_strategy)
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
             [id, fresh.id, fresh.owner, fresh.kind, fresh.template || 'browser', fresh.actor_id || null, Number(fresh.width), Number(fresh.height), Number(fresh.ttl_s), Number(fresh.idle_s),
              fresh.requirements ? JSON.stringify(fresh.requirements) : null, fresh.machine_asked || null, fresh.compute_pool || null, fresh.machine || null, fresh.desk || null,
              prof ? Number(prof.updated_at) : null, tl && tl.max != null ? Number(tl.max) : null,
              fresh.task_origins != null ? JSON.stringify(fresh.task_origins) : null, at, profileDigest, fresh.compute_strategy || null]);
-        } catch (e) { if (e.code === '23503') made = false; else throw e; }
+            return true;
+        });
         if (!made) throw new SessionError(404, 'run.session.not_found', 'no such session');
         return presentSnapshot(await db.maybe('SELECT * FROM run_session_snapshots WHERE id = $1', [id]));
     }
@@ -940,6 +1071,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     // Both a lease reply and recovery of a stale start must still own the exact placement.
     // Never send a start event for an ended session or hold a transaction open across Bot calls.
     async function startLeasedDesk(row, recovering = false) {
+        let notes = [];
         if (row.actor_id) {
             const current = await store.get(db, row.id);
             if (!current || current.state === 'ended') { await releaseDesk(row); return current; }
@@ -951,7 +1083,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
                 if (current.restore_profile_digest != null && digestProfile(profile) !== current.restore_profile_digest) {
                     return finish(current, 'unplaceable', 'Saved sign-ins changed since this snapshot; take a new snapshot instead of restoring this one.', { expectedPlacement: current });
                 }
-                await profileCommand(current, 'profile_import', { profile }, startingFence(current));
+                notes = await restoreProfile(current, profile);
             } catch (e) {
                 if (e.code === 'run.session.not_running') {
                     const fresh = await store.get(db, row.id);
@@ -964,7 +1096,8 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
         }
         const started = await db.tx(async (t) => {
             const saved = await store.update(t, row.id, { state: 'running', started_at: row.started_at || now(), last_used_at: now(), lease_checked_at: now(), updated_at: now(),
-                ...(row.restore_profile_digest != null ? { restore_profile_digest: null } : {}) }, row);
+                ...(row.restore_profile_digest != null ? { restore_profile_digest: null } : {}),
+                ...(notes.length ? { reasons: [...notes, ...(Array.isArray(row.reasons) ? row.reasons : []).filter((r) => !notes.includes(r))].slice(0, 7) } : {}) }, row);
             if (saved) await emit(t, saved, 'run.session.started');
             return saved;
         });
@@ -1070,7 +1203,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
             // Count failed checks as attempts too: a failing host must not keep
             // occupying the head of the renewal lane while healthy desks wait.
             const stillRunning = await noteLeaseCheck(db, row.id, now());
-            if (stillRunning && lease && row.actor_id) await saveProfile(row).catch(() => log.warn('[Run] saved sign-ins could not be refreshed'));
+            if (stillRunning && lease && row.actor_id) await saveProfile(row, false, { drop: false }).catch((e) => { if (e.code !== 'run.session.not_running') log.warn('[Run] saved sign-ins could not be refreshed'); });
         })).catch(warn('renewal')).finally(() => { renewing = null; });
         return Promise.all([expiring, renewing]).then(([a, b]) => a + b);
     }
@@ -1219,4 +1352,4 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     };
 }
 
-module.exports = { createSessions, SessionError, frameOf, OPERATION, OPERATION_DESKTOP, SOURCE };
+module.exports = { createSessions, SessionError, frameOf, endOpenOf, meterSession, OPERATION, OPERATION_DESKTOP, SOURCE };

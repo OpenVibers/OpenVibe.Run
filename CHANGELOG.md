@@ -6,6 +6,31 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Fixed
 
+- The job poller reads who is placed and running once a tick, not once per waiting job (711,940 reads of 27 ms since
+  mid-November): the tick's jobs share that list, and each slot the tick takes is added to it. Right before a send,
+  Run reads only the chosen machine again and claims its slot under a lock for that machine, so two pollers (two Run
+  processes) never fill a machine past its free slots, and never both send the same job, which used to make the
+  slower one stop it on Bot. Every send claims its job, also one to a machine that states no worker slots or to the
+  managed-browser provider, where both pollers still sent the same job.
+- Daytona's computers, which OpenVibe.Exchange prices by the core since 2026-12-29 (`daytona-us-1core-2gb`,
+  `daytona-eu-1core-2gb`), quote again: at the row's own price for 1 core and 2 GB, asking Daytona's API for 1 vCPU
+  and 2 GiB, what a core always holds, and saying so in the quote. A host whose `price_id` still names a retired id
+  (`daytona-us-2x4`, `daytona-eu-2x4`) is told the id to choose instead, quote-only, instead of finding nothing.
+- When a person deletes their account, their queued jobs end `cancelled` in the erasure and lose their arguments,
+  input refs included, so none is sent after they are gone; a start wait holding one ends too, and each writes its
+  `run.job.cancelled` (and the agent step's end) and ends its stream. A job submitted for them in the two hours after,
+  under a delegation Run cached before the erasure, is refused instead of queued under their id, and so is a session
+  opened for them (with the sign-in they had before, or by a service naming them); a queued job the poller had read
+  before the erasure is checked again right before its send, and not sent. Their open sessions
+  and desktops end in the erasure, so none is placed, extended, metered or saved afterwards; a desktop whose money
+  Billing has not settled yet, or whose desk is still being closed, keeps only its row's money and desk record, so its
+  minutes are charged and its hold given back, and the deleted accounts' sweep removes that row once both are done;
+  one whose settle Billing left unresolved keeps its row and Billing's answer for good, and a row kept only for its
+  money names no one. A placed job of theirs that its node refuses is not queued again for another node, but ends
+  cancelled; a job of theirs placed or running at the erasure now mirrors its start and ends with its event (its
+  requester reads `system:deleted`), and the project's job list stays readable. No sign-in of theirs is saved after the
+  erasure, not by a save that was under way, nor by a sign-out with their old sign-in; and no snapshot of a session row
+  the erasure kept is taken (404), nor kept from a capture that was under way.
 - Job polling rotates through bounded queued and active batches so older unplaceable or running jobs cannot hide
   later jobs. Output cursors, delivered cancels and consecutive missing-job counts survive between pages.
 - Large job-output bursts are split into complete Unicode-safe stream events instead of losing everything after

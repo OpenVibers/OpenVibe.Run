@@ -386,6 +386,74 @@ async function main() {
             } finally { bot.devices.delete(OTHER_DEVICE); }
         });
 
+        await check("a placed job whose person was erased is not queued again when its node refuses it: it ends cancelled, never sent elsewhere", async () => {
+            t.setOffers([offer()]);
+            const project = PROJECT();
+            const ada = ids.newId('user');
+            const job = await submit({ args: { prompt: 'what Ada asked' } }, { project });
+            // Set-up: the job is Ada's own (a service submitted it for her), and Bot took it.
+            await t.db.exec('UPDATE run_jobs SET requester = $2 WHERE id = $1', [job.id, `user:${ada}`]);
+            await t.dispatch.poll();
+            assert.strictEqual(await t.db.value('SELECT state FROM run_jobs WHERE id = $1', [job.id]), 'placed', 'set-up: placed');
+            const { events, stream, outbox } = t.app.locals;
+            await require('../server/account-data').create({ db: t.db, log: { log() {}, warn() {}, error() {} }, events, stream, outbox }).erase([ada]);
+            assert.strictEqual(await t.db.value('SELECT requester FROM run_jobs WHERE id = $1', [job.id]), 'user:deleted', 'set-up: tombstoned, still placed');
+            // The node refuses it before it starts; another node is free.
+            const raw = bot.jobs.get(job.id);
+            raw.state = 'failed'; raw.fault_code = 'not_ready'; raw.fault_detail = 'worker busy'; raw.started_ms = null;
+            raw.exit_reason = null; raw.finished_at = Date.now(); raw.updated_at = Date.now(); raw.nacked_by = [DEVICE];
+            bot.devices.set(OTHER_DEVICE, { classes: ['function'] });
+            t.setOffers([offer({ offer_id: 'off_other', node_id: OTHER_DEVICE })]);
+            const sends = () => bot.callsOf('POST', '/api/v1/jobs').filter((c) => c.body && c.body.job && c.body.job.id === job.id).length;
+            const before = sends();
+            try {
+                await t.dispatch.poll();
+                await t.dispatch.poll();
+            } finally { bot.devices.delete(OTHER_DEVICE); t.setOffers([offer()]); }
+            assert.strictEqual(sends(), before, 'never sent again, nor its prompt');
+            const row = await t.db.maybe('SELECT state, node_id, usage_read, wall_ms FROM run_jobs WHERE id = $1', [job.id]);
+            assert.strictEqual(row.state, 'cancelled', 'it ends cancelled: the person it was for is gone');
+            assert.notStrictEqual(row.node_id, OTHER_DEVICE, 'placed on no other node');
+            assert.deepStrictEqual([Number(row.usage_read), Number(row.wall_ms)], [0, 0], 'nothing billed');
+            assert.strictEqual((await t.outboxRows('run.job.cancelled', job.id)).length, 1, 'its run.job.cancelled, once');
+            assert.strictEqual((await t.outboxRows('run.job.queued', job.id)).length <= 1, true);
+        });
+
+        await check("a placed job whose person was erased still ends when its node finishes it: its end, its meter and its event stay on record", async () => {
+            t.setOffers([offer()]);
+            const project = PROJECT();
+            const ada = ids.newId('user');
+            const job = await submit({ args: { prompt: 'what Ada asked' } }, { project });
+            await t.db.exec('UPDATE run_jobs SET requester = $2 WHERE id = $1', [job.id, `user:${ada}`]);
+            await t.dispatch.poll();
+            const { events, stream, outbox } = t.app.locals;
+            await require('../server/account-data').create({ db: t.db, log: { log() {}, warn() {}, error() {} }, events, stream, outbox }).erase([ada]);
+            bot.start(job.id);
+            await t.dispatch.poll();
+            bot.exit(job.id, { reason: 'exited', code: 0, wallMs: 1500 });
+            await t.dispatch.poll();
+            const row = await t.db.maybe('SELECT state, wall_ms, requester FROM run_jobs WHERE id = $1', [job.id]);
+            assert.deepStrictEqual([row.state, Number(row.wall_ms), row.requester], ['succeeded', 1500, 'user:deleted'], 'it ended, its wall clock kept');
+            const rows = await t.outboxRows('run.job.succeeded', job.id);
+            assert.strictEqual(rows.length, 1, 'its run.job.succeeded, once');
+            assert.ok(contracts.validate('run.job.succeeded@1', rows[0].payload).valid, 'contract-valid');
+            const r = await read(job.id, project);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.ok(contracts.validate('run.job-read-result@1', r.json).valid, r.text);
+        });
+
+        await check("a queued job tombstoned by an erasure before this release (still queued, requester user:deleted) is never sent", async () => {
+            t.setOffers([offer()]);
+            const project = PROJECT();
+            const job = await submit({ args: { prompt: 'what a gone person asked' } }, { project });
+            // The release before this one tombstoned the requester and left the job queued.
+            await t.db.exec("UPDATE run_jobs SET requester = 'user:deleted' WHERE id = $1", [job.id]);
+            await t.dispatch.poll();
+            assert.ok(!bot.jobs.has(job.id), 'it never reached Bot');
+            assert.strictEqual(await t.db.value('SELECT state FROM run_jobs WHERE id = $1', [job.id]), 'cancelled');
+            assert.strictEqual((await t.outboxRows('run.job.cancelled', job.id)).length, 1, 'its run.job.cancelled, once');
+        });
+
         await check('a cross-node collision with a terminal Bot row fails cleanly instead of attaching a queued row to the old node', async () => {
             const project = PROJECT();
             const job = await submit({}, { project });
@@ -778,6 +846,31 @@ async function main() {
             assert.strictEqual(bot.jobs.get(job.id).cancel_requested, true);   // the frame Run had sent is cancelled
             assert.strictEqual((await t.outboxRows('run.job.cancelled', job.id)).length, 1);
             assert.strictEqual((await t.outboxRows('run.job.started', job.id)).length, 0);
+        });
+
+        await check("a queued job that ended while the poll sent the jobs before it is never sent: an erased account's job keeps its args off the node", async () => {
+            t.setOffers([offer()]);
+            const project = PROJECT();
+            const ada = ids.newId('user');
+            const first = await submit({}, { project });
+            const hers = await submit({ args: { prompt: 'what Ada asked' } }, { project });
+            // Set-up: the second job is Ada's own (a service submitted it for her).
+            await t.db.exec('UPDATE run_jobs SET requester = $2 WHERE id = $1', [hers.id, `user:${ada}`]);
+            const { events, stream, outbox } = t.app.locals;
+            const erasure = require('../server/account-data').create({ db: t.db, log: { log() {}, warn() {}, error() {} }, events, stream, outbox });
+            // Ada's account is erased while Bot takes the job before hers, in the same page of the poll.
+            bot.mode.onDispatch = async (doc) => {
+                if (doc.job.id !== first.id) return;
+                bot.mode.onDispatch = null;
+                await erasure.erase([ada]);
+            };
+            const answers = await t.dispatch.poll();
+            bot.mode.onDispatch = null;
+            assert.strictEqual(answers.find((a) => a.job_id === first.id).state, 'placed', 'set-up: the first job was sent');
+            assert.ok(!bot.jobs.has(hers.id), 'the erased person\'s job never reached Bot');
+            assert.strictEqual(bot.callsOf('POST', '/api/v1/jobs').filter((c) => c.body && c.body.job && c.body.job.id === hers.id).length, 0, 'nor their prompt');
+            const row = await t.db.maybe('SELECT state, node_id FROM run_jobs WHERE id = $1', [hers.id]);
+            assert.deepStrictEqual([row.state, row.node_id], ['cancelled', null], 'it stays cancelled, placed nowhere');
         });
 
         await check('Bot losing a job it was sent: the job fails after a bounded number of polls', async () => {

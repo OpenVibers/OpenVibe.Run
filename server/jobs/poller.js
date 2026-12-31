@@ -145,6 +145,10 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         return row;
     }
 
+    /** A job whose person's account was erased and that no node runs: it ends cancelled, with its event. */
+    const endForGone = (row, at) => end(row, at, { state: 'cancelled', exit: row.node_id ? 'cancelled' : null })
+        .then((s) => note(row.id, s.row ? s.row.state : 'gone', { changed: s.changed, reason: 'account_erased' }));
+
     const fail = (row, at, errorCode, detail) => end(row, at, { state: 'failed', errorCode, errorDetail: detail ? String(detail).slice(0, 1024) : null })
         .then((s) => note(row.id, 'failed', { changed: s.changed, error: errorCode }));
 
@@ -255,10 +259,13 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         return note(row.id, 'expired', { changed: settled.changed });
     }
 
-    /** Placement: a queued job is placed on a node advertising worker:<class> and sent to Bot once. */
-    async function placeOne(row, at) {
+    /**
+     * Placement: a queued job is placed on a node advertising worker:<class> and sent to Bot once. `tick` is the tick's
+     * shared view of who is placed (read once a tick, server/dispatch/placement.js); a call outside a tick reads afresh.
+     */
+    async function placeOne(row, at, tick = null) {
         let chosen;
-        try { chosen = await placement.choose(row); }
+        try { chosen = await placement.choose(row, { tick }); }
         catch (e) {
             // Network unreachable: nothing is decided, the job stays queued and the next tick tries again.
             // The message is the same for every queued job (the read is one call per tick), so it is logged
@@ -296,6 +303,18 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
             return note(row.id, 'queued', { reason: 'input.check_unavailable' });
         }
         if (gone) return fail(row, at, 'run.job.input_gone', inputRefs.goneDetail(gone));
+        // The row was read with the whole page, before the jobs ahead of it were sent and before the offers and the
+        // input store answered: a cancel, the ttl sweep or the person's account erasure (which also removed the args
+        // the frame above still carries) may have ended it since. Such a job is never sent. The check after the send
+        // below still covers an end that lands while the frame is in flight.
+        const current = await store.get(db, row.id);
+        if (!current || current.state !== 'queued') return note(row.id, current ? current.state : 'gone', { reason: 'ended_before_send' });
+        // A queued job whose person's account was erased: the erasure ends those cancelled, but one the release before
+        // it tombstoned and left queued is still here. It is never sent for a person who is gone.
+        if (current.requester === store.DELETED) return endForGone(current, at);
+        // The chosen machine's slot, taken right before the send: another poller may have filled it since this tick read
+        // who is placed, or be sending this very job. Either way the job waits queued for the next tick.
+        if (placement.claim && !(await placement.claim(row, chosen, tick))) return note(row.id, 'queued', { reason: 'seat_taken' });
         // Run's own clock at the send: where a provider job's observed duration starts.
         const sentAt = toProvider ? now() : at;
         let sent;
@@ -467,6 +486,10 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
                 stream.state(row.id, 'queued', at);
                 return note(row.id, 'queued', { requeued: true, fault: b.fault_code });
             }
+            // requeue() never queues a job whose person's account was erased, read in its own statement (the erasure
+            // may have tombstoned it after this page was read): no node ran it, so it ends cancelled, sent nowhere else.
+            const current = await store.get(db, row.id);
+            if (current && current.requester === store.DELETED && !END_STATES.has(current.state)) return endForGone(current, at);
         }
 
         if (moved && END_STATES.has(moved)) {
@@ -654,7 +677,10 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
             const at = now();
             const waitingPage = await nextBatch(store.waiting, waitingAfter);
             waitingAfter = waitingPage.after;
-            for (const row of waitingPage.rows) answers.push(await one(row, () => placeOne(row, at)));
+            // Who is placed is read once for the whole page (at the first job a machine's free slots matter to), not
+            // once per waiting job; each slot the page takes is added to it (12-30: 711,940 reads of 27 ms).
+            const seats = {};
+            for (const row of waitingPage.rows) answers.push(await one(row, () => placeOne(row, at, seats)));
             const activePage = await nextBatch(store.active, activeAfter);
             activeAfter = activePage.after;
             for (const row of activePage.rows) answers.push(await one(row, () => mirrorOne(row, at)));
