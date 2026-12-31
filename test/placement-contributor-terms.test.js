@@ -51,10 +51,15 @@ const CY = ids.newId('user');     // owns NODE after it changes hands
     });
     const sent = [];
     // afterChoose: runs once the job is chosen, before the send's own checks (what changes while a job waits).
-    function poller({ on = true, afterChoose = null } = {}) {
+    // beforeClaim: runs once the terms were read again right before the send, before the slot is claimed. only: the
+    // one job this placer places (another placer has the rest).
+    function poller({ on = true, afterChoose = null, beforeClaim = null, only = null } = {}) {
         const stream = createJobStream({ config: config(on) });
         const placement = createPlacement({ config: config(on), db: t.db, fetchImpl, now: clock, log: { warn() {}, debug() {} }, choices });
-        const watched = afterChoose ? { ...placement, choose: async (...a) => { const c = await placement.choose(...a); if (c) await afterChoose(); return c; } } : placement;
+        const watched = { ...placement };
+        if (afterChoose) watched.choose = async (...a) => { const c = await placement.choose(...a); if (c) await afterChoose(); return c; };
+        if (only) watched.choose = async (row, ...a) => (row.id === only ? placement.choose(row, ...a) : null);
+        if (beforeClaim) watched.claim = async (...a) => { await beforeClaim(); return placement.claim(...a); };
         const bot = {
             enabled: true,
             send: async ({ nodeId, job }) => { sent.push({ to: nodeId, id: job.id }); return { sent: true, job: { state: 'queued' } }; },
@@ -65,13 +70,14 @@ const CY = ids.newId('user');     // owns NODE after it changes hands
             events: { started: async () => {}, ofState: async () => {} }, log: { warn() {}, error() {} } });
         return { p, stream };
     }
+    const mint = (extra = {}) => store.mint(t.db, {
+        ...extra, class: 'function', args: {}, artifact: { name: 'test', version: '1.0.0' },
+        limits: { wall_ms: 30_000, cpu_ms: 30_000, mem_bytes: 268_435_456 },
+    }, { projectId: ids.newId('project'), requester: `user:${BEA}`, idempotencyKey: `terms:${ids.ulid()}`, now: at - 1000 });
     async function queue(extra = {}) {
         await t.db.query('DELETE FROM run_jobs');
         sent.length = 0;
-        await store.mint(t.db, {
-            ...extra, class: 'function', args: {}, artifact: { name: 'test', version: '1.0.0' },
-            limits: { wall_ms: 30_000, cpu_ms: 30_000, mem_bytes: 268_435_456 },
-        }, { projectId: ids.newId('project'), requester: `user:${BEA}`, idempotencyKey: `terms:${ids.ulid()}`, now: at - 1000 });
+        await mint(extra);
     }
     const stateOfJob = () => t.db.value('SELECT state FROM run_jobs');
     async function tickOnce(opts) {
@@ -183,6 +189,107 @@ const CY = ids.newId('user');     // owns NODE after it changes hands
 
             await tickOnce();
             assert.deepEqual(sent.map((s) => s.to), [NODE], 'with Network back the next tick sends it');
+        });
+
+        await check('on: the terms\' concurrency is the most of other people\'s jobs on the lent machines at once', async () => {
+            // concurrency 1 and a machine that states no free slots: one job goes, the second waits queued.
+            await offer(terms({ concurrency: 1 }));
+            await queue();
+            await mint();
+            await tickOnce();
+            assert.deepEqual(sent.map((s) => s.to), [NODE], 'more jobs at once than the contributor offered');
+            assert.deepEqual(await t.db.many('SELECT state FROM run_jobs ORDER BY state'), [{ state: 'placed' }, { state: 'queued' }]);
+            // Still one there on the next tick; once it ended, the second one goes.
+            await tickOnce();
+            assert.equal(sent.length, 1, 'the next tick sent past the concurrency');
+            await t.db.query("UPDATE run_jobs SET state = 'succeeded' WHERE state = 'placed'");
+            await tickOnce();
+            assert.equal(sent.length, 2, 'the waiting job goes once the first ended');
+            // concurrency 2: both go in one tick.
+            await offer(terms({ concurrency: 2 }));
+            await queue();
+            await mint();
+            await tickOnce();
+            assert.equal(sent.length, 2);
+            // The contributor's own job on their own machine is not lent work and does not count.
+            await offer(terms({ concurrency: 1 }));
+            await queue();
+            await t.db.query("UPDATE run_jobs SET requester = $1, state = 'running', node_id = $2", [`user:${ADA}`, NODE]);
+            await mint();
+            await tickOnce();
+            assert.deepEqual(sent.map((s) => s.to), [NODE], 'the owner\'s own job counted against what they lend');
+        });
+
+        await check('on: two placers at once (two Run processes) still keep to the concurrency', async () => {
+            await offer(terms({ concurrency: 1 }));
+            await queue();
+            await mint();
+            // Each placer takes its own job (one page each); both read the terms before either claims.
+            const jobs = (await t.db.many('SELECT id FROM run_jobs ORDER BY id')).map((r) => r.id);
+            let arrived = 0;
+            let release;
+            const together = new Promise((resolve) => { release = resolve; });
+            const beforeClaim = () => { if (++arrived === 2) release(); return together; };
+            const a = poller({ beforeClaim, only: jobs[0] });
+            const b = poller({ beforeClaim, only: jobs[1] });
+            await Promise.all([a.p.tick(), b.p.tick()]);
+            a.stream.close();
+            b.stream.close();
+            assert.equal(sent.length, 1, 'two placers together sent more than the contributor offered');
+        });
+
+        await check('on: a send whose answer was lost keeps its place against the concurrency on the retry', async () => {
+            await offer(terms({ concurrency: 1 }));
+            await queue();
+            // The first job's send timed out after Bot may have taken it: it stays queued, holding its claim.
+            const [first] = await t.db.many('SELECT id FROM run_jobs');
+            await t.db.query(`UPDATE run_jobs SET job = job || jsonb_build_object('seat', jsonb_build_object('node', $2::text, 'at', $3::bigint, 'by', 'plc_other'))
+                WHERE id = $1`, [first.id, NODE, at - 1000]);
+            await mint();
+            const { p, stream } = poller();
+            await p.tick();
+            stream.close();
+            assert.equal(sent.length, 0, 'a second job went while the first one\'s send may have landed');
+        });
+
+        await check('on: a count of the jobs on the lent machines that fails is never read as room, at the choice or the claim', async () => {
+            await offer(terms({ concurrency: 1 }));
+            const real = t.db.value.bind(t.db);
+            try {
+                for (const failAt of [1, 2]) {
+                    // 1: the choice's count fails; 2: the choice's passes and the one right before the send fails.
+                    await queue();
+                    let counts = 0;
+                    t.db.value = async (sql, params) => {
+                        if (/IS DISTINCT FROM/.test(sql) && ++counts >= failAt) throw new Error('database unavailable');
+                        return real(sql, params);
+                    };
+                    const status = await tickOnce();
+                    t.db.value = real;
+                    assert.deepEqual(sent, [], `sent although the count failed (${failAt})`);
+                    assert.equal(await stateOfJob(), 'queued');
+                    assert.ok(status.last_error, 'the failure is reported');
+                }
+                // The claim's count runs in the claim's own transaction: a failing count there is the same.
+                await queue();
+                const tx = t.db.tx.bind(t.db);
+                t.db.tx = (fn) => tx((q) => fn(new Proxy(q, { get: (o, k) => (k === 'value'
+                    ? async (sql, params) => { if (/IS DISTINCT FROM/.test(sql)) throw new Error('database unavailable'); return o.value(sql, params); }
+                    : (typeof o[k] === 'function' ? o[k].bind(o) : o[k])) })));
+                try { await tickOnce(); } finally { t.db.tx = tx; }
+                assert.deepEqual(sent, [], 'sent although the claim\'s count failed');
+                assert.equal(await stateOfJob(), 'queued');
+            } finally { t.db.value = real; }
+        });
+
+        await check('on: terms saved before concurrency was read (none stored) allow one job at a time', async () => {
+            const { concurrency, enabled, ...old } = terms();
+            void concurrency; void enabled;
+            await t.db.query('UPDATE run_contributor_choices SET enabled = true, terms = $2 WHERE subject = $1', [ADA, JSON.stringify(old)]);
+            await queue();
+            await mint();
+            await tickOnce();
+            assert.equal(sent.length, 1, 'terms without a concurrency sent more than one job at once');
         });
 
         await check('on: a failed read of the terms themselves keeps the job queued', async () => {

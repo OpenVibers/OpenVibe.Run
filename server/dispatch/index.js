@@ -115,6 +115,9 @@ function createDispatcher({ choices = null, config = null, db = null, store = nu
         // The people's own machines, owner included (cached by the placer): the autoscaler counts a requester's own
         // worker as the placer will place on it.
         ownedOffers: (opts) => (typeof placer.ownedOffers === 'function' ? placer.ownedOffers(opts) : []),
+        // Contributor terms (RUN_CONTRIBUTOR_TERMS): may this job go to this community machine now, as the placer
+        // decides it? The autoscaler counts a lent machine's free slot only then. → boolean; throws when unreadable.
+        lends: (offer, row, memo) => (typeof placer.lends === 'function' ? placer.lends(offer, row, memo) : true),
         start: () => { relay.start(); return poller.start(); },
         stop: () => { poller.stop(); return relay.stop(); },
         status: () => ({

@@ -679,6 +679,71 @@ const { createDeskClient } = require('../server/sessions/desks');
         } catch (e) { wrong.push(`${c.name}: ${e.message}`); } finally { await t.close(); }
     }
 
+    // Contributor terms (RUN_CONTRIBUTOR_TERMS): the job placer sends a job to a lent community machine only while its
+    // contributor's terms offer it for that job now (dispatch/placement.js), so its free slot serves a queued job only
+    // then. Counting it otherwise left the job waiting for its ttl with no rental bought. A read that fails rents nothing.
+    {
+        const { createPlacement } = require('../server/dispatch/placement');
+        const L = ids.newId('device');
+        const LENDER = ids.newId('user');
+        const lentOffer = { offer_id: 'jobs:' + L, node_id: L, kind: 'node', region: 'eu', trust: 'community', provider: 'self', capabilities: ['worker:browser'],
+            capacity: { memory: { available_mb: 4096 } }, health: { status: 'up', checked_at: new Date(now).toISOString() }, pricing: { model: 'prepaid' }, updated_at: new Date(now).toISOString() };
+        const lend = (over = {}) => ({ enabled: true, machines: [L], kinds: ['browser'], models: [], hours: [{ start: 0, end: 24 }], concurrency: 1,
+            price: { per: 'hour', credits: 0 }, audience: 'everyone', group: null, verification: { canaries: false, spot_reruns: false }, ...over });
+        for (const c of [
+            { name: 'contributor terms off: a lent machine\'s free slot serves a person who chose community machines, as before', on: false, rented: false, placed: true },
+            { name: 'contributor terms on, none saved: the lent machine serves nobody, so the job gets a rental', on: true, rented: true, placed: false },
+            { name: 'contributor terms on that offer the machine for this kind now: no rental', on: true, terms: lend(), rented: false, placed: true },
+            { name: 'contributor terms on for another kind: rental', on: true, terms: lend({ kinds: ['code'] }), rented: true, placed: false },
+            { name: 'contributor terms on, the offer full at its concurrency: rental', on: true, terms: lend(), busy: true, rented: true, placed: false },
+            { name: 'contributor terms on, whose machine it is cannot be read: nothing rented', on: true, terms: lend(), ownersFail: true, rented: false },
+        ]) {
+            const t = await testDb();
+            try {
+                let ownersFail = false;
+                const choices = createPlacementChoices({ db: t.db, now: () => now, ownedMachines: async () => {
+                    if (ownersFail) throw new Error('Network answered HTTP 503');
+                    return [{ ...lentOffer, offer_id: 'node:' + L, trust: 'user-owned', owner: LENDER }];
+                } });
+                const requester = ids.newId('user');
+                await choices.set(requester, true);
+                if (c.terms) await choices.contributors.set(LENDER, c.terms);
+                ownersFail = Boolean(c.ownersFail);
+                const fetchImpl = async () => ({ ok: true, status: 200, json: async () => ({ offers: [lentOffer] }) });
+                const placer = createPlacement({ config: { network: { url: 'https://network.invalid', internalUrl: 'http://network.invalid' }, compute: {},
+                    dispatch: { offersTtlMs: 0, timeoutMs: 1000, contributorTerms: c.on } }, db: t.db, now: () => now, fetchImpl, choices, log: { warn() {}, debug() {} } });
+                const requirements = { kind: 'run.browser', mobility: 'job', latency_class: 'background', objective: 'balanced' };
+                const bought = [];
+                const config = { compute: { enabled: true, dry_run: false, owner: 'user:' + OWNER, job_pool: 'p',
+                    inventory: { [L]: { pool: 'p', ram_mb: 4096, region: 'eu', hourly: 0.02, currency: 'USD' } },
+                    pools: { p: { kind: 'browser', strategy: 'cheapest', currency: 'USD', providers: ['hetzner'], min_warm: 0, max_machines: 2 } },
+                    providers: { hetzner: { key: 'stub', monthly_cap: '10', currency: 'USD', image: 'prepared', costs_bounded: true, extra_hourly: '0' } } } };
+                const adapters = { hetzner: {
+                    quote: async () => [{ provider: 'hetzner', id: 'cx', hourly: 0.1, gpu_mb: 0, ram_mb: 8192, currency: 'USD', region: 'eu', tier: 'dedicated', setup: 0, billing_seconds: 3600, expires_at: now + 60000 }],
+                    provision: async () => { bought.push('hetzner'); return { id: 'remote-1' }; },
+                    health: async () => ({ state: 'running' }), release: async () => {},
+                } };
+                // The compute owner sees the lent machine as community, with a free slot.
+                const desks = { enabled: true, hosts: async () => [{ ...host(L, 'community'), free_ram_mb: 4096 }, busy('user-owned')] };
+                if (c.busy) {
+                    await t.db.query(`INSERT INTO run_jobs (id, project_id, requester, idempotency_key, class, job, ttl_ms, state, node_id, created_at, updated_at)
+                        VALUES ($1, 'proj_1', $2, 'idem-busy', 'code', '{}', 3600000, 'running', $3, $4, $4)`, [ids.newId('job'), 'user:' + ids.newId('user'), L, now - 120000]);
+                }
+                const job = ids.newId('job');
+                await t.db.query(`INSERT INTO run_jobs (id, project_id, requester, idempotency_key, class, job, ttl_ms, state, created_at, updated_at)
+                    VALUES ($1, 'proj_1', $2, 'idem-lent', 'browser', $3, 3600000, 'queued', $4, $4)`, [job, 'user:' + requester, JSON.stringify({ requirements }), now - 60000]);
+                await createBroker({ db: t.db, config, adapters, desks, choices, lends: placer.lends, nodeOffers: () => placer.offers('node'), now: () => now, log: { warn() {} } }).tick();
+                if (bought.length !== (c.rented ? 1 : 0)) wrong.push(`${c.name}: rented ${bought.length}`);
+                else if (c.placed != null) {
+                    // The broker agrees with the job placer itself.
+                    const chosen = await placer.choose({ id: job, class: 'browser', requester: 'user:' + requester, job: { requirements } });
+                    if (Boolean(chosen && chosen.node_id === L) !== c.placed) wrong.push(`${c.name}: the job placer ${chosen ? 'places' : 'does not place'} the job there`);
+                    else console.log('ok -', c.name);
+                } else console.log('ok -', c.name);
+            } catch (e) { wrong.push(`${c.name}: ${e.message}`); } finally { await t.close(); }
+        }
+    }
+
     assert.deepEqual(wrong, [], 'every scenario rents exactly when the waiting person could use the rental');
     console.log('autoscaler counts only demand and capacity the waiting person can use: passed');
 })().catch((e) => { console.error(e); process.exitCode = 1; });

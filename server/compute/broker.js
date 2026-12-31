@@ -22,7 +22,7 @@ const UNSETTLED=Object.freeze(['draining','releasing','uncertain','release_faile
 const RELEASE_TRIES=20;
 // The start of a starting rental's last_error when more than one host carries its name and none was bound.
 const AMBIGUOUS='not bound: ';
-function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,adapters,nodeOffers=null,ownedOffers=null,log=console,choices=null}) {
+function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,adapters,nodeOffers=null,ownedOffers=null,lends=null,log=console,choices=null}) {
  const cfg=config.compute || {pools:{},inventory:{},providers:{},operators:[],dry_run:true};
  const placementChoices=choices || require('../placement-choices').createPlacementChoices({db,now});
  const {createSandboxProviders,createPriceReader}=require('./sandbox-providers');
@@ -174,6 +174,11 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
   const nodeListing=()=>listing || (listing=Promise.resolve(typeof nodeOffers==='function'?nodeOffers():[]).then(l=>{
    if(!Array.isArray(l)) throw Object.assign(new Error('the node offers could not be read'),{code:'run.compute.offers_unreadable'});
    return new Map([...byNode(l.filter(o=>o && o.kind==='node' && typeof o.node_id==='string' && o.node_id))].map(([id,o])=>[id,offerFacts(o)]));}));
+  // Contributor terms (RUN_CONTRIBUTOR_TERMS, dispatch/placement.js lends()): the job placer sends a job to a lent
+  // community machine only while its contributor's terms offer it for that job now, so only then does its free slot
+  // serve the job. Each contributor's terms are read once per count; a read that fails throws: that wait is unread.
+  const lentMemo=new Map();
+  const lentTo=async(s,m)=>typeof lends!=='function' || lends({node_id:m.id,trust:'community'},{id:s.id,class:p.kind,requester:s.owner},lentMemo);
   const items=[],unknown=new Set(),unrentable=new Set();
   for(const s of waiting) {
    if(at-Number(s.created_at)<target)continue;
@@ -193,7 +198,9 @@ function createBroker({db,config,desks,now=Date.now,fetchImpl=globalThis.fetch,a
         && !EXTERNAL_PROVIDERS.has(o.provider) && (o.capabilities || []).includes(want)))
       :new Map();
      const listed=await nodeListing();
-     items.push({s,ids:usable(s,ready.filter(m=>(own.has(m.id) && !m.managed) || m.tier!=='community' || community)
+     const lent=new Set();
+     if(community) for(const m of ready) if(m.tier==='community' && !(own.has(m.id) && !m.managed) && await lentTo(s,m)) lent.add(m.id);
+     items.push({s,ids:usable(s,ready.filter(m=>(own.has(m.id) && !m.managed) || m.tier!=='community' || lent.has(m.id))
       .map(m=>own.has(m.id) && !m.managed?{...m,tier:'own',owner:person,hourly:0,...offerFacts(own.get(m.id))}
        :listed.has(m.id)?{...m,...listed.get(m.id)}:m))});
      continue;

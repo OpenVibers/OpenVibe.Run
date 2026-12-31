@@ -314,21 +314,34 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
      * slot waits here and then sees this one's claim; the claim is the job's own `seat` (node, time, placer), kept in
      * its row until it is placed, and a job another placer is sending right now is not sent twice. Every send claims
      * its job, also one to a machine that states no slots or to an external provider: only the slot check needs the
-     * slots. → boolean
+     * slots. A contributor's machine (RUN_CONTRIBUTOR_TERMS, the terms confirm() read on `chosen.contributor`) is
+     * counted again under that contributor's own lock, taken before the machine's, so two placers never send more of
+     * other people's jobs there at once than the terms' concurrency; one confirm() did not read is never claimed.
+     * → boolean
      */
     async function claim(row, chosen, tick = null) {
         if (!db || !chosen) return true;
+        const lent = chosen.contributor && typeof chosen.contributor === 'object' ? chosen.contributor : null;
+        if (config.dispatch.contributorTerms && chosen.trust === 'community' && !lent) return false;
         const seat = chosen.seat || null;
         const node = seat ? seat.node_id : chosen.node_id;
         if (typeof node !== 'string' || !node) return true;
         const at = now();
+        // The contributor's lock and count, inside the claim's own transaction (none without a contributor).
+        const lentFree = async (t) => {
+            if (!lent) return true;
+            await t.maybe('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`run:contributor:${lent.subject}`]);
+            return (await lentCount(t, lent, row.id, at)) < lent.concurrency;
+        };
         const mark = (t) => t.maybe(
             `UPDATE run_jobs SET job = job || jsonb_build_object('seat', jsonb_build_object('node', $2::text, 'at', $3::bigint, 'by', $4::text))
              WHERE id = $1 AND state = 'queued' AND (job->'seat' IS NULL OR job->'seat'->>'by' = $4 OR (job->'seat'->>'at')::bigint <= $5) RETURNING id`,
             [row.id, node, at, placer, at - SEAT_HOLD_MS]);
         // No slots to count: the job's own row is the only thing two placers race for, and its UPDATE takes it once.
-        if (!seat) return Boolean(await mark(db));
+        if (!seat && !lent) return Boolean(await mark(db));
         const ok = await db.tx(async (t) => {
+            if (!(await lentFree(t))) return false;
+            if (!seat) return Boolean(await mark(t));
             await t.maybe('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`run:seat:${seat.node_id}:${seat.class}`]);
             const taken = await t.many(TAKEN, [seat.node_id, seat.class, at - SEAT_HOLD_MS, row.id]);
             if (tick && tick.active) {
@@ -339,7 +352,7 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
             if (freeOf(seat, seat.slots, taken, reserveOf(row)) <= 0) return false;
             return Boolean(await mark(t));
         });
-        if (ok && tick && tick.active) tick.active.push({ node_id: seat.node_id, class: seat.class, placed_at: at });
+        if (ok && seat && tick && tick.active) tick.active.push({ node_id: seat.node_id, class: seat.class, placed_at: at });
         return ok;
     }
 
@@ -351,7 +364,11 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
      * than everyone (followers and groups are not read) and a price (nothing pays the contributor yet). No terms is no.
      * A read that fails (Run's database, Network's list of whose machine is whose) is a PlacementError: the job stays
      * queued, never placed on a guess. `memo` (the tick's) reads each person once a tick; the check before the send
-     * passes none, so it reads afresh. Off, nothing changes. → boolean
+     * passes none, so it reads afresh. Off, nothing changes. The terms' `concurrency` is the most of other people's
+     * jobs on the machines they lend at once (all of them together, the strictest reading of "at once"): Run's
+     * placed and running jobs there and the claims a placer holds for a send (lentCount()); a full offer is no until
+     * one ends. A yes on a contributor's machine is what claim() counts again under a lock: { subject, machines,
+     * concurrency }; true for a machine that is not a contributor's (or with the switch off). → false | true | object
      */
     async function contributorAllows(offer, row, memo = null) {
         if (!config.dispatch.contributorTerms || !offer || offer.trust !== 'community') return true;
@@ -377,16 +394,42 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
             const has = (list, v) => Array.isArray(list) && list.includes(v);
             if (terms && terms.enabled && has(terms.machines, node) && has(terms.kinds, row.class)
                 && Array.isArray(terms.hours) && terms.hours.some((w) => w && w.start <= hour && hour < w.end)
-                && terms.audience === 'everyone' && terms.price && terms.price.credits === 0) return true;
+                && terms.audience === 'everyone' && terms.price && terms.price.credits === 0) {
+                const lent = { subject, machines: terms.machines, concurrency: Number.isInteger(terms.concurrency) && terms.concurrency > 0 ? terms.concurrency : 1 };
+                let count;
+                try { count = await lentCount(db, lent, row.id, now()); } catch (e) {
+                    throw new PlacementError('run.placement.unavailable', `Run could not count the jobs on ${node}`);
+                }
+                if (count >= lent.concurrency) return false;
+                return lent;
+            }
         }
         return false;
     }
 
     /**
-     * Right before the send (server/jobs/poller.js): the chosen machine is asked about again, afresh, since the terms
-     * may have been turned off or the machine changed hands while the job waited. → boolean; throws PlacementError.
+     * Other people's jobs on a contributor's lent machines now, against their terms' concurrency: the placed and
+     * running ones, and the queued ones a placer claimed a slot there for in the last SEAT_HOLD_MS (sent, or being
+     * sent, and not recorded yet: a send whose answer was lost still counts). The contributor's own jobs are not
+     * lent work. → number
      */
-    const confirm = (row, chosen) => contributorAllows(chosen, row);
+    async function lentCount(q, lent, jobId, at) {
+        return Number(await q.value(`SELECT COUNT(*)::int FROM run_jobs WHERE id <> $4 AND requester IS DISTINCT FROM $3
+            AND ((state IN ('placed', 'running') AND node_id = ANY($1::text[]))
+                OR (state = 'queued' AND job->'seat'->>'node' = ANY($1::text[]) AND (job->'seat'->>'at')::bigint > $2))`,
+        [lent.machines, at - SEAT_HOLD_MS, `user:${lent.subject}`, jobId])) || 0;
+    }
+
+    /**
+     * Right before the send (server/jobs/poller.js): the chosen machine is asked about again, afresh, since the terms
+     * may have been turned off or the machine changed hands while the job waited, or other jobs filled what the
+     * contributor offers. The terms read here go on `chosen.contributor` for claim(). → boolean; throws PlacementError.
+     */
+    async function confirm(row, chosen) {
+        const ok = await contributorAllows(chosen, row);
+        if (ok && typeof ok === 'object') chosen.contributor = ok;
+        return Boolean(ok);
+    }
 
     /**
      * The node to run this job on, or null when no offer is eligible. The requirements are the job's own
@@ -539,6 +582,9 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         choose,
         claim,
         confirm,
+        // The same terms check for the autoscaler (compute/broker.js eligibleCapacity()): may this job go to this
+        // machine now? → boolean; throws PlacementError when the terms or the owners cannot be read.
+        lends: async (offer, row, memo = null) => Boolean(await contributorAllows(offer, row, memo)),
         pinStatus,
         offers,
         ownedOffers,

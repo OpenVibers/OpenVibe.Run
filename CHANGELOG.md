@@ -45,9 +45,13 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
   hour now (UTC) inside one of their windows. Terms Run cannot honour yet keep the machine out: an audience other
   than everyone and a price above 0. No terms means no. The terms are read when the job is chosen and again, afresh,
   right before the send, so an offer turned off or a machine that changed hands while the job waited is never sent
-  to. A job pinned to such a machine waits queued. A read that fails, whether Run's own or Network's list of whose
-  machine is whose, keeps the job queued and never sends it on a guess. Sessions and the compute autoscaler do not
-  read the terms yet.
+  to. The terms' `concurrency` is the most of other people's jobs on the machines they lend at once (all of them
+  together): a job beyond it waits queued, counted again under the contributor's own lock right before the send, so
+  two placers or a retry after a lost answer never go past it. A job pinned to such a machine waits queued. A read
+  that fails, whether Run's own or Network's list of whose machine is whose, keeps the job queued and never sends it on
+  a guess. The compute autoscaler counts a lent machine's free slot for a queued job only while the job placer would
+  send that job there, so a job the terms keep out is demand for a rental, not served. Sessions do not read the terms
+  yet.
 - Which machines would lend you a desk, and for how much: `GET /api/v1/me/desk-hosts?kind=browser|desktop` lists the
   hosts a new session of that kind would go to now (your own machines lending it, official hosts, community hosts if
   you chose them), each with its name, class, room yes or no and the most an hour costs you there (`hour_nano`, the
