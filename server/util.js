@@ -46,4 +46,12 @@ const cursorOf = (row) => Buffer.from(JSON.stringify([Number(row.created_at), ro
  */
 const requirementsDefault = (runtimeClass) => ({ kind: `run.${runtimeClass}`, mobility: 'job', latency_class: 'background', objective: 'balanced' });
 
-module.exports = { RunError, fail, iso, isJobId, inputError, readCursor, cursorOf, requirementsDefault, newJobId: () => ids.newId('job') };
+/**
+ * Why a queued job waits, by the key the API answers and in the words people read. run.no_connection_lent: every
+ * machine that could run it now keeps its internet connection for its owner's own jobs (server/dispatch/placement.js).
+ */
+const WAITING = Object.freeze({
+    'run.no_connection_lent': 'No machine that lends its internet connection is free right now. Without internet access this job could start at once.',
+});
+
+module.exports = { RunError, fail, iso, isJobId, inputError, readCursor, cursorOf, requirementsDefault, WAITING, newJobId: () => ids.newId('job') };

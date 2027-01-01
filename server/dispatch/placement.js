@@ -41,7 +41,7 @@
 const contracts = require('openvibe-contracts');
 const { place, plan, optionKey } = require('openvibe-sdk/placement');
 const { createServiceTokenClient } = require('openvibe-sdk/auth');
-const { requirementsDefault } = require('../util');
+const { requirementsDefault, WAITING } = require('../util');
 const { PROVIDER: BROWSER_PROVIDER } = require('./browser-provider');
 
 /** The offer `provider` names that route to an external adapter, never to Bot. */
@@ -63,6 +63,11 @@ const TAKEN = `SELECT id, CASE WHEN state = 'queued' THEN (job->'seat'->>'at')::
 const SEAT_HOLD_MS = 60_000;
 /** The free slots an offer reported, kept on the copy withCapacity() lowers, so a claim compares against the report. */
 const REPORTED = Symbol('reported slots');
+
+/** A job's network (run.job-create-request@1 egress, platform.job@1 net) that reaches past the machine: open or listed hosts. */
+const NETWORKED = new Set(['public', 'openvibe-only']);
+/** The waiting reason of a job that only a machine lending its connection could take (util WAITING). */
+const NO_CONNECTION = 'run.no_connection_lent';
 
 /** The reserved Fabric capability of a runtime class (platform.runtime-class@1; ADR-046). */
 const workerCapability = (runtimeClass) => `worker:${runtimeClass}`;
@@ -182,6 +187,27 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         ? createServiceTokenClient({ tokenUrl: `${config.network.internalUrl}/oauth/token`, clientId, clientSecret, audience: 'openvibe.network', scope: 'network.registry.read', fetch: fetchImpl, now })
         : null;
     let owned = { at: 0, offers: [] };
+    /**
+     * Whose jobs may use a machine's internet connection (platform.resource-offer@1 network_for, Contracts 0.523.0):
+     * 'everyone', or 'owner' for its owner's own jobs only. An offer that does not say is 'owner', except on a machine
+     * Run rented, which is what its offer says. A job with no network goes anywhere; one that may reach the internet
+     * goes to an 'owner' machine only when it is the job of the person its user-owned offer names. `ctx` keeps what
+     * was read for the next offer: rented (machine ids) and owners (machine → person); fresh reads them afresh. → boolean
+     */
+    async function lends(offer, row, ctx = {}) {
+        if (!NETWORKED.has(obj(row.job).net) || !offer || offer.kind !== 'node') return true;
+        let lent = offer.network_for;
+        if (!lent) {
+            if (!ctx.rented) ctx.rented = new Set(db ? (await db.many("SELECT machine FROM run_compute_rentals WHERE state <> 'released' AND machine IS NOT NULL")).map((r) => r.machine) : []);
+            lent = ctx.rented.has(offer.node_id) ? 'everyone' : 'owner';
+        }
+        if (lent === 'everyone') return true;
+        const person = personOf(row.requester);
+        if (!person) return false;
+        if (offer.trust === 'user-owned') return offer.owner === person;
+        if (!ctx.owners) ctx.owners = new Map((await ownedOffers(ctx.fresh ? { maxAgeMs: 0 } : {})).map((o) => [o.node_id, o.owner]));
+        return ctx.owners.get(offer.node_id) === person;
+    }
     // Who claims a slot (claim()): this placer's own claims never keep its own job from a retry.
     const placer = `plc_${require('node:crypto').randomBytes(8).toString('hex')}`;
     /**
@@ -272,7 +298,7 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
      *
      * @returns {Promise<{ok: boolean, offer?: object, code?: string, detail?: string}>}
      */
-    async function pinStatus(nodeId, runtimeClass, requester = null, { fresh = false } = {}) {
+    async function pinStatus(nodeId, runtimeClass, requester = null, { fresh = false, net = 'none' } = {}) {
         const want = workerCapability(runtimeClass);
         if (!/^dev_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(nodeId || ''))) {
             return { ok: false, code: 'run.job.node_offline', detail: 'node must be a machine id (dev_…)' };
@@ -304,6 +330,7 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         }
         if (!(offer.capabilities || []).includes(want)) return { ok: false, code: 'run.job.worker_failed', detail: `machine ${nodeId} does not run ${runtimeClass} jobs` };
         if (!offer.health || offer.health.status !== 'up') return { ok: false, code: 'run.job.node_offline', detail: `machine ${nodeId} is not connected` };
+        if (!(await lends(offer, { job: { net }, requester }, { fresh }))) return { ok: false, code: NO_CONNECTION, detail: WAITING[NO_CONNECTION] };
         // At submit refuse an unavailable class. Already queued pins still wait for terms to reopen in choose().
         if (fresh && !await contributorAllows(offer, { class: runtimeClass })) {
             return { ok: false, code: 'run.job.worker_failed', detail: 'this community machine does not offer that job right now' };
@@ -392,21 +419,35 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
 
     /**
      * Right before the send (server/jobs/poller.js): the chosen machine is asked about again, afresh, since the terms
-     * may have been turned off or the machine changed hands while the job waited. → boolean; throws PlacementError.
+     * may have been turned off or the machine changed hands while the job waited. A job that may reach the internet
+     * reads the machine's offer again too: its owner may have stopped lending the connection (why.code says so then).
+     * → boolean; throws PlacementError.
      */
-    const confirm = (row, chosen) => contributorAllows(chosen, row);
+    async function confirm(row, chosen, why = null) {
+        if (!(await contributorAllows(chosen, row))) return false;
+        if (!NETWORKED.has(obj(row.job).net) || !chosen || chosen.kind !== 'node') return true;
+        const offer = [...(await offers('node', { maxAgeMs: 0 })), ...(await ownedOffers({ maxAgeMs: 0 }))]
+            .find((o) => o && o.kind === 'node' && o.offer_id === chosen.offer_id && o.node_id === chosen.node_id);
+        if (!offer) return false;
+        if (await lends(offer, row, { fresh: true })) return true;
+        if (why) why.code = NO_CONNECTION;
+        return false;
+    }
 
     /**
      * The node to run this job on, or null when no offer is eligible. The requirements are the job's own
      * (the contract's default was filled in at submit), plus the class it runs. A job that names a machine
      * (Codes C9c) is placed only there: the placer is not asked, and a machine that is not usable is an error,
-     * never a quieter placement somewhere else.
+     * never a quieter placement somewhere else. Null because only machines that keep their connection for their owner
+     * could take it sets why.code (run.no_connection_lent).
      */
-    async function choose(row, { tick = null } = {}) {
+    async function choose(row, { tick = null, why = null } = {}) {
         const want = workerCapability(row.class);
         const pinned = typeof obj(row.job).node === 'string' ? obj(row.job).node : null;
         if (pinned) {
-            const status = await pinStatus(pinned, row.class, row.requester);
+            const status = await pinStatus(pinned, row.class, row.requester, { net: obj(row.job).net });
+            // Pinned to a machine that stopped lending its connection: the job waits there, never moves.
+            if (status.code === NO_CONNECTION) { if (why) why.code = NO_CONNECTION; return null; }
             if (!status.ok) throw new PlacementError(status.code, status.detail, { retryable: status.code === 'run.job.node_offline' });
             const o = (await withCapacity([status.offer], row, tick))[0];
             const pinnedSlots = o.capacity?.workers?.[row.class];
@@ -474,6 +515,20 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         // A machine's offer carries its free worker slots at updated_at (contract capacity.workers); subtract only
         // the placed/running jobs Run added since that report so plan() holds overflow queued.
         candidates = await withCapacity(candidates, row, tick);
+        // A job that may reach the internet: only machines that lend it their connection (network_for).
+        const unlent = [];
+        if (NETWORKED.has(obj(row.job).net)) {
+            const ctx = { rented: new Set(rentals.map((r) => r.machine)) };
+            const kept = [];
+            for (const o of candidates) (await lends(o, row, ctx) ? kept : unlent).push(o);
+            candidates = kept;
+        }
+        // Nothing placed, yet a machine the connection rule left out fits the job: that rule alone is why it waits.
+        const waits = () => {
+            if (why && unlent.length && plan(req, unlent, { now: now() }).candidates.some((c) => c.eligible)) why.code = NO_CONNECTION;
+            return null;
+        };
+        if (!candidates.length) return waits();
         const poolId = config.compute && config.compute.job_pool;
         const pool = poolId && config.compute.pools[poolId];
         if (pool) {
@@ -531,7 +586,7 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
         }
         if (!chosen) {
             if (log && log.debug) log.debug(`[Run] job ${row.id}: no eligible offer for ${want} (${result.reasons.join('; ')})`);
-            return null;
+            return waits();
         }
         return {
             // A provider offer has no device: its own id stands for where the job went (the read result's node).
@@ -561,4 +616,4 @@ function createPlacement({ config, db = null, fetchImpl = globalThis.fetch, now 
     };
 }
 
-module.exports = { createContributorCheck, createPlacement, PlacementError, workerCapability, EXTERNAL_PROVIDERS, personOf, publicExplain, displayNameOf, OTHER_MACHINE_REASONS, ACTIVE, TAKEN };
+module.exports = { createContributorCheck, createPlacement, PlacementError, workerCapability, EXTERNAL_PROVIDERS, NETWORKED, NO_CONNECTION, personOf, publicExplain, displayNameOf, OTHER_MACHINE_REASONS, ACTIVE, TAKEN };
