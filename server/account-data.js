@@ -19,7 +19,8 @@
  *   its desk are done, and never an unresolved one. Scoped deletion's `all` ends and erases
  *   them itself by the same rule (server/sessions/deletion.js).
  * - the sessions where they were explicitly granted controls (run_session_control_guests); deletion removes those grants,
- *   and the lines of those sessions' timelines that name them (run_session_actions.actor_subject).
+ *   hands the controls they hold there back to the owner, and removes the lines of those sessions' timelines that name
+ *   them (run_session_actions.actor_subject); a reply or a control request of theirs that comes after writes none.
  * - the jobs they submitted (run_jobs.requester = `user:usr_…`). The export carries the job, its result and its
  *   timings; the placement counts learned about their jobs (placement_outcomes) leave with them too; the row itself stays, because it is the project's record of the work and of what it cost, but the
  *   requester becomes `user:deleted`, so the job no longer leads to a person, and its arguments (what the person sent:
@@ -41,7 +42,7 @@ const { createAccountData, TOPICS } = require('openvibe-sdk/account-data');
 const argsEnd = require('./jobs/args-end');
 const jobs = require('./jobs/store');
 const erasedSubjects = require('./jobs/erased-subjects');
-const { endOpenOf } = require('./sessions/service');
+const { endOpenOf, handBackOf } = require('./sessions/service');
 
 // A session row whose money is settled, or never had any: the erasure may remove it. Billing settles or releases a
 // desktop's hold from its row (billing_state quoted or held), so such a row stays until it has; an unresolved one
@@ -87,11 +88,17 @@ const TABLES = [
     // table map; they are listed as covered in the test's guard.
 ];
 
-/** The jobs the person submitted: their own work, with its result. */
+/**
+ * The jobs the person submitted: their own work, with its result. And the timeline lines that name them (each command
+ * they sent and each lease they held, on their own sessions or as a guest on another's): what the erasure removes
+ * with them, they are given first.
+ */
 async function extraExport(db, subject) {
     const jobs = await db.many(`SELECT id, project_id, class, state, provider, region, job, args_ended, result, ttl_ms, created_at, updated_at, started_ms, finished_ms, wall_ms, usage_read, error_code
         FROM run_jobs WHERE requester = $1 ORDER BY created_at DESC LIMIT 5000`, [`user:${subject}`]);
-    return jobs.length ? [{ name: 'jobs.json', content: jobs }] : [];
+    const lines = await db.many(`SELECT session_id, command_id, kind, action, result, code, created_at
+        FROM run_session_actions WHERE actor_kind = 'person' AND actor_subject = $1 ORDER BY id DESC LIMIT 5000`, [subject]);
+    return [...(jobs.length ? [{ name: 'jobs.json', content: jobs }] : []), ...(lines.length ? [{ name: 'session-actions.json', content: lines }] : [])];
 }
 
 // A session row the erasure may remove: ended, its desk no longer on Bot's machine and its money settled (or none).
@@ -136,6 +143,9 @@ async function extraErase(t, subjects, counts, { account = true, now = Date.now(
     // is named in its timeline: each command they sent and each lease they held (server/sessions/service.js logAction(),
     // persistLease()) carries their bare usr_ id. Those rows go with them, here and in scoped deletion's `all`; the
     // owner's own rows stay. A fill request never names a person: only an AI holder asks for one (createFillRequest()).
+    // The controls they hold there go back to its owner first (the session row's lease names its holder), as scoped
+    // deletion's `view` takes them back; that change's line names the owner.
+    await handBackOf(t, subjects, now, { outbox });
     counts.add(counts.erased, 'run_session_actions', await t.exec('DELETE FROM run_session_actions WHERE actor_subject = ANY($1::text[])', [subjects]));
     const cancelled = await jobs.cancelQueuedOf(t, forms, now);
     // run.job.cancelled for each, with the person's agent step, while the row still names them (the contract's
