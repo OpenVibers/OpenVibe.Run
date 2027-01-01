@@ -189,9 +189,16 @@ const BEA = ids.newId('user');      // whose job it mostly is
             const two = await queue('public');
             afterChoose = () => comm('owner');
             await tick();
-            afterChoose = null;
             assert.deepEqual(sent, [], 'sent to a machine that stopped lending its connection');
             assert.equal(await waiting(two.id), LENT);
+
+            // placement-connection-lent::repeat-withdrawal — lent again at the next choice and kept again by the send: the
+            // reason stays on the job (the send's read compares what is saved, not the row the tick began with).
+            comm('everyone');
+            await tick();
+            afterChoose = null;
+            assert.deepEqual(sent, [], 'withdrawn a second time: still not sent');
+            assert.equal(await waiting(two.id), LENT, 'withdrawn a second time: the reason is kept');
 
             // It ran out of time waiting for that alone: its end says so, in the API's answer and in the person's step.
             at += 60 * 60_000;
@@ -201,6 +208,23 @@ const BEA = ids.newId('user');      // whose job it mostly is
             assert.equal(ended.state, 'expired');
             assert.deepEqual(ended.error, { code: 'run.job.unplaceable', detail: WORDS });
             assert.equal(agentStepOf(await store.get(t.db, two.id), 'expired').reason, WORDS);
+
+            // placement-connection-lent::repeat-withdrawal — withdrawn twice, then lent through the send: it goes once,
+            // and the reason is gone.
+            const four = await queue('public');
+            afterChoose = () => comm('owner');
+            comm('everyone');
+            await tick();
+            comm('everyone');
+            await tick();
+            assert.deepEqual(sent, []);
+            assert.equal(await waiting(four.id), LENT, 'kept after the second withdrawal');
+            afterChoose = null;
+            comm('everyone');
+            await tick();
+            await tick();
+            assert.deepEqual(sent.map((s) => s.id), [four.id], 'lent through the send: sent once');
+            assert.equal(await waiting(four.id), null, 'and the reason is cleared');
 
             // A job with no network never waits for this.
             comm('owner');

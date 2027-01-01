@@ -335,7 +335,9 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
             }
             if (!allowed) {
                 noOffer.add(row.id);
-                await noteWaiting(row, why.code);
+                // Compared with the record read just above, not the page's row: the clear after the choice may already
+                // have removed the reason the page still shows, and it is saved again here.
+                await noteWaiting(current, why.code);
                 return note(row.id, 'queued', { reason: why.code || 'contributor_terms' });
             }
         }
