@@ -6,7 +6,8 @@
 // store on a migrated database; Network's lists and Bot are stubs.
 //   node test/placement-connection-lent.test.js
 const assert = require('node:assert/strict');
-const { ids } = require('openvibe-contracts');
+const contracts = require('openvibe-contracts');
+const { ids } = contracts;
 const { testDb } = require('./helpers/db');
 const { boot, check, done } = require('./helpers/app');
 const store = require('../server/jobs/store');
@@ -246,6 +247,22 @@ const BEA = ids.newId('user');      // whose job it mostly is
             assert.equal(read.json.explain.line, WORDS);
             const plain = await app.call('GET', `/api/v1/jobs/${id}`, as);
             assert.equal(plain.json.waiting, undefined, 'the plain read stays the contract\'s shape');
+        });
+
+        await check('dispatch::placed-explain-shape: a placed job read with ?explain=1 has no waiting, and without explain it is the contract', async () => {
+            const made = await app.call('POST', '/api/v1/jobs', { ...as, body: app.request({ egress: 'public' }) });
+            assert.equal(made.status, 201, made.text);
+            const id = made.json.job.id;
+            // Placed while the waiting reason is still on the row: the reason is a queued job's only.
+            await app.db.query(`UPDATE run_jobs SET state = 'placed', node_id = $2, provider = 'self', region = 'eu',
+                job = job || jsonb_build_object('waiting', $3::text, 'placed_at', $4::bigint) WHERE id = $1`, [id, COMM, LENT, Date.now()]);
+            const read = await app.call('GET', `/api/v1/jobs/${id}?explain=1`, as);
+            assert.equal(read.status, 200, read.text);
+            assert.equal(read.json.state, 'placed');
+            assert.ok(!Object.hasOwn(read.json, 'waiting'), 'a placed job says no waiting at all');
+            const { explain: _explain, ...body } = read.json;
+            const valid = contracts.validate('run.job-read-result@1', body);
+            assert.ok(valid.valid, JSON.stringify(valid.errors));
         });
     } finally {
         await app.close();
