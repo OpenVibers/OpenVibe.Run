@@ -203,7 +203,7 @@ function createApp(opts = {}) {
         sessionsRouter({
             sessions,
             grantOwnerOnly: Boolean(config.sessions && config.sessions.grantOwnerOnly),
-            deletion: config.sessions.deletionEnabled ? require('./sessions/deletion').createDeletion({ db, sessions, now, events, stream }) : null,
+            deletion: config.sessions.deletionEnabled ? require('./sessions/deletion').createDeletion({ db, sessions, now, events, stream, outbox }) : null,
         }),
         require('./api/races').racesRouter({ races, apiAuth }),
         require('./api/workflows').workflowsRouter({ starts, apiAuth }),

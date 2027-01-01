@@ -57,11 +57,12 @@ function parse(body) {
     return { scope: b.scope, target };
 }
 
-function createDeletion({ db, sessions, now = () => Date.now(), events = null, stream = null }) {
+function createDeletion({ db, sessions, now = () => Date.now(), events = null, stream = null, outbox = null }) {
     // The account erase for `all` leaves run_sessions alone: this module erases the sessions it has stopped itself, and
     // keeps the ones whose desk may still be on its machine (or that opened while it ran) until they are stopped. The
-    // queued jobs it ends get their run.job.cancelled and their stream's end (events, stream: the app's).
-    const erasing = accountData.create({ db, keep: ['run_sessions'], events, stream, now });
+    // queued jobs it ends get their run.job.cancelled and their stream's end (events, stream: the app's); the controls
+    // the person held on another's session go back to its owner with its run.session.control_lease_changed (outbox).
+    const erasing = accountData.create({ db, keep: ['run_sessions'], events, stream, outbox, now });
 
     function record(scope, target) {
         const erased = {};

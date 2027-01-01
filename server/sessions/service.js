@@ -159,6 +159,58 @@ async function endOpenOf(t, owners, at, { outbox = null, detail = 'its account w
     return n;
 }
 
+/**
+ * A lease change in the caller's transaction, with the session-row lock held: the row's lease, its
+ * run.session.control_lease_changed (`outbox` given) and its timeline line, all at `at`. → the lease
+ */
+async function writeLease(t, outbox, row, lease, reason, at) {
+    contracts.assertValid('common.control-lease@1', lease);
+    await store.update(t, row.id, { control_lease: lease, updated_at: at });
+    if (outbox) {
+        const prepared = outbox.events.prepare({
+            event_type: 'run.session.control_lease_changed', version: 1, source: 'run', actor: ACTOR,
+            timestamp: new Date(at).toISOString(), subject: { type: 'session', id: row.id },
+            visibility: 'internal', priority: 'low', payload: { session_id: row.id, reason, lease },
+        }, { now: at });
+        contracts.assertValid('events.event-envelope@1', prepared);
+        await t.maybe(`INSERT INTO ${EVENTS_TABLE} (event_id, envelope, created_at) VALUES ($1, $2, $3) ON CONFLICT (event_id) DO NOTHING RETURNING id`,
+            [`run:${row.id}:control-lease:${lease.seq}`, JSON.stringify(prepared), at]);
+    }
+    await t.maybe(`INSERT INTO run_session_actions (session_id,command_id,kind,action,actor_kind,actor_subject,result,created_at)
+        VALUES ($1,$2,'control',$3,$4,$5,'ack',$6) RETURNING id`, [row.id,`control:${lease.seq}`,reason,lease.holder.kind,lease.holder.subject || '',at]);
+    return lease;
+}
+
+/**
+ * Inside the erasure's transaction (server/account-data.js, account deletion and scoped deletion's `all`): a session of
+ * someone else whose controls one of these people (bare usr_ ids) holds as a guest goes back to its owner, as scoped
+ * deletion's `view` takes it back: its lease no longer names them, and a command of theirs still on its way finds a new
+ * epoch (verifyController). An ended session's stored lease says nobody, as controlLease() already answers for it.
+ * → sessions handed back
+ */
+async function handBackOf(t, subjects, at, { outbox = null } = {}) {
+    if (!subjects.length) return 0;
+    const forms = subjects.map((s) => `user:${s}`);
+    const held = await t.many(`SELECT id FROM run_sessions WHERE control_lease->'holder'->>'kind' = 'person'
+        AND control_lease->'holder'->>'subject' = ANY($1::text[]) AND NOT (owner = ANY($2::text[])) ORDER BY id`, [subjects, forms]);
+    let n = 0;
+    for (const { id } of held) {
+        const fresh = await store.lock(t, id);
+        const lease = fresh && fresh.control_lease;
+        if (!lease || !lease.holder || lease.holder.kind !== 'person' || !subjects.includes(lease.holder.subject) || forms.includes(fresh.owner)) continue;
+        const owner = String(fresh.owner || '');
+        const person = /^user:usr_/.test(owner) && fresh.state !== 'ended';
+        const next = { ...lease, holder: person ? { kind: 'person', subject: owner.slice(5) } : { kind: 'nobody', subject: null },
+            since_ms: at, expires_ms: person ? at + 60_000 : null, seq: lease.seq + 1 };
+        if (fresh.state === 'ended') {
+            contracts.assertValid('common.control-lease@1', next);
+            await t.exec('UPDATE run_sessions SET control_lease = $2::jsonb WHERE id = $1', [id, JSON.stringify(next)]);
+        } else await writeLease(t, outbox, fresh, next, person ? 'owner_take_back' : 'expired', at);
+        n++;
+    }
+    return n;
+}
+
 class SessionError extends Error {
     constructor(status, code, detail) { super(detail || code); this.status = status; this.code = code; this.detail = detail; }
 }
@@ -382,19 +434,7 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     // Call only while holding the session-row lock. This sequences the lease and its audit
     // together; a stale caller cannot write a second holder with the same sequence.
     async function persistLease(t, row, lease, reason) {
-        contracts.assertValid('common.control-lease@1', lease);
-        await store.update(t, row.id, { control_lease: lease, updated_at: now() });
-        const prepared = outbox.events.prepare({
-            event_type: 'run.session.control_lease_changed', version: 1, source: 'run', actor: ACTOR,
-            timestamp: new Date(now()).toISOString(), subject: { type: 'session', id: row.id },
-            visibility: 'internal', priority: 'low', payload: { session_id: row.id, reason, lease },
-        }, { now: now() });
-        contracts.assertValid('events.event-envelope@1', prepared);
-        await t.maybe(`INSERT INTO ${EVENTS_TABLE} (event_id, envelope, created_at) VALUES ($1, $2, $3) ON CONFLICT (event_id) DO NOTHING RETURNING id`,
-            [`run:${row.id}:control-lease:${lease.seq}`, JSON.stringify(prepared), now()]);
-        await t.maybe(`INSERT INTO run_session_actions (session_id,command_id,kind,action,actor_kind,actor_subject,result,created_at)
-            VALUES ($1,$2,'control',$3,$4,$5,'ack',$6) RETURNING id`, [row.id,`control:${lease.seq}`,reason,lease.holder.kind,lease.holder.subject || '',now()]);
-        return lease;
+        return writeLease(t, outbox, row, lease, reason, now());
     }
     async function expireLocked(t, row) {
         const lease = leaseOf(row);
@@ -427,6 +467,10 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     async function requestControl(row, actor, { take = true } = {}) {
         return changeControl(row, async (t, fresh, current) => {
             const target = actorHolder(actor, fresh);
+            // A guest asks only while their share lasts: one erased or withdrawn after the route's guest check neither
+            // takes the desk nor is named in a request.
+            if (target.kind === 'person' && target.subject !== bare(fresh.owner)
+                && !await t.maybe('SELECT 1 FROM run_session_control_guests WHERE session_id = $1 AND subject = $2 FOR SHARE', [fresh.id, target.subject])) throw noControl();
             if (sameHolder(current.holder, target)) return current;
             if (current.holder.kind !== 'nobody' || !take) {
                 const prepared = outbox.events.prepare({ event_type: 'run.session.control_requested', version: 1, source: 'run', actor: ACTOR,
@@ -747,9 +791,15 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     async function logAction(row, id, cmd, actor, result, code) {
         const kind = String(cmd.kind || 'unknown').slice(0, 40);
         const action = kind === 'browser' && cmd.value && typeof cmd.value.action === 'string' ? cmd.value.action.slice(0, 48) : null;
+        // A guest's line is written only while their share lasts: a reply that comes back after their account was
+        // erased (or their share withdrawn) names no one who is gone. The share row is locked for the check, so an
+        // erasure deleting it either waits for this line (and then deletes it too) or has committed (and no line is written).
+        const guest = actor.kind === 'person' && String(actor.subject || '') !== bare(row.owner);
         await db.maybe(`INSERT INTO run_session_actions (session_id, command_id, kind, action, actor_kind, actor_subject, result, code, created_at)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, [row.id, String(id).slice(0, 64), kind, action, actor.kind,
-            String(actor.subject || '').slice(0, 200), String(result).slice(0, 24), code ? String(code).slice(0, 80) : null, now()]);
+            SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9
+            WHERE NOT $10::boolean OR EXISTS (SELECT 1 FROM run_session_control_guests WHERE session_id = $1 AND subject = $6 FOR SHARE)
+            RETURNING id`, [row.id, String(id).slice(0, 64), kind, action, actor.kind,
+            String(actor.subject || '').slice(0, 200), String(result).slice(0, 24), code ? String(code).slice(0, 80) : null, now(), guest]);
     }
     async function timeline(row, limit = 50, before = null) {
         const n = Math.min(100, Math.max(1, Number(limit) || 50));
@@ -1358,4 +1408,4 @@ function createSessions({ config, db, desks, outbox, now = () => Date.now(), log
     };
 }
 
-module.exports = { createSessions, SessionError, frameOf, endOpenOf, meterSession, OPERATION, OPERATION_DESKTOP, SOURCE };
+module.exports = { createSessions, SessionError, frameOf, endOpenOf, handBackOf, meterSession, OPERATION, OPERATION_DESKTOP, SOURCE };

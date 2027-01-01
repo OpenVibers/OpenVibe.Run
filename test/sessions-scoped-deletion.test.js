@@ -9,7 +9,7 @@ function fakeDesks() {
     const desktops = new Map();
     const exports = [];
     const out = {
-        desktops, exports, failEnd: 0, gate: null, entered: null,
+        desktops, exports, failEnd: 0, gate: null, entered: null, actGate: null, actEntered: null,
         enabled: true,
         async hosts() { return [{ machine_id: 'dev_01J8Z4M2Q0R7T9YV3K6N8P1W2C', trust: 'first-party', shared: true, online: true, free: 9 }]; },
         async lease(_host, subject, body) { desktops.set(body.desk, { subject, profile: { cookies: [], origins: [] } }); return body; },
@@ -22,6 +22,9 @@ function fakeDesks() {
             return desktops.delete(desk) ? { ended: true } : null;
         },
         async act(_host, desk, _subject, command) {
+            // actGate: the next command whose id starts with `slow` waits until the test opens it (its reply comes late);
+            // actEntered() fires once it was sent.
+            if (out.actGate && String(command.id).startsWith('slow')) { const g = out.actGate; out.actGate = null; if (out.actEntered) out.actEntered(); await g; }
             const local = desktops.get(desk);
             const { action } = command.value || {};
             if (action === 'profile_import') { local.profile = structuredClone(command.value.profile); return { id: command.id, result: 'ack', data: { done: true } }; }
@@ -350,6 +353,119 @@ function fakeDesks() {
             };
             try { await remove({ scope: 'view', session_id: s.id, subject: guestId }); } finally { t.db.exec = exec; }
             assert.deepEqual(await late, { code: 'run.session.control_held' }, 'the command was sent after the share was revoked');
+            await request('POST', '/sessions/' + s.id + '/end');
+        });
+
+        // A guest on someone else's session is named in its timeline (each command they sent, each lease they held):
+        // their own `all`, and their account's erasure, take those lines with them; the owner's stay.
+        for (const how of ['all', 'account']) await check(`${how}: a guest's lines in another person's timeline go with the guest, the owner's stay`, async () => {
+            const visitor = ids.newId('user');
+            const as = { token: t.network.signUser({ subject: visitor }) };
+            const s = await open();
+            await request('POST', '/sessions/' + s.id + '/commands', { body: { id: 'owner-read', kind: 'browser', value: { action: 'read' } } });
+            await request('POST', '/sessions/' + s.id + '/control/grant', { body: { holder: { kind: 'person', subject: visitor } } });
+            const sent = await request('POST', '/sessions/' + s.id + '/commands', { as, body: { id: 'guest-read', kind: 'browser', value: { action: 'read' } } });
+            assert.equal(sent.result, 'ack', 'set-up: the guest drove the desk');
+            // Only an AI holder asks for a blind sign-in, so no fill request can name the guest.
+            await request('POST', '/sessions/' + s.id + '/fill-requests', { as, body: { origin: 'https://guest.example' }, status: 403 });
+            const named = async () => Number((await t.db.one('SELECT count(*)::int AS n FROM run_session_actions WHERE session_id = $1 AND actor_subject = $2', [s.id, visitor])).n);
+            assert.ok(await named() >= 2, 'set-up: the timeline names the guest for the lease and the command');
+            const lines = async () => (await t.db.many('SELECT id FROM run_session_actions WHERE session_id = $1 AND actor_subject <> $2 ORDER BY id', [s.id, visitor])).map((r) => Number(r.id));
+            const mine = await lines();
+            let erased;
+            if (how === 'all') erased = (await remove({ scope: 'all' }, { as })).erased;
+            else erased = (await require('../server/account-data').create({ db: t.db, log: { log() {}, warn() {}, error() {} } }).erase([visitor])).erased;
+            assert.equal(await named(), 0, "the guest's id left the owner's timeline");
+            assert.ok(erased.run_session_actions >= 2, `the record counts them: ${JSON.stringify(erased)}`);
+            const after = await lines();
+            assert.deepEqual(after.slice(0, mine.length), mine, "the owner's own lines stay");
+            assert.ok(after.length <= mine.length + 1, 'beside them, at most the line of the controls going back to the owner');
+            assert.ok(!JSON.stringify((await request('GET', '/sessions/' + s.id + '/timeline?limit=100')).actions).includes(visitor), 'the owner no longer reads the guest in the timeline');
+            await request('POST', '/sessions/' + s.id + '/end');
+        });
+
+        // The guest's erasure, each way: their own `all`, or their account's deletion.
+        const eraseGuest = async (how, visitor, as) => (how === 'all' ? await remove({ scope: 'all' }, { as })
+            : await require('../server/account-data').create({ db: t.db, outbox: t.app.locals.outbox, log: { log() {}, warn() {}, error() {} } }).erase([visitor]));
+        const guestLines = async (id, visitor) => Number((await t.db.one('SELECT count(*)::int AS n FROM run_session_actions WHERE session_id = $1 AND actor_subject = $2', [id, visitor])).n);
+        const storedLease = async (id) => (await t.db.one('SELECT control_lease FROM run_sessions WHERE id = $1', [id])).control_lease;
+
+        // The session row's lease names its holder too: controls an erased guest held go back to the owner (as `view`
+        // takes them back), with the change's event; an ended session's stored lease no longer names them either.
+        for (const how of ['all', 'account']) await check(`${how}: the controls an erased guest held go back to the owner, and no lease names them`, async () => {
+            const visitor = ids.newId('user');
+            const as = { token: t.network.signUser({ subject: visitor }) };
+            const s = await open();
+            const ended = await open();
+            for (const one of [s, ended]) await request('POST', '/sessions/' + one.id + '/control/grant', { body: { holder: { kind: 'person', subject: visitor } } });
+            await request('POST', '/sessions/' + ended.id + '/end');
+            assert.equal((await storedLease(ended.id)).holder.subject, visitor, 'set-up: the ended session stored the guest as its holder');
+            const before = (await storedLease(s.id)).seq;
+            await eraseGuest(how, visitor, as);
+            for (const one of [s, ended]) assert.ok(!JSON.stringify(await storedLease(one.id)).includes(visitor), `${one.id}: the stored lease no longer names the guest`);
+            const lease = (await request('GET', '/sessions/' + s.id + '/control')).lease;
+            assert.deepEqual(lease.holder, { kind: 'person', subject }, 'the owner holds the controls again');
+            assert.equal(lease.seq, before + 1, 'a new epoch: a command of the guest still on its way is not sent');
+            assert.equal((await storedLease(ended.id)).holder.kind, 'nobody');
+            const event = await t.db.maybe(`SELECT envelope FROM run_events_outbox WHERE event_id = $1`, [`run:${s.id}:control-lease:${lease.seq}`]);
+            assert.ok(event, 'run.session.control_lease_changed is written with the hand-back');
+            assert.ok(!JSON.stringify(event.envelope).includes(visitor), 'and it does not name the guest');
+            const sent = await request('POST', '/sessions/' + s.id + '/commands', { body: { id: 'owner-after', kind: 'browser', value: { action: 'read' } } });
+            assert.equal(sent.result, 'ack', 'the owner drives their desk at once, without waiting for the lease to run out');
+            assert.equal(await guestLines(s.id, visitor), 0);
+            await request('POST', '/sessions/' + s.id + '/end');
+        });
+
+        // LATE: the guest's command was sent before the erasure and its reply comes after it.
+        for (const how of ['all', 'account']) await check(`${how}: a guest's command answered after their erasure writes no line naming them`, async () => {
+            const visitor = ids.newId('user');
+            const as = { token: t.network.signUser({ subject: visitor }) };
+            const s = await open();
+            await request('POST', '/sessions/' + s.id + '/control/grant', { body: { holder: { kind: 'person', subject: visitor } } });
+            let reply;
+            desks.actGate = new Promise((resolve) => { reply = resolve; });
+            const sent = new Promise((resolve) => { desks.actEntered = resolve; });
+            const pending = t.call('POST', '/api/v1/sessions/' + s.id + '/commands', { ...as, body: { id: 'slow-guest', kind: 'browser', value: { action: 'read' } } });
+            await sent;
+            await eraseGuest(how, visitor, as);
+            assert.equal(await guestLines(s.id, visitor), 0, 'set-up: the erasure took their lines');
+            reply();
+            assert.equal((await pending).status, 200, 'the command had reached the desk');
+            desks.actEntered = null;
+            assert.equal(await guestLines(s.id, visitor), 0, 'the late reply named the erased guest in the owner\'s timeline');
+            await request('POST', '/sessions/' + s.id + '/end');
+        });
+
+        // CHANGED WHILE IT WAITED: the route found the guest's share, then the erasure took it before the command or the
+        // control request was made. Neither is sent or takes the desk, and neither writes a line naming them.
+        for (const how of ['all', 'account']) await check(`${how}: a guest whose share went after the route's check neither drives nor takes the desk, nor is named`, async () => {
+            const visitor = ids.newId('user');
+            const as = { token: t.network.signUser({ subject: visitor }) };
+            const s = await open();
+            await request('POST', '/sessions/' + s.id + '/control/grant', { body: { holder: { kind: 'person', subject: visitor } } });
+            await request('POST', '/sessions/' + s.id + '/control/grant', { body: { holder: { kind: 'nobody' } } });
+            const checked = await t.app.locals.sessions.get(s.id);   // what the route read before the erasure
+            await eraseGuest(how, visitor, as);
+            const guestActor = { kind: 'person', subject: visitor };
+            await assert.rejects(t.app.locals.sessions.requestControl(checked, guestActor), (e) => e.code === 'run.session.control_held');
+            assert.equal((await storedLease(s.id)).holder.kind, 'nobody', 'the erased guest did not take the free desk');
+            await assert.rejects(t.app.locals.sessions.act(await t.app.locals.sessions.get(s.id), { id: 'late-guest', kind: 'browser', value: { action: 'read' } }, guestActor), (e) => e.code === 'run.session.control_held');
+            assert.equal(await guestLines(s.id, visitor), 0, 'no line names the erased guest');
+            await request('POST', '/sessions/' + s.id + '/end');
+        });
+
+        // What the erasure removes with the guest, their export gives them first.
+        await check("export: the timeline lines that name a person are in their export", async () => {
+            const visitor = ids.newId('user');
+            const as = { token: t.network.signUser({ subject: visitor }) };
+            const s = await open();
+            await request('POST', '/sessions/' + s.id + '/control/grant', { body: { holder: { kind: 'person', subject: visitor } } });
+            await request('POST', '/sessions/' + s.id + '/commands', { as, body: { id: 'guest-export', kind: 'browser', value: { action: 'read' } } });
+            const part = await require('../server/account-data').create({ db: t.db, log: { log() {}, warn() {}, error() {} } }).exportPart(visitor);
+            const file = part.files.find((f) => f.name === 'session-actions.json');
+            assert.ok(file, `session-actions.json is in the part: ${part.files.map((f) => f.name)}`);
+            assert.deepEqual(file.content.map((r) => r.command_id).sort(), ['control:' + (await storedLease(s.id)).seq, 'guest-export'].sort());
+            assert.ok(file.content.every((r) => r.session_id === s.id));
             await request('POST', '/sessions/' + s.id + '/end');
         });
 
