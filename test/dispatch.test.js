@@ -724,6 +724,7 @@ async function main() {
             assert.deepStrictEqual(hidden.rejected, [{ id: 'off_down', why: 'health down' }]);
             assert.strictEqual(hidden.others_hidden, 2);
             assert.ok(!JSON.stringify(hidden).includes('off_other') && !JSON.stringify(hidden).includes('off_none'));
+            assert.ok(!Object.hasOwn(explained.json, 'waiting'), 'a placed job has no waiting beside explain');
             const { explain: _explain, ...contractBody } = explained.json;
             assert.ok(contracts.validate('run.job-read-result@1', contractBody).valid, 'the contract body is unchanged beside explain');
             bot.start(mine.job_id);

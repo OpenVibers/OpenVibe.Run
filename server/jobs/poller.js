@@ -260,12 +260,22 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
     }
 
     /**
+     * Why the job waits (util WAITING key, or null), kept on its record when it changes: GET /jobs/:id?explain=1 and the
+     * job's end read it. A write that fails is logged; the next tick writes it again.
+     */
+    async function noteWaiting(row, code) {
+        if ((obj(row.job).waiting || null) === (code || null)) return;
+        try { await store.noteWaiting(db, row.id, code || null); } catch (e) { warnSlowly(row, now(), `[Run] job ${row.id}: why it waits was not saved (${e.message})`); }
+    }
+
+    /**
      * Placement: a queued job is placed on a node advertising worker:<class> and sent to Bot once. `tick` is the tick's
      * shared view of who is placed (read once a tick, server/dispatch/placement.js); a call outside a tick reads afresh.
      */
     async function placeOne(row, at, tick = null) {
         let chosen;
-        try { chosen = await placement.choose(row, { tick }); }
+        const why = {};
+        try { chosen = await placement.choose(row, { tick, why }); }
         catch (e) {
             // Network unreachable: nothing is decided, the job stays queued and the next tick tries again.
             // The message is the same for every queued job (the read is one call per tick), so it is logged
@@ -280,8 +290,10 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
             // first (ADR-036 section 2), so a waiting job never fails on a transient absence.
             if (at - noOfferWarnedAt >= 60_000) { noOfferWarnedAt = at; log.warn(`[Run] no node offers ${workerCapability(row.class)} yet; queued jobs wait until their ttl`); }
             noOffer.add(row.id);
-            return note(row.id, 'queued', { reason: 'unplaceable' });
+            await noteWaiting(row, why.code);
+            return note(row.id, 'queued', { reason: why.code || 'unplaceable' });
         }
+        await noteWaiting(row, null);
         let frame;
         try {
             frame = store.frameOf(row.job);
@@ -316,12 +328,18 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
         // turned off meanwhile keep the job queued for another machine; a read that fails is a retry, never a yes.
         if (placement.confirm) {
             let allowed;
-            try { allowed = await placement.confirm(row, chosen); } catch (e) {
+            try { allowed = await placement.confirm(row, chosen, why); } catch (e) {
                 stat.last_error = e.message;
                 warnSlowly(row, at, `[Run] job ${row.id}: the contributor's terms could not be read (${e.code || e.message}); the next poll tries again`);
                 return note(row.id, 'queued', { reason: e.code || 'contributor.check_unavailable' });
             }
-            if (!allowed) { noOffer.add(row.id); return note(row.id, 'queued', { reason: 'contributor_terms' }); }
+            if (!allowed) {
+                noOffer.add(row.id);
+                // Compared with the record read just above, not the page's row: the clear after the choice may already
+                // have removed the reason the page still shows, and it is saved again here.
+                await noteWaiting(current, why.code);
+                return note(row.id, 'queued', { reason: why.code || 'contributor_terms' });
+            }
         }
         // The chosen machine's slot, taken right before the send: another poller may have filled it since this tick read
         // who is placed, or be sending this very job. Either way the job waits queued for the next tick.

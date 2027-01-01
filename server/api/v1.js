@@ -37,7 +37,7 @@
 const express = require('express');
 const contracts = require('openvibe-contracts');
 const { ids } = contracts;
-const { fail, iso, isJobId } = require('../util');
+const { fail, iso, isJobId, WAITING } = require('../util');
 const store = require('../jobs/store');
 const { createDrain } = require('../drain');
 const inputRefs = require('../jobs/input-refs');
@@ -158,7 +158,7 @@ function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inpu
         // A pinned machine (Codes C9c): the job is refused now when it is not connected, never placed on another one.
         if (body.node) {
             let pin;
-            try { pin = await dispatch.pinStatus(body.node, body.class, requester, { fresh: true }); } catch (e) {
+            try { pin = await dispatch.pinStatus(body.node, body.class, requester, { fresh: true, net: body.egress || 'none' }); } catch (e) {
                 fail(503, 'run.dispatch.no_offers', `Run could not read which machines are connected (${e.code || e.message})`);
             }
             if (!pin.ok) fail(pin.code === 'run.job.node_offline' ? 409 : 422, pin.code, pin.detail);
@@ -212,10 +212,17 @@ function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inpu
         const row = await getJob(req, req.params.id, { delegated: true });
         if (!row) fail(404, 'run.job_not_found', 'no such job');
         // Placement A1: the default answer is exactly run.job-read-result@1 (its contract forbids extra fields), so the
-        // one line saying why rides beside it when the caller asks with ?explain=1.
+        // one line saying why rides beside it when the caller asks with ?explain=1. A queued job that waits for a reason
+        // Run can name (util WAITING) answers it as `waiting` { code, detail }, and that line is its explain line; a
+        // queued job with no such reason answers `waiting: null`. Any other state has no `waiting` at all, so the body
+        // beside `explain` stays exactly the contract's.
         const job = store.readResult(row);
         if (req.query.explain !== '1') return res.json(job);
-        res.json({ ...job, explain: row.placement_explain ? { line: row.placement_line || row.placement_explain.line, ranked: row.placement_explain.ranked || [], rejected: row.placement_explain.rejected || [], others_hidden: Number(row.placement_explain.others_hidden) || 0 } : null });
+        const queued = row.state === 'queued';
+        const code = queued && row.job && row.job.waiting;
+        const waiting = code && Object.hasOwn(WAITING, String(code)) ? { code, detail: WAITING[code] } : null;
+        res.json({ ...job, explain: row.placement_explain ? { line: row.placement_line || row.placement_explain.line, ranked: row.placement_explain.ranked || [], rejected: row.placement_explain.rejected || [], others_hidden: Number(row.placement_explain.others_hidden) || 0 }
+            : waiting ? { line: waiting.detail, ranked: [], rejected: [], others_hidden: 0 } : null, ...(queued ? { waiting } : {}) });
     }));
 
     // ── POST /jobs/:id/cancel — run.job.cancel ─────────────────────────────────

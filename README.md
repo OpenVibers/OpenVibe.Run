@@ -76,6 +76,13 @@ placed from the Fabric's offers and actually runs — the poller in `server/jobs
   `owner`) whose requirements name `user-owned`. Network keeps such offers off the public list, so Run reads them,
   owners included, from `GET /internal/resources?kind=node&trust=user-owned` with its own client
   (`network.registry.read`); a user-owned offer on the public list is never used.
+- A job that may reach the internet (`egress` `public` or `openvibe-only`) goes only to a machine that lends its
+  connection (`platform.resource-offer@1` `network_for`, contracts 0.523.0): `everyone` lends it; `owner` keeps it for
+  the owner's own jobs. An offer that does not say counts as `owner`, except on a machine Run rented, which follows its
+  offer. A job with no network goes anywhere. The choice, a pinned job's check and the last check before the send all
+  apply it. A job that waits only for this says so: `run.no_connection_lent` ("No machine that lends its internet
+  connection is free right now. Without internet access this job could start at once.") in `GET /api/v1/jobs/:id?explain=1`
+  (`waiting`), in its end if it runs out of time, and as the 422 of a pinned submit.
 - The poller (`server/jobs/poller.js`): the ttl sweep, the send, the mirror, the cancel-on-Bot and the job's stdout
   into the stream.
 
@@ -442,7 +449,7 @@ run that kind now (our own and shared nodes first, then the pools' providers' li
 Vast, RunPod, GPU.ai), cheapest first, with the pick and why any route cannot run.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.522.0
+- openvibe-contracts: v0.523.0
 - openvibe-sdk: v0.266.0
 - openvibe-shared: v4.590.0
 <!-- versions:end -->

@@ -39,6 +39,11 @@ Notable changes to OpenVibe.Run. The service is unreleased; everything below is 
 
 ### Added
 
+- A job that may reach the internet (egress `public` or `openvibe-only`) goes only to a machine whose owner lends its
+  connection (`network_for`, openvibe-contracts v0.523.0): `everyone` lends it, `owner` keeps it for the owner's own
+  jobs, and an offer that does not say is `owner` unless Run rented the machine. A job with no network goes anywhere.
+  A job that waits only for this says so (`run.no_connection_lent`) in `GET /api/v1/jobs/:id?explain=1`, at its end
+  and as the 422 of a pinned submit.
 - Contributor terms decide which community machines take a job (follow-up of plan new 339), off unless
   `RUN_CONTRIBUTOR_TERMS=on`. On, a job goes to a community machine only while a person's terms in force
   (`contributors.inForce()`, the machines they own now) name that machine, the job's class among the kinds and the

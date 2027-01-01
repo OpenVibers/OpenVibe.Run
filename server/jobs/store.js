@@ -24,7 +24,7 @@ const contracts = require('openvibe-contracts');
 const { identity, ERASED } = require('./args-end');
 const startWaits = require('./start-waits');
 const erasedSubjects = require('./erased-subjects');
-const { fail, iso, readCursor, cursorOf, requirementsDefault, newJobId } = require('../util');
+const { fail, iso, readCursor, cursorOf, requirementsDefault, WAITING, newJobId } = require('../util');
 
 // Run's own error code per platform.job-frame@1 job_exit reason (run.job-read-result@1 $defs.error).
 const ERROR_OF_EXIT = {
@@ -409,6 +409,15 @@ async function settle(db, id, { state, exit = null, code = null, result = null, 
 }
 
 /**
+ * Why a queued job waits (a util WAITING key), kept on its record until the next placement pass says otherwise; null
+ * clears it. An ended job keeps the last one: it is what its unplaceable end says.
+ */
+function noteWaiting(db, id, code) {
+    return db.maybe(`UPDATE run_jobs SET job = CASE WHEN $2::text IS NULL THEN job - 'waiting' ELSE job || jsonb_build_object('waiting', $2::text) END
+        WHERE id = $1 AND state = 'queued' AND (job->>'waiting') IS DISTINCT FROM $2::text RETURNING id`, [id, code]);
+}
+
+/**
  * One job as run.job-read-result@1 — exactly the contract's shape: placement null while queued, timings
  * from the row (and the job record's placed_at), usage.seconds the metered wall clock / 1000, result only
  * when succeeded, error only when failed or expired.
@@ -444,7 +453,7 @@ function toJob(row) {
         // Older expired rows used an internal placement diagnostic. Show the same plain
         // receipt as new rows, without changing their machine-readable code.
         error: row.error_code ? { code: row.error_code, detail: state === 'expired' && row.error_code === 'run.job.unplaceable' && !row.node_id
-            ? UNPLACEABLE_DETAIL : row.error_detail ?? null } : null,
+            ? (Object.hasOwn(WAITING, String(job.waiting)) ? WAITING[job.waiting] : UNPLACEABLE_DETAIL) : row.error_detail ?? null } : null,
     };
 }
 
@@ -457,7 +466,7 @@ function readResult(row) {
 
 module.exports = {
     // The store surface the API and the dispatcher bridge (plan T14 step 6) use.
-    put, mint, byKey, get, getMany, getOwn, list, adminList, cancel, cancelQueuedOf, requeue, mirror, settle, toJob, readResult, frameOf,
+    put, mint, byKey, get, getMany, getOwn, list, adminList, cancel, cancelQueuedOf, requeue, mirror, settle, noteWaiting, toJob, readResult, frameOf,
     // The poller's reads (waiting → placed → active → ended).
     waiting, active, trackedOpen, dueTtl,
     DELETED,
