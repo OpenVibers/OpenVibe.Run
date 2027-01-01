@@ -353,6 +353,31 @@ function fakeDesks() {
             await request('POST', '/sessions/' + s.id + '/end');
         });
 
+        // A guest on someone else's session is named in its timeline (each command they sent, each lease they held):
+        // their own `all`, and their account's erasure, take those lines with them; the owner's stay.
+        for (const how of ['all', 'account']) await check(`${how}: a guest's lines in another person's timeline go with the guest, the owner's stay`, async () => {
+            const visitor = ids.newId('user');
+            const as = { token: t.network.signUser({ subject: visitor }) };
+            const s = await open();
+            await request('POST', '/sessions/' + s.id + '/commands', { body: { id: 'owner-read', kind: 'browser', value: { action: 'read' } } });
+            await request('POST', '/sessions/' + s.id + '/control/grant', { body: { holder: { kind: 'person', subject: visitor } } });
+            const sent = await request('POST', '/sessions/' + s.id + '/commands', { as, body: { id: 'guest-read', kind: 'browser', value: { action: 'read' } } });
+            assert.equal(sent.result, 'ack', 'set-up: the guest drove the desk');
+            // Only an AI holder asks for a blind sign-in, so no fill request can name the guest.
+            await request('POST', '/sessions/' + s.id + '/fill-requests', { as, body: { origin: 'https://guest.example' }, status: 403 });
+            const named = async () => Number((await t.db.one('SELECT count(*)::int AS n FROM run_session_actions WHERE session_id = $1 AND actor_subject = $2', [s.id, visitor])).n);
+            assert.ok(await named() >= 2, 'set-up: the timeline names the guest for the lease and the command');
+            const mine = await count('run_session_actions', s.id) - await named();
+            let erased;
+            if (how === 'all') erased = (await remove({ scope: 'all' }, { as })).erased;
+            else erased = (await require('../server/account-data').create({ db: t.db, log: { log() {}, warn() {}, error() {} } }).erase([visitor])).erased;
+            assert.equal(await named(), 0, "the guest's id left the owner's timeline");
+            assert.ok(erased.run_session_actions >= 2, `the record counts them: ${JSON.stringify(erased)}`);
+            assert.equal(await count('run_session_actions', s.id), mine, "the owner's own lines stay");
+            assert.ok(!JSON.stringify((await request('GET', '/sessions/' + s.id + '/timeline?limit=100')).actions).includes(visitor), 'the owner no longer reads the guest in the timeline');
+            await request('POST', '/sessions/' + s.id + '/end');
+        });
+
         // A desktop on OpenVibe's machines whose settle Billing could not take yet (server/sessions/billing.js): its row is
         // what settleDue retries from, so erasing it would leave the minutes uncharged and the hold never given back.
         for (const scope of ['session', 'all']) await check(`${scope}: a session whose money Billing has not settled yet keeps its row until it is settled`, async () => {

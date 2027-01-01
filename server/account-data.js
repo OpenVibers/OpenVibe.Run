@@ -18,7 +18,8 @@
  *   (held while Billing is unreachable, or unresolved) leads to no one; sweepErased() removes it once its money and
  *   its desk are done, and never an unresolved one. Scoped deletion's `all` ends and erases
  *   them itself by the same rule (server/sessions/deletion.js).
- * - the sessions where they were explicitly granted controls (run_session_control_guests); deletion removes those grants.
+ * - the sessions where they were explicitly granted controls (run_session_control_guests); deletion removes those grants,
+ *   and the lines of those sessions' timelines that name them (run_session_actions.actor_subject).
  * - the jobs they submitted (run_jobs.requester = `user:usr_…`). The export carries the job, its result and its
  *   timings; the placement counts learned about their jobs (placement_outcomes) leave with them too; the row itself stays, because it is the project's record of the work and of what it cost, but the
  *   requester becomes `user:deleted`, so the job no longer leads to a person, and its arguments (what the person sent:
@@ -131,6 +132,11 @@ async function extraErase(t, subjects, counts, { account = true, now = Date.now(
             await t.exec(`UPDATE run_sessions SET owner = $2 WHERE id = ANY($1::text[]) AND ${OWNERLESS}`, [kept, TOMBSTONE]);
         }
     }
+    // As a guest on someone else's session (run_session_control_guests, whose grants the table map erases), the person
+    // is named in its timeline: each command they sent and each lease they held (server/sessions/service.js logAction(),
+    // persistLease()) carries their bare usr_ id. Those rows go with them, here and in scoped deletion's `all`; the
+    // owner's own rows stay. A fill request never names a person: only an AI holder asks for one (createFillRequest()).
+    counts.add(counts.erased, 'run_session_actions', await t.exec('DELETE FROM run_session_actions WHERE actor_subject = ANY($1::text[])', [subjects]));
     const cancelled = await jobs.cancelQueuedOf(t, forms, now);
     // run.job.cancelled for each, with the person's agent step, while the row still names them (the contract's
     // requester is a person): an event exists if and only if its change committed (server/jobs/events.js).
