@@ -56,6 +56,7 @@ function createDispatcher({ choices = null, config = null, db = null, store = nu
     // Provider offers are placement candidates only while the adapter can be called.
     const placer = placement || createPlacement({ config, db, fetchImpl, now, log, choices, providers: adapter.enabled ? { [BROWSER_PROVIDER]: ['browser'] } : {}, outcomes: learned, priors: benchPriors });
     const poller = createPoller({ config, db, store, events, stream, bot: botClient, provider: adapter, usageRelay: relay, placement: placer, outcomes: learned, inputs, now, log,
+        membership: config && config.oauth ? require('../network').createProjectMembership(config, { fetchImpl, now }) : null,
         startWaits: db ? createStartSweep({ config, db, now, log }) : null });
     const enabled = Boolean(botClient.enabled || adapter.enabled);
     const note = botClient.enabled

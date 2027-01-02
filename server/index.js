@@ -25,7 +25,7 @@ const { gracefulStop, telemetry } = require('openvibe-sdk/service');
 const { createPgTelemetrySink, startTelemetryRetention } = require('openvibe-sdk/telemetry');
 const { createRegistry } = require('openvibe-shared/metrics');
 const accountDataLib = require('./account-data');
-const { createNetworkSender, startSubscriptions } = require('openvibe-sdk/account-data');
+const { createNetworkSender, startSubscriptions, TOPICS } = require('openvibe-sdk/account-data');
 
 async function main() {
     const config = loadConfig();
@@ -68,6 +68,7 @@ async function main() {
         console.log(`[Run] ${config.nodeEnv} on http://${config.host}:${config.port}, public ${config.baseUrl} (store ${db.store}; valkey ${valkey ? 'on' : 'off: this process only'})`);
         if (config.events.secret.length >= 32 && config.events.url) {
             accountSubscription = startSubscriptions({
+                topics: [...TOPICS, ...config.events.waitTopics],
                 eventsUrl: config.events.url, endpoint: `http://127.0.0.1:${config.port}/internal/events`, secret: config.events.secret,
                 networkInternalUrl: config.network.internalUrl, clientId: config.oauth.clientId, clientSecret: config.oauth.clientSecret,
             });
