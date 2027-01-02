@@ -60,7 +60,7 @@ const RUN_STATE_OF = { queued: 'placed', running: 'running', succeeded: 'succeed
  * is ever routed to it); `usageRelay` is kicked after readings commit. Every dependency is injected; nothing here
  * starts at module load.
  */
-function createPoller({ config, db, store, events, stream, bot, provider = null, usageRelay = null, placement, outcomes = null, inputs = null, startWaits = null, now = () => Date.now(), log = console } = {}) {
+function createPoller({ config, db, store, events, stream, bot, provider = null, usageRelay = null, placement, outcomes = null, inputs = null, startWaits = null, membership = null, now = () => Date.now(), log = console } = {}) {
     const cancelSent = new Set();   // job ids whose job_cancel reached Bot in this process
     const unknown = new Map();      // job id → consecutive polls Bot answered 404 for
     const cursors = new Map();      // job id → how much of Bot's stdout ring Run has streamed
@@ -254,7 +254,8 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
             ? await end(row, at, { state: 'expired', exit: 'ttl', errorDetail: `ttl_ms ran out with the job placed on ${row.node_id}`, ...(meter ? { wallMs: meter.wallMs, readings: meter.readings } : {}) })
             : noOffer.has(row.id)
                 ? await end(row, at, { state: 'expired', exit: 'ttl', errorCode: 'run.job.unplaceable', errorDetail: `ttl_ms ran out before any node offering ${workerCapability(row.class)} took the job` })
-                : await end(row, at, { state: 'expired', exit: 'ttl', errorDetail: 'ttl_ms ran out before a node was placed' });
+                : await end(row, at, { state: 'expired', exit: 'ttl', errorDetail: row.held_by_wait && row.job.waits_for
+                    ? 'ttl_ms ran out waiting for ' + row.job.waits_for.topic : 'ttl_ms ran out before a node was placed' });
         noOffer.delete(row.id);
         return note(row.id, 'expired', { changed: settled.changed });
     }
@@ -315,6 +316,14 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
             return note(row.id, 'queued', { reason: 'input.check_unavailable' });
         }
         if (gone) return fail(row, at, 'run.job.input_gone', inputRefs.goneDetail(gone));
+        if (row.job.waits_for && row.via) {
+            // A delegated submit can outlive its project role. Never reuse the admission answer.
+            const subject = personOf(row.requester);
+            let ok = false;
+            try { ok = subject && membership && (await membership.allows(row.project_id, subject, { fresh: true })).ok; }
+            catch { /* unknown is not permission */ }
+            if (!ok) return fail(row, now(), 'run.job.requester_unconfirmed', 'Project membership could not be confirmed after the wait');
+        }
         // The row was read with the whole page, before the jobs ahead of it were sent and before the offers and the
         // input store answered: a cancel, the ttl sweep or the person's account erasure (which also removed the args
         // the frame above still carries) may have ended it since. Such a job is never sent. The check after the send
@@ -340,6 +349,11 @@ function createPoller({ config, db, store, events, stream, bot, provider = null,
                 await noteWaiting(current, why.code);
                 return note(row.id, 'queued', { reason: why.code || 'contributor_terms' });
             }
+        }
+        if (row.job.waits_for) {
+            const atSend = now();
+            frame.ttl_ms = Number(row.created_at) + Number(row.ttl_ms) - atSend;
+            if (frame.ttl_ms <= 0) return expireOne(current, atSend);
         }
         // The chosen machine's slot, taken right before the send: another poller may have filled it since this tick read
         // who is placed, or be sending this very job. Either way the job waits queued for the next tick.

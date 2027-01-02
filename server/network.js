@@ -97,10 +97,10 @@ function createProjectMembership(config, { fetchImpl = globalThis.fetch, now = (
         ? createServiceTokenClient({ tokenUrl: `${config.network.internalUrl}/oauth/token`, clientId, clientSecret, audience: 'openvibe.network', scope: MEMBER_READ, fetch: fetchImpl, now })
         : null;
     const yes = new Map();   // `${project} ${subject}` → when the yes expires
-    async function allows(project, subject) {
+    async function allows(project, subject, { fresh = false } = {}) {
         const key = `${project} ${subject}`;
         const until = yes.get(key);
-        if (until && until > now()) return { ok: true };
+        if (!fresh && until && until > now()) return { ok: true };
         yes.delete(key);
         if (!tokens) throw new Error('OV_OAUTH_CLIENT_SECRET is unset: Run cannot ask Network about a project membership');
         const url = `${config.network.internalUrl}/internal/projects/${encodeURIComponent(project)}/members/${encodeURIComponent(subject)}`;

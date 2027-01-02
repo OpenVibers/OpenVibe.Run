@@ -61,6 +61,7 @@ const STATES = ['queued', 'placed', 'running', 'succeeded', 'failed', 'cancelled
  */
 function validCreate(body, { startWaits: enabled = false } = {}) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) fail(400, 'run.invalid_request', 'the body must be a JSON object (run.job-create-request@1)');
+    if (body.waits_for !== undefined && body.starts_at !== undefined) fail(400, 'run.invalid_request', 'Name one wait only');
     const { rest, errors: startErrors } = startWaits.contractPart(body, { enabled });
     const v = contracts.validate('run.job-create-request@1', rest);
     const errors = [...startErrors, ...(v.valid ? [] : v.errors)];
@@ -152,6 +153,14 @@ function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inpu
     r.post('/jobs', guard('run.job.submit'), wrap(async (req, res) => {
         const { project: projectId, requester, via } = apiAuth.requireProject(req, { delegated: true });
         const body = validCreate(req.body, { startWaits: config.dispatch.startWaits });
+        if (body.waits_for) {
+            if (!config.events.waitTopics.length || config.events.secret.length < 32) {
+                fail(422, 'run.job.waits_for_off', 'Run is not taking event waits here');
+            }
+            if (!config.events.waitTopics.includes(body.waits_for.topic)) {
+                fail(422, 'run.job.wait_topic_not_approved', 'This topic is not approved for waiting');
+            }
+        }
         checkLimits(body, config.limits);
         // The earliest start (plan 377): held in a time wait until then, refused while the sweep that ends it is off.
         const startsMs = startWaits.startOf(body, now(), { enabled: config.dispatch.startWaits });
@@ -166,6 +175,7 @@ function v1Router({ config, db, apiAuth, stream, tickets, events, dispatch, inpu
         const key = idempotencyKey(req, body);
         const refs = inputRefs.recordOf(body.args, { projectId, requester, via });
         const at = now();
+        if (body.waits_for && refs) fail(422, 'run.job.starts_after_inputs', 'Inputs in the input store cannot wait for an event');
         startWaits.checkInputs(startsMs, refs, at);
         // While Run drains for an update (server/drain.js) a new job is refused and its row rolled back; a repeat of a job
         // already admitted (the same key and body) still answers that job, and the same key with other work is still 409.

@@ -81,6 +81,7 @@ function recordOf(row) {
         node: job.node ?? null,
         // The earliest start (plan 377): a repeat that moves it, adds it or drops it is a different request.
         starts_at: job.starts_at ?? null,
+        waits_for: job.waits_for ?? null,
     };
 }
 
@@ -104,6 +105,7 @@ function normalize(body, { projectId, requester, via = null, idempotencyKey, now
         ...(body.node ? { node: body.node } : {}),
         // The earliest start the caller named (server/jobs/start-waits.js), as Run read it; never in the frame.
         ...(startsMs != null ? { starts_at: iso(startsMs) } : {}),
+        ...(body.waits_for ? { waits_for: body.waits_for } : {}),
     };
     // The platform.job@1 body the node will be sent (frameOf drops requirements — platform.job@1 has no
     // field for it), validated here once so a node can never be handed something off-contract.

@@ -78,6 +78,9 @@ function loadConfig(env = process.env) {
             // The account-data consumer (POST /internal/events): the signing secret Network's deliveries use. Unset:
             // the route is off and Network's account export/deletion does not wait for Run.
             secret: String(env.RUN_EVENTS_SECRET || '').trim(),
+            // Only exact, operator-approved topics. Never use an account export/deletion as a trigger.
+            waitTopics: [...new Set(String(env.RUN_JOB_WAIT_TOPICS || '').split(',').map((s) => s.trim())
+                .filter((s) => s.length <= 200 && /^[a-z0-9_]+(\.[a-z0-9_]+)+$/.test(s) && !s.startsWith('network.account.')))],
         },
 
         // The background jobs (the events relay and the dispatcher poller); RUN_JOBS=off runs the API alone,

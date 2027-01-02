@@ -301,7 +301,11 @@ function createApp(opts = {}) {
     // opts.accountData may be a function of the app's events, stream and outbox (server/index.js), so what the erasure
     // ends gets its events and its stream end.
     const accountData = typeof opts.accountData === 'function' ? opts.accountData({ events, stream, outbox, now }) : opts.accountData;
-    if (accountData) app.post('/internal/events', accountData.consumer({ secrets: [config.events.secret].filter((s) => s.length >= 32), send: opts.accountSend || null }));
+    if (accountData) app.post('/internal/events', accountData.consumer({
+        secrets: [config.events.secret].filter((s) => s.length >= 32), send: opts.accountSend || null,
+        // The SDK verifies the raw delivery before this hook. Account topics stay with accountData.
+        onEvent: require('./jobs/start-waits').eventConsumer(config, db, now),
+    }));
 
     app.use((req, res) => {
         if (req.path.startsWith('/api/') || req.path.startsWith('/internal/') || req.accepts(['application/json', 'text/html']) !== 'text/html') {

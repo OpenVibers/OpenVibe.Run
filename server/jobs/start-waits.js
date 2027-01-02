@@ -25,6 +25,14 @@ const { createPgWaits } = require('openvibe-sdk/events');
 const { TTL_SEC: INPUT_LIFE_SEC } = require('openvibe-sdk/job-inputs');
 const { fail, iso } = require('../util');
 
+function eventConsumer(config, db, now) {
+    const waits = waitsOn(db, now);
+    return async (event) => {
+        if (!config.events.waitTopics.includes(event.event_type)) return 'ignored:type';
+        return (await waits.offer(event)).length ? 'woken' : 'unmatched';
+    };
+}
+
 /** The longest a job may wait for its start: createPgWaits' own longest wait (maxMs, 7 days). */
 const LONGEST_MS = 7 * 24 * 3600_000;
 const ownerOf = (projectId) => `run:${projectId}`;
@@ -117,11 +125,14 @@ function checkInputs(startsMs, refs, at) {
 /** In the create's transaction, for a job just inserted: hold it in a wait until its start. A failure rolls the job back. */
 async function hold(t, row, at) {
     const startsMs = row.starts_ms == null ? null : Number(row.starts_ms);
-    if (startsMs == null || startsMs <= at) return row;
+    const event = row.job.waits_for;
+    if (!event && (startsMs == null || startsMs <= at)) return row;
     let wait;
     try {
         wait = await waitsOn(t, () => at).create({
-            owner: ownerOf(row.project_id), ref: row.id, until: { at: iso(startsMs) }, line: `Waiting to start job ${row.id}`,
+            owner: ownerOf(row.project_id), ref: row.id, line: `Waiting to start job ${row.id}`,
+            ...(event ? { until: { topic: event.topic }, filter: event.filter, timeoutMs: Number(row.ttl_ms), onTimeout: 'fail' }
+                : { until: { at: iso(startsMs) } }),
         });
     } catch (e) {
         if (e && e.code === 'events.wait_limit') fail(429, 'run.job.starts_limit', 'this project already has as many jobs waiting for their start as it may');
@@ -158,4 +169,4 @@ function createStartSweep({ config, db, now = () => Date.now(), log = console })
     return { enabled, sweep };
 }
 
-module.exports = { contractPart, startOf, checkInputs, hold, endHold, createStartSweep, release, releaseWoken, LONGEST_MS };
+module.exports = { eventConsumer, contractPart, startOf, checkInputs, hold, endHold, createStartSweep, release, releaseWoken, LONGEST_MS };
