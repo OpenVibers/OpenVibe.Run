@@ -261,6 +261,8 @@ first-party `svc:` token holding the capability and naming them in `X-OV-Subject
   (`server/jobs/args-end.js`, every 10 minutes). That sweep skips jobs created before 2026-12-22 13:00 UTC; the
   one-off `node scripts/backfill-args-end.js` (a dry run that counts them) and `--apply` (removes them with the same
   statement, 50 rows at a time, safe to stop and run again) are for the operator to run by hand.
+  Physical disk reclamation and retirement of historical backup copies are separate operator decisions; see the
+  [storage-reclaim decision and acceptance gates](docs/run-jobs-storage-reclaim.md).
 - **A deleted account's jobs.** The job stays as the project's record, with the requester `user:deleted`, but its
   `args` (what the person sent, input refs included) do not: an ended job loses all of them, short ones too, in the
   erasure itself. A queued job was never sent: the erasure ends it `cancelled` (a start wait holding it ends too), with
